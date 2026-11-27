@@ -817,10 +817,12 @@ class SCQIndexing extends AbstractCloseable implements Indexing, Demarshallable,
 
     /**
      * Retrieves the number of entries used in the given {@link LongArrayValues}.
-     * Validates that the number of entries is within the expected range.
+     * Validates that the number of entries is within the expected range: not negative, not more than
+     * {@link net.openhft.chronicle.queue.RollCycle#MAX_INDEX_COUNT} and not more than the array's own capacity.
      *
      * @param index2indexArr The {@link LongArrayValues} representing the index.
      * @return The number of entries used, as an integer.
+     * @throws IllegalStateException if the persisted used count is out of range, for example in a corrupt file.
      */
     static int getUsedAsInt(LongArrayValues index2indexArr) {
         if (((Byteable) index2indexArr).bytesStore() == null)
@@ -829,6 +831,9 @@ class SCQIndexing extends AbstractCloseable implements Indexing, Demarshallable,
         final long used = index2indexArr.getUsed();
         if (used < 0 || used > MAX_INDEX_COUNT)
             throw new IllegalStateException("Used: " + used);
+        final long capacity = index2indexArr.getCapacity();
+        if (used > capacity)
+            throw new IllegalStateException("Used: " + used + " > capacity: " + capacity);
         return (int) used;
     }
 
