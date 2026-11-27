@@ -1502,7 +1502,7 @@ class StoreTailer extends AbstractCloseable
      * @return True if the cycle was successfully moved to, false otherwise.
      */
     private boolean tryWindBack(final int cycle) {
-        final long count = excerptsInCycle(cycle);
+        final long count = countExcerptsAndRelease(cycle);
         if (count <= 0)
             return false;
         final RollCycle rollCycle = queue.rollCycle();
@@ -1668,6 +1668,12 @@ class StoreTailer extends AbstractCloseable
     @Override
     public long excerptsInCycle(int cycle) {
         throwExceptionIfClosed();
+        try (StoreTailer counter = new StoreTailer(queue, storePool)) {
+            return counter.countExcerptsAndRelease(cycle);
+        }
+    }
+
+    private long countExcerptsAndRelease(int cycle) {
         try {
             return moveToCycle(cycle) ? store.lastSequenceNumber(this) + 1 : -1;
         } catch (StreamCorruptedException e) {
