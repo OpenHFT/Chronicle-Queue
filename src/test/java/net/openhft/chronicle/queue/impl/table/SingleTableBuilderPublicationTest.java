@@ -103,8 +103,11 @@ public class SingleTableBuilderPublicationTest extends QueueTestCommon {
         try {
             SingleTableBuilder.binary(file, Metadata.NoMeta.INSTANCE).readOnly(true).build();
             fail("A data header must not open as metadata");
-        } catch (IORuntimeException expected) {
-            assertTrue(expected.getCause().toString(), expected.getCause().getMessage().contains("Unexpected magic number"));
+        } catch (RuntimeException expected) {
+            Throwable cause = expected;
+            while (cause.getCause() != null)
+                cause = cause.getCause();
+            assertTrue(cause.toString(), cause.getMessage().contains("Unexpected magic number"));
         }
         assertNoMappingsRemain();
     }

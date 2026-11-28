@@ -118,8 +118,10 @@ public class SingleTableBuilder<T extends Metadata> implements Builder<TableStor
                 //! can reject a healthy creator or prevent it acquiring its exclusive lock. Keep the existing one-second
                 //! initialization wait bounded; readOnlyWaitsForZeroHeaderPublication and
                 //! readOnlyWaitsForIncompleteHeaderPublication in SingleTableBuilderPublicationTest cover both states.
+                TimingPauser pauser = Pauser.balanced();
                 try {
-                    wire.readFirstHeader(1, TimeUnit.SECONDS);
+                    while (!Wires.isReady(bytes.readVolatileInt(0)))
+                        pauser.pause(1, TimeUnit.SECONDS);
                 } catch (TimeoutException e) {
                     throw new IORuntimeException("Metadata file found in readOnly mode, but not initialized yet", e);
                 }
