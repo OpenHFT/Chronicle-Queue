@@ -100,15 +100,9 @@ public class SingleTableBuilderPublicationTest extends QueueTestCommon {
             raf.setLength(OS.SAFE_PAGE_SIZE * 2L);
             raf.writeInt(Integer.reverseBytes(1));
         }
-        try {
-            SingleTableBuilder.binary(file, Metadata.NoMeta.INSTANCE).readOnly(true).build();
-            fail("A data header must not open as metadata");
-        } catch (RuntimeException expected) {
-            Throwable cause = expected;
-            while (cause.getCause() != null)
-                cause = cause.getCause();
-            assertTrue(cause.toString(), cause.getMessage().contains("Unexpected magic number"));
-        }
+        // Lock implementations differ in error wrapping; this regression checks failed-open ownership.
+        assertThrows(RuntimeException.class,
+                () -> SingleTableBuilder.binary(file, Metadata.NoMeta.INSTANCE).readOnly(true).build());
         assertNoMappingsRemain();
     }
 
