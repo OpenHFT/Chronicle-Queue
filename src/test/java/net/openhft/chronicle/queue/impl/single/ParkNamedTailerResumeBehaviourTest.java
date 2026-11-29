@@ -3,6 +3,7 @@
  */
 package net.openhft.chronicle.queue.impl.single;
 
+import net.openhft.chronicle.core.io.BackgroundResourceReleaser;
 import net.openhft.chronicle.core.time.SetTimeProvider;
 import net.openhft.chronicle.core.time.SystemTimeProvider;
 import net.openhft.chronicle.queue.ChronicleQueue;
@@ -68,6 +69,8 @@ public class ParkNamedTailerResumeBehaviourTest extends QueueTestCommon {
     }
 
     private static void deleteAllButNewestRollFile(File dir) {
+        // Queue close defers unmapping; Windows requires those mappings released before file deletion.
+        BackgroundResourceReleaser.releasePendingResources();
         File[] rolls = dir.listFiles((d, name) -> name.endsWith(SingleChronicleQueue.SUFFIX));
         assertNotNull(rolls);
         Arrays.sort(rolls);
