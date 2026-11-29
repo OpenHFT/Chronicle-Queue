@@ -1618,6 +1618,8 @@ public class StoreAppenderTest extends QueueTestCommon {
             final File cycleOneFile = appender.currentFile();
             time.set(2L * TEST_DAILY.lengthInMillis());
             appender.writeText("cycle-two");
+            // Windows requires the previous roll's mapping to be released before deleting its file.
+            BackgroundResourceReleaser.releasePendingResources();
             final LongValue cursor = queue.tableStoreAcquire("normalisedEOFsTo", 0);
             cursor.setValue(0);
 
