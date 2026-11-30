@@ -1560,12 +1560,15 @@ public class SingleChronicleQueueBuilder extends SelfDescribingMarshallable impl
 
     /**
      * Checks whether interrupts should be monitored, based on system properties or the configuration.
+     * <p>
+     * If the system property {@code chronicle.queue.checkInterrupts} is set, its value overrides the
+     * programmatic setting: "yes", "true" or "" enable interrupt checking, any other value disables it.
      *
      * @return true if interrupts should be checked, false otherwise
      */
     public boolean checkInterrupts() {
 
-        if (System.getProperties().contains("chronicle.queue.checkInterrupts"))
+        if (System.getProperties().containsKey("chronicle.queue.checkInterrupts"))
             return Jvm.getBoolean("chronicle.queue.checkInterrupts");
 
         return checkInterrupts;

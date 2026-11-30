@@ -9,7 +9,7 @@ https://github.com/OpenHFT/Chronicle-Core/blob/351e79ed593fa656c21b4e5a540a3a583
 |===
 | Property Key | Default | Description | Java Variable Name (Type)
 | chronicle.queue.checkrollcycle | `false` | Logs a warning with a stack trace when the store opens a cycle file for a cycle other than the current cycle | _SHOULD_CHECK_CYCLE_ (boolean)
-| chronicle.queue.checkInterrupts | `false` | Configure interrupt checking explicitly with the builder’s `checkInterrupts(boolean)`. When enabled, closing a writing context on an interrupted appender thread raises `InterruptedRuntimeException`. | _checkInterrupts_ (boolean)
+| chronicle.queue.checkInterrupts | `false` | Overrides the builder setting when present. An empty value, "yes" or "true" enables interrupt checks. Other values disable them. With checking enabled, closing an appender's writing context on an interrupted thread throws `InterruptedRuntimeException` and preserves the interrupt flag. | _checkInterrupts_ (boolean)
 | chronicle.queue.report.linear.scan.latency | `false` | Reports a scan taking at least `linear.scan.warn.ns` nanoseconds (default 100,000 ns) | _REPORT_LINEAR_SCAN_ (boolean)
 | linear.scan.warn.ns | `100000` | Minimum scan duration in nanoseconds for enabled linear scan latency reporting | System property (long)
 | chronicle.queue.rollingResourceCache.size | 128 | Determines how many information elements (at most) pertaining to rolled queue files that should be held in memory at any given moment | _CACHE_SIZE_ (int)
