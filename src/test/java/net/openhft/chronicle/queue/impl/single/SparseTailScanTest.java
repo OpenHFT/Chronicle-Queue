@@ -3,6 +3,7 @@
  */
 package net.openhft.chronicle.queue.impl.single;
 
+import net.openhft.chronicle.core.io.BackgroundResourceReleaser;
 import net.openhft.chronicle.core.io.Closeable;
 import net.openhft.chronicle.core.time.SetTimeProvider;
 import net.openhft.chronicle.queue.QueueTestCommon;
@@ -39,6 +40,8 @@ class SparseTailScanTest extends QueueTestCommon {
     void closeQueue() {
         try {
             Closeable.closeQuietly(appender, queue);
+            // Complete deferred unmapping before JUnit deletes the owned temporary directory.
+            BackgroundResourceReleaser.releasePendingResources();
         } finally {
             setProperty(RollCycleEncodeSequence.VERIFY_WRITE_POSITION, previousVerification);
             setProperty(RollCycleEncodeSequence.SPARSE_TAIL_LOOKUP, previousLookup);
