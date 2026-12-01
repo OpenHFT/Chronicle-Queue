@@ -18,8 +18,10 @@ import java.util.concurrent.atomic.AtomicReference;
  * It is responsible for encoding the sequence and position, and handling sequence retrieval.
  */
 class RollCycleEncodeSequence implements Sequence {
+    // TODO QUEUE-190: Make full write-position verification the default in 2027.x.
     static final String VERIFY_WRITE_POSITION = "chronicle.queue.verifyWritePosition";
     final boolean verifyWritePosition = Jvm.getBoolean(VERIFY_WRITE_POSITION);
+    // TODO QUEUE-190: In 2027.x, default verified sparse tail lookup to reader mode after qualifying contended latency.
     static final String SPARSE_TAIL_LOOKUP = "chronicle.queue.sparseTailLookup";
     static final String READER_LOOKUP = "reader";
     final boolean indexedTailLookup;
