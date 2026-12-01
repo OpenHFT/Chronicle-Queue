@@ -36,6 +36,8 @@ import java.util.concurrent.TimeUnit;
  * a queue and supports efficient roll cycles and indexing.
  */
 public class SingleChronicleQueueStore extends AbstractCloseable implements WireStore {
+    // TODO QUEUE-168: Enable eligible non-Windows roll truncation by default in 2027.x only after
+    // mixed-version readers, writers and pretouchers are qualified against shortened files.
     static final String TRUNCATE_COMPLETED_ROLLS = "chronicle.queue.truncateCompletedRolls";
 
 
