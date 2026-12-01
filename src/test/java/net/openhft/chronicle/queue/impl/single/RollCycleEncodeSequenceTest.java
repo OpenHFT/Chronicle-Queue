@@ -5,6 +5,7 @@ package net.openhft.chronicle.queue.impl.single;
 
 import net.openhft.chronicle.bytes.Bytes;
 import net.openhft.chronicle.bytes.ref.BinaryTwoLongReference;
+import net.openhft.chronicle.core.Jvm;
 import net.openhft.chronicle.queue.QueueTestCommon;
 import net.openhft.chronicle.queue.RollCycle;
 import net.openhft.chronicle.wire.Sequence;
@@ -72,7 +73,7 @@ public class RollCycleEncodeSequenceTest extends QueueTestCommon {
         longValue.setOrderedValue(advanced);
         rollCycleEncodeSequence.setSequence(2, advanced);
         assertEquals(2, rollCycleEncodeSequence.getSequence(captured));
-        long expected = Boolean.getBoolean(RollCycleEncodeSequence.VERIFY_WRITE_POSITION) ? Sequence.NOT_FOUND_RETRY : 2;
+        long expected = Jvm.getBoolean(RollCycleEncodeSequence.VERIFY_WRITE_POSITION) ? Sequence.NOT_FOUND_RETRY : 2;
         assertEquals(expected, rollCycleEncodeSequence.getSequenceAt(captured));
     }
 
