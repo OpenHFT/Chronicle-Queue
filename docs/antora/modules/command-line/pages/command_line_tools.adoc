@@ -165,10 +165,12 @@ usage: ChronicleHistoryReaderMain -d <directory> [-h] [-i <ignore>] [-m] [-p] [-
  -i <ignore>         How many items to ignore from start
  -m                  By method
  -p                  Show progress
- -t <time unit>      Time unit. Default nanos
+ -t <time unit>      Time unit, e.g. NANOSECONDS, MICROSECONDS, MILLISECONDS or SECONDS (case-insensitive; nanos, micros and millis also accepted). Default NANOSECONDS
  -u <histo offset>   Summary output. Instead of histograms, will show one value only, in CSV format. Set this to 0 for 50th, 1 for 90th etc., -1 for worst
- -w <window>         Window duration in time unit. Instead of one output at the end, will output every window period
+ -w <window>         Window duration in time unit, must not be negative. Instead of one output at the end, will output every window period
 ----
+
+An option value that cannot be parsed, such as `-w abc`, `-i 1e3` or a negative `-w`, prints `Invalid value for -<option>: <value>` with the usage and exits with status 1.
 
 == ChronicleReaderMain
 

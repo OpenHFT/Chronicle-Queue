@@ -11,6 +11,7 @@ import org.jetbrains.annotations.NotNull;
 import java.io.PrintWriter;
 import java.nio.file.Paths;
 import java.util.Arrays;
+import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -63,14 +64,75 @@ public class ChronicleHistoryReaderMain {
                 withProgress(commandLine.hasOption('p')).
                 withHistosByMethod(commandLine.hasOption('m')).
                 withBasePath(Paths.get(commandLine.getOptionValue('d')));
-        if (commandLine.hasOption('t'))
-            chronicleHistoryReader.withTimeUnit(TimeUnit.valueOf(commandLine.getOptionValue('t')));
-        if (commandLine.hasOption('i'))
-            chronicleHistoryReader.withIgnore(Long.parseLong(commandLine.getOptionValue('i')));
-        if (commandLine.hasOption('w'))
-            chronicleHistoryReader.withMeasurementWindow(Long.parseLong(commandLine.getOptionValue('w')));
-        if (commandLine.hasOption('u'))
-            chronicleHistoryReader.withSummaryOutput(Integer.parseInt(commandLine.getOptionValue('u')));
+        // -t must be applied before -w, as the window is converted using the current time unit
+        if (commandLine.hasOption('t')) {
+            final String value = commandLine.getOptionValue('t');
+            try {
+                chronicleHistoryReader.withTimeUnit(parseTimeUnit(value));
+            } catch (IllegalArgumentException e) {
+                invalidOption('t', value);
+            }
+        }
+        if (commandLine.hasOption('i')) {
+            final String value = commandLine.getOptionValue('i');
+            try {
+                chronicleHistoryReader.withIgnore(Long.parseLong(value.trim()));
+            } catch (NumberFormatException e) {
+                invalidOption('i', value);
+            }
+        }
+        if (commandLine.hasOption('w')) {
+            final String value = commandLine.getOptionValue('w');
+            try {
+                // withMeasurementWindow rejects a negative window
+                chronicleHistoryReader.withMeasurementWindow(Long.parseLong(value.trim()));
+            } catch (IllegalArgumentException e) {
+                invalidOption('w', value);
+            }
+        }
+        if (commandLine.hasOption('u')) {
+            final String value = commandLine.getOptionValue('u');
+            try {
+                chronicleHistoryReader.withSummaryOutput(Integer.parseInt(value.trim()));
+            } catch (NumberFormatException e) {
+                invalidOption('u', value);
+            }
+        }
+    }
+
+    /**
+     * Parses a {@link TimeUnit} name, ignoring case. The short forms {@code nanos}, {@code micros}
+     * and {@code millis} are also accepted.
+     *
+     * @param value the time unit name, e.g. {@code NANOSECONDS}, {@code nanos} or {@code seconds}
+     * @return the matching time unit
+     * @throws IllegalArgumentException if the value does not name a time unit
+     */
+    static TimeUnit parseTimeUnit(@NotNull String value) {
+        final String name = value.trim().toUpperCase(Locale.ROOT);
+        switch (name) {
+            case "NANOS":
+                return TimeUnit.NANOSECONDS;
+            case "MICROS":
+                return TimeUnit.MICROSECONDS;
+            case "MILLIS":
+                return TimeUnit.MILLISECONDS;
+            default:
+                return TimeUnit.valueOf(name);
+        }
+    }
+
+    /**
+     * Prints the usage with a message naming the invalid option value, and exits with status 1.
+     *
+     * @param option the option letter
+     * @param value  the value that could not be used
+     */
+    private void invalidOption(char option, String value) {
+        final String message = "Invalid value for -" + option + ": " + value;
+        printHelpAndExit(options(), 1, message);
+        // only reached if exit(int) has been overridden to return
+        throw new IllegalArgumentException(message);
     }
 
     /**
@@ -168,9 +230,9 @@ public class ChronicleHistoryReaderMain {
         final Options options = new Options();
         ChronicleReaderMain.addOption(options, "d", "directory", true, "Directory containing chronicle queue files", true);
         ChronicleReaderMain.addOption(options, "h", "help-message", false, "Print this help and exit", false);
-        ChronicleReaderMain.addOption(options, "t", "time unit", true, "Time unit. Default nanos", false);
+        ChronicleReaderMain.addOption(options, "t", "time unit", true, "Time unit, e.g. NANOSECONDS, MICROSECONDS, MILLISECONDS or SECONDS (case-insensitive; nanos, micros and millis also accepted). Default NANOSECONDS", false);
         ChronicleReaderMain.addOption(options, "i", "ignore", true, "How many items to ignore from start", false);
-        ChronicleReaderMain.addOption(options, "w", "window", true, "Window duration in time unit. Instead of one output at the end, will output every window period", false);
+        ChronicleReaderMain.addOption(options, "w", "window", true, "Window duration in time unit, must not be negative. Instead of one output at the end, will output every window period", false);
         ChronicleReaderMain.addOption(options, "u", "histo offset", true, "Summary output. Instead of histograms, will show one value only, in CSV format. Set this to 0 for 50th, 1 for 90th etc., -1 for worst", false);
         options.addOption(new Option("p", false, "Show progress"));
         options.addOption(new Option("m", false, "By method"));

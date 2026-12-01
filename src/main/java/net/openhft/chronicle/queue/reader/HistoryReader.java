@@ -71,10 +71,12 @@ public interface HistoryReader {
     HistoryReader withIgnore(long ignore);
 
     /**
-     * Sets the measurement window size in the configured time unit.
+     * Sets the measurement window size in the currently configured time unit. Set the time unit first.
+     * A window of 0 means a single summary is output at the end.
      *
-     * @param measurementWindow The size of the measurement window
+     * @param measurementWindow The size of the measurement window, 0 or more
      * @return The current instance of {@link HistoryReader}
+     * @throws IllegalArgumentException if {@code measurementWindow} is negative
      */
     HistoryReader withMeasurementWindow(long measurementWindow);
 

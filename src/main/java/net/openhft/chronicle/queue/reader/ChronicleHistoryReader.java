@@ -138,6 +138,8 @@ public class ChronicleHistoryReader implements HistoryReader, Closeable {
      */
     @Override
     public ChronicleHistoryReader withMeasurementWindow(long measurementWindow) {
+        if (measurementWindow < 0)
+            throw new IllegalArgumentException("measurementWindow must be >= 0 (0 = single summary), was " + measurementWindow);
         this.measurementWindowNanos = timeUnit.toNanos(measurementWindow);
         return this;
     }
