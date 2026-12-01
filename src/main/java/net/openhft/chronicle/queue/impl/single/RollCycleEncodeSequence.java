@@ -14,8 +14,10 @@ import net.openhft.chronicle.wire.Sequence;
  * It is responsible for encoding the sequence and position, and handling sequence retrieval.
  */
 class RollCycleEncodeSequence implements Sequence {
+    // TODO QUEUE-190: Make full write-position verification the default in 2027.x.
     static final String VERIFY_WRITE_POSITION = "chronicle.queue.verifyWritePosition";
     final boolean verifyWritePosition = Jvm.getBoolean(VERIFY_WRITE_POSITION);
+    // TODO QUEUE-190: In 2027.x, use writer mode by default for verified sparse tails, including indexed lookup.
     static final String SPARSE_TAIL_LOOKUP = "chronicle.queue.sparseTailLookup";
     final boolean indexedTailLookup;
     private final boolean writerTailLookup;
