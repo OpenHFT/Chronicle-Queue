@@ -595,12 +595,18 @@ class SCQIndexing extends AbstractCloseable implements Indexing, Demarshallable,
         assert toPosition >= 0;
         Bytes<?> bytes = wire.bytes();
         long lastAddress = writePosition.getVolatileValue();
-        if (lastAddress > startAddress && (toPosition == lastAddress || toPosition == Long.MAX_VALUE)) {
-            long lastIndex = sequence.getSequenceAt(lastAddress, startAddress, indexOfNext);
-            if (lastIndex >= 0) {
-                startAddress = lastAddress;
-                indexOfNext = lastIndex;
-            }
+        boolean useTracker;
+        long lastIndex;
+        if (sequence.indexedTailLookup) {
+            useTracker = lastAddress > startAddress && (toPosition == lastAddress || toPosition == Long.MAX_VALUE);
+            lastIndex = useTracker ? sequence.getSequenceAt(lastAddress, startAddress, indexOfNext) : Sequence.NOT_FOUND;
+        } else {
+            lastIndex = sequence.getSequenceAt(lastAddress);
+            useTracker = lastAddress > 0 && toPosition == lastAddress;
+        }
+        if (useTracker && lastIndex >= 0) {
+            startAddress = lastAddress;
+            indexOfNext = lastIndex;
         }
         bytes.readPositionUnlimited(startAddress);
         long i = indexOfNext - 1;

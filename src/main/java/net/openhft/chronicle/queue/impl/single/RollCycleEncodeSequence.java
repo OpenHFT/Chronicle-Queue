@@ -3,6 +3,7 @@
  */
 package net.openhft.chronicle.queue.impl.single;
 
+import net.openhft.chronicle.core.Jvm;
 import net.openhft.chronicle.core.Maths;
 import net.openhft.chronicle.core.values.LongValue;
 import net.openhft.chronicle.core.values.TwoLongValue;
@@ -13,6 +14,10 @@ import net.openhft.chronicle.wire.Sequence;
  * It is responsible for encoding the sequence and position, and handling sequence retrieval.
  */
 class RollCycleEncodeSequence implements Sequence {
+    static final String VERIFY_WRITE_POSITION = "chronicle.queue.verifyWritePosition";
+    final boolean verifyWritePosition = Jvm.getBoolean(VERIFY_WRITE_POSITION);
+    static final String SPARSE_TAIL_LOOKUP = "chronicle.queue.sparseTailLookup";
+    final boolean indexedTailLookup = verifyWritePosition && "indexed".equals(Jvm.getProperty(SPARSE_TAIL_LOOKUP));
     private final TwoLongValue writePositionAndSequence;
     private final int cycleShift;
     private final long sequenceMask;
@@ -100,12 +105,13 @@ class RollCycleEncodeSequence implements Sequence {
      * did not advance between the caller reading the full position and us reading the tracker.
      */
     long getSequenceAt(long position) {
+        if (!verifyWritePosition)
+            return getSequence(position);
         return getSequenceAt(position, 0, 0);
     }
 
     long getSequenceAt(long position, long indexedPosition, long indexedSequence) {
-        // A matching tracker must describe a record between the indexed record and
-        // the published position. Its low bits are unique within one position period.
+        // The tracker's low bits are unique within one position period of the indexed record.
         if (position < indexedPosition || position - indexedPosition > (-1L >>> cycleShift))
             return Sequence.NOT_FOUND;
         long sequence = getSequence(position);
