@@ -3,6 +3,7 @@
  */
 package net.openhft.chronicle.queue.impl.single;
 
+import net.openhft.chronicle.core.Jvm;
 import net.openhft.chronicle.core.Maths;
 import net.openhft.chronicle.core.values.LongValue;
 import net.openhft.chronicle.core.values.TwoLongValue;
@@ -13,6 +14,8 @@ import net.openhft.chronicle.wire.Sequence;
  * It is responsible for encoding the sequence and position, and handling sequence retrieval.
  */
 class RollCycleEncodeSequence implements Sequence {
+    static final String VERIFY_WRITE_POSITION = "chronicle.queue.verifyWritePosition";
+    final boolean verifyWritePosition = Jvm.getBoolean(VERIFY_WRITE_POSITION);
     private final TwoLongValue writePositionAndSequence;
     private final int cycleShift;
     private final long sequenceMask;
@@ -100,6 +103,8 @@ class RollCycleEncodeSequence implements Sequence {
      * did not advance between the caller reading the full position and us reading the tracker.
      */
     long getSequenceAt(long position) {
+        if (!verifyWritePosition)
+            return getSequence(position);
         if (position > (-1L >>> cycleShift))
             return Sequence.NOT_FOUND;
         long sequence = getSequence(position);

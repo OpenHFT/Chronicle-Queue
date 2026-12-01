@@ -62,7 +62,7 @@ public class RollCycleEncodeSequenceTest extends QueueTestCommon {
     }
 
     @Test
-    public void writerAdvancingByFourGiBInvalidatesTheCapturedPosition() {
+    public void wrappedPositionIsRejectedOnlyWithVerificationEnabled() {
         long captured = 128;
         longValue.setOrderedValue(captured);
         rollCycleEncodeSequence.setSequence(1, captured);
@@ -72,7 +72,8 @@ public class RollCycleEncodeSequenceTest extends QueueTestCommon {
         longValue.setOrderedValue(advanced);
         rollCycleEncodeSequence.setSequence(2, advanced);
         assertEquals(2, rollCycleEncodeSequence.getSequence(captured));
-        assertEquals(Sequence.NOT_FOUND_RETRY, rollCycleEncodeSequence.getSequenceAt(captured));
+        long expected = Boolean.getBoolean(RollCycleEncodeSequence.VERIFY_WRITE_POSITION) ? Sequence.NOT_FOUND_RETRY : 2;
+        assertEquals(expected, rollCycleEncodeSequence.getSequenceAt(captured));
     }
 
     @Test

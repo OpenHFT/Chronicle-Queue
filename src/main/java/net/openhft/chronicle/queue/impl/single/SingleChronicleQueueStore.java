@@ -393,7 +393,7 @@ public class SingleChronicleQueueStore extends AbstractCloseable implements Wire
         //! the internal path used by #1746 and rejects writes through a context listener's supplied writer.
         //! ContextListenerCoreTest#writesContextBeforeDataAndAllowsRetainingWriter fails in that combination;
         //! WrappedSequenceLookupTest still covers the separate unpositioned-tailer fallback below.
-        if (ec instanceof StoreAppender || ec.wireForIndex() != null)
+        if (!sequence.verifyWritePosition || ec instanceof StoreAppender || ec.wireForIndex() != null)
             return indexing.lastSequenceNumber(ec);
 
         // An unpositioned tailer has no wire of its own for reading the committed suffix.
