@@ -3,6 +3,7 @@
  */
 package net.openhft.chronicle.queue.impl.single;
 
+import net.openhft.chronicle.core.Jvm;
 import net.openhft.chronicle.core.Maths;
 import net.openhft.chronicle.core.values.LongValue;
 import net.openhft.chronicle.core.values.TwoLongValue;
@@ -13,6 +14,11 @@ import net.openhft.chronicle.wire.Sequence;
  * It is responsible for encoding the sequence and position, and handling sequence retrieval.
  */
 class RollCycleEncodeSequence implements Sequence {
+    static final String VERIFY_WRITE_POSITION = "chronicle.queue.verifyWritePosition";
+    final boolean verifyWritePosition = Jvm.getBoolean(VERIFY_WRITE_POSITION);
+    static final String SPARSE_TAIL_LOOKUP = "chronicle.queue.sparseTailLookup";
+    final boolean indexedTailLookup;
+    private final boolean writerTailLookup;
     private final TwoLongValue writePositionAndSequence;
     private final int cycleShift;
     private final long sequenceMask;
@@ -31,6 +37,9 @@ class RollCycleEncodeSequence implements Sequence {
         this.cycleShift = Math.max(32, Maths.intLog2(indexCount) * 2 + Maths.intLog2(indexSpacing));
         this.sequenceMask = (1L << cycleShift) - 1;
         this.positionMask = -1L >>> cycleShift;
+        String lookup = verifyWritePosition ? Jvm.getProperty(SPARSE_TAIL_LOOKUP) : null;
+        this.writerTailLookup = "writer".equals(lookup);
+        this.indexedTailLookup = writerTailLookup || "indexed".equals(lookup);
         this.writePositionAndSequence = writePositionAndSequence instanceof TwoLongValue ?
                 (TwoLongValue) writePositionAndSequence : null;
     }
@@ -47,7 +56,7 @@ class RollCycleEncodeSequence implements Sequence {
             return;
         long value = toLongValue(position, sequence);
         writePositionAndSequence.setOrderedValue2(value);
-        if (position > positionMask && position - writerPosition > positionMask) {
+        if (writerTailLookup && position > positionMask && position - writerPosition > positionMask) {
             // Queue writers hold the write lock. Publish the sequence before its full position.
             writerSequence = sequence;
             writerPosition = position;
@@ -109,15 +118,18 @@ class RollCycleEncodeSequence implements Sequence {
      * did not advance between the caller reading the full position and us reading the tracker.
      */
     long getSequenceAt(long position) {
+        if (!verifyWritePosition)
+            return getSequence(position);
         return getSequenceAt(position, 0, 0);
     }
 
     long getSequenceAt(long position, long indexedPosition, long indexedSequence) {
-        // A matching tracker must describe a record between the indexed record and
-        // the published position. Its low bits are unique within one position period.
+        // The tracker's low bits are unique within one position period of the indexed record.
         if (position < indexedPosition)
             return Sequence.NOT_FOUND;
         if (position - indexedPosition > positionMask) {
+            if (!writerTailLookup)
+                return Sequence.NOT_FOUND;
             long written = writerPosition;
             if (position < written || position - written > positionMask)
                 return Sequence.NOT_FOUND;

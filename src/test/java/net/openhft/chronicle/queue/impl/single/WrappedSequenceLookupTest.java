@@ -3,27 +3,65 @@
  */
 package net.openhft.chronicle.queue.impl.single;
 
-import net.openhft.chronicle.queue.RollCycle;
+import net.openhft.chronicle.core.io.Closeable;
+import net.openhft.chronicle.core.time.SetTimeProvider;
+import net.openhft.chronicle.queue.QueueTestCommon;
 import net.openhft.chronicle.queue.rollcycles.SparseRollCycles;
 import net.openhft.chronicle.wire.DocumentContext;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.StreamCorruptedException;
+import java.nio.file.Path;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-class WrappedSequenceLookupTest extends IndexingTestCommon {
+@ResourceLock(Resources.SYSTEM_PROPERTIES)
+class WrappedSequenceLookupTest extends QueueTestCommon {
     // HUGE_DAILY_XSPARSE stores 16 position bits in the sequence tracker.
     private static final int POSITION_PERIOD = 1 << 16;
 
-    @Override
-    RollCycle rollCycle() {
-        return SparseRollCycles.HUGE_DAILY_XSPARSE;
+    @TempDir
+    Path directory;
+    private SingleChronicleQueue queue;
+    private StoreAppender appender;
+    private StoreTailer tailer;
+    private final String previous = System.getProperty(RollCycleEncodeSequence.VERIFY_WRITE_POSITION);
+
+    @AfterEach
+    void closeQueue() {
+        try {
+            Closeable.closeQuietly(tailer, appender, queue);
+        } finally {
+            setVerification(previous);
+        }
     }
 
-    private void leaveTrackerOnPreviousRecord() {
+    private void setVerification(String value) {
+        if (value == null)
+            System.clearProperty(RollCycleEncodeSequence.VERIFY_WRITE_POSITION);
+        else
+            System.setProperty(RollCycleEncodeSequence.VERIFY_WRITE_POSITION, value);
+    }
+
+    private void leaveTrackerOnPreviousRecord(String setting) {
+        setVerification(setting);
+        queue = SingleChronicleQueueBuilder.builder()
+                .path(directory.toFile())
+                .rollCycle(SparseRollCycles.HUGE_DAILY_XSPARSE)
+                .timeProvider(new SetTimeProvider())
+                .testBlockSize()
+                .build();
+        appender = (StoreAppender) queue.createAppender();
+        tailer = (StoreTailer) queue.createTailer();
         appender.writeText("first");
         appender.writeBytes(bytes -> bytes.writeSkip(POSITION_PERIOD - Integer.BYTES));
         long previous = appender.store.writePosition();
@@ -34,23 +72,30 @@ class WrappedSequenceLookupTest extends IndexingTestCommon {
         appender.store.indexing.sequence.setSequence(1, previous);
     }
 
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = "false")
+    void disabledLookupUsesThePackedTracker(String setting) {
+        leaveTrackerOnPreviousRecord(setting);
+        assertEquals(appender.lastIndexAppended() - 1, queue.lastIndex());
+    }
+
     @Test
     void lastIndexIncludesTheLastCommittedRecord() {
-        leaveTrackerOnPreviousRecord();
+        leaveTrackerOnPreviousRecord("true");
         assertEquals(appender.lastIndexAppended(), queue.lastIndex());
     }
 
     @Test
     void lastSequenceWithNoIndexWireStillFindsTheFinalRecord() throws StreamCorruptedException {
-        leaveTrackerOnPreviousRecord();
-        StoreTailer unpositioned = (StoreTailer) tailer;
-        assertNull(unpositioned.wireForIndex());
-        assertEquals(2, appender.store.lastSequenceNumber(unpositioned));
+        leaveTrackerOnPreviousRecord("true");
+        assertNull(tailer.wireForIndex());
+        assertEquals(2, appender.store.lastSequenceNumber(tailer));
     }
 
     @Test
     void seekReadsTheRequestedRecord() {
-        leaveTrackerOnPreviousRecord();
+        leaveTrackerOnPreviousRecord("true");
         assertTrue(tailer.moveToIndex(appender.lastIndexAppended() - 1));
         try (DocumentContext dc = tailer.readingDocument()) {
             assertTrue(dc.isPresent());
@@ -60,13 +105,13 @@ class WrappedSequenceLookupTest extends IndexingTestCommon {
 
     @Test
     void forwardEndPointsPastTheLastCommittedRecord() {
-        leaveTrackerOnPreviousRecord();
+        leaveTrackerOnPreviousRecord("true");
         assertEquals(appender.lastIndexAppended() + 1, tailer.toEnd().index());
     }
 
     @Test
     void positionLookupCountsTheFinalRecordOnce() throws StreamCorruptedException {
-        leaveTrackerOnPreviousRecord();
+        leaveTrackerOnPreviousRecord("true");
         long position = appender.store.writePosition();
         assertEquals(2, appender.store.sequenceForPosition(appender, position, true));
         assertEquals(1, appender.store.sequenceForPosition(appender, position, false));

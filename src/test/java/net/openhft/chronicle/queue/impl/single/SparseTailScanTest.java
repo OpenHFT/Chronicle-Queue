@@ -3,14 +3,22 @@
  */
 package net.openhft.chronicle.queue.impl.single;
 
-import net.openhft.chronicle.queue.RollCycle;
+import net.openhft.chronicle.core.io.Closeable;
+import net.openhft.chronicle.core.time.SetTimeProvider;
+import net.openhft.chronicle.queue.QueueTestCommon;
 import net.openhft.chronicle.queue.impl.ExcerptContext;
 import net.openhft.chronicle.queue.rollcycles.SparseRollCycles;
 import net.openhft.chronicle.wire.BinaryWire;
 import net.openhft.chronicle.wire.Wire;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.StreamCorruptedException;
+import java.nio.file.Path;
 
 import static org.easymock.EasyMock.createMock;
 import static org.easymock.EasyMock.expect;
@@ -18,14 +26,45 @@ import static org.easymock.EasyMock.replay;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-class SparseTailScanTest extends IndexingTestCommon {
-    @Override
-    RollCycle rollCycle() {
-        return SparseRollCycles.HUGE_DAILY_XSPARSE;
+@ResourceLock(Resources.SYSTEM_PROPERTIES)
+class SparseTailScanTest extends QueueTestCommon {
+    @TempDir
+    Path directory;
+    private SingleChronicleQueue queue;
+    private StoreAppender appender;
+    private final String previousVerification = System.getProperty(RollCycleEncodeSequence.VERIFY_WRITE_POSITION);
+    private final String previousLookup = System.getProperty(RollCycleEncodeSequence.SPARSE_TAIL_LOOKUP);
+
+    @AfterEach
+    void closeQueue() {
+        try {
+            Closeable.closeQuietly(appender, queue);
+        } finally {
+            setProperty(RollCycleEncodeSequence.VERIFY_WRITE_POSITION, previousVerification);
+            setProperty(RollCycleEncodeSequence.SPARSE_TAIL_LOOKUP, previousLookup);
+        }
     }
 
-    @Test
-    void sparseTailScanReadsOnlyThePublishedRecordAndItsCommittedSuffix() throws StreamCorruptedException {
+    private static void setProperty(String key, String value) {
+        if (value == null)
+            System.clearProperty(key);
+        else
+            System.setProperty(key, value);
+    }
+
+    private void openQueue(String verify, String lookup) {
+        setProperty(RollCycleEncodeSequence.VERIFY_WRITE_POSITION, verify);
+        setProperty(RollCycleEncodeSequence.SPARSE_TAIL_LOOKUP, lookup);
+        queue = SingleChronicleQueueBuilder.builder().path(directory.toFile())
+                .timeProvider(new SetTimeProvider()).rollCycle(SparseRollCycles.HUGE_DAILY_XSPARSE)
+                .testBlockSize().build();
+        appender = (StoreAppender) queue.createAppender();
+    }
+
+    @ParameterizedTest
+    @CsvSource({",,false", "false,indexed,false", "true,,false", "true,unknown,false", "true,indexed,true", "true,writer,true"})
+    void sparseTailScanUsesTheIndexOnlyWhenSelected(String verify, String lookup, boolean indexed) throws StreamCorruptedException {
+        openQueue(verify, lookup);
         for (int i = 0; i < 63; i++)
             appender.writeText("data");
         long published = appender.store.writePosition();
@@ -36,18 +75,20 @@ class SparseTailScanTest extends IndexingTestCommon {
         indexing.writePosition.setValue(published);
         indexing.sequence.setSequence(62, published);
 
-        assertTailLookup(63, 3); // Published record, committed suffix, unwritten header.
+        assertTailLookup(63, 3, indexed, Boolean.parseBoolean(verify));
     }
 
-    @Test
-    void writerCanIdentifyTheTailMoreThanOnePositionPeriodFromTheIndex() throws StreamCorruptedException {
+    @ParameterizedTest
+    @CsvSource({"true,,false", "false,writer,false", "true,indexed,false", "true,writer,true"})
+    void longSparseScanUsesLocalWritesOnlyInWriterMode(String verify, String lookup, boolean writer) throws StreamCorruptedException {
+        openQueue(verify, lookup);
         appender.writeBytes(bytes -> bytes.writeSkip(1 << 16));
         for (int i = 1; i < 256; i++)
             appender.writeText("data");
-        assertTailLookup(255, 2); // Final record and unwritten header.
+        assertTailLookup(255, 2, writer, Boolean.parseBoolean(verify));
     }
 
-    private void assertTailLookup(long sequence, int headers) throws StreamCorruptedException {
+    private void assertTailLookup(long sequence, int shortScan, boolean optimised, boolean verified) throws StreamCorruptedException {
         class CountingWire extends BinaryWire {
             int headers;
 
@@ -68,10 +109,16 @@ class SparseTailScanTest extends IndexingTestCommon {
         expect(reader.wireForIndex()).andStubReturn(wire);
         replay(reader);
         assertEquals(sequence, appender.store.sequenceForPosition(reader, Long.MAX_VALUE, true));
-        assertEquals(headers, counter.headers);
+        if (optimised)
+            assertEquals(shortScan, counter.headers);
+        else
+            assertTrue(counter.headers > shortScan);
 
         counter.headers = 0;
         assertEquals(sequence, appender.store.lastSequenceNumber(reader));
-        assertEquals(headers, counter.headers);
+        if (optimised)
+            assertEquals(shortScan, counter.headers);
+        else if (verified)
+            assertTrue(counter.headers > shortScan);
     }
 }
