@@ -3,6 +3,7 @@
  */
 package net.openhft.chronicle.queue.impl.single;
 
+import net.openhft.chronicle.core.io.BackgroundResourceReleaser;
 import net.openhft.chronicle.core.io.Closeable;
 import net.openhft.chronicle.core.time.SetTimeProvider;
 import net.openhft.chronicle.queue.QueueTestCommon;
@@ -40,6 +41,8 @@ class WrappedSequenceLookupTest extends QueueTestCommon {
     void closeQueue() {
         try {
             Closeable.closeQuietly(tailer, appender, queue);
+            // JUnit deletes the owned directory next; finish deferred unmapping first on Windows.
+            BackgroundResourceReleaser.releasePendingResources();
         } finally {
             setVerification(previous);
         }
