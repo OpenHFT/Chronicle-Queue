@@ -17,6 +17,7 @@ import org.jetbrains.annotations.NotNull;
 import java.io.Closeable;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -247,30 +248,47 @@ public class ChronicleHistoryReader implements HistoryReader, Closeable {
             printPercentilesSummary();
     }
 
-    /**
-     * Prints a percentile-based summary of the histograms.
-     */
-    private void printPercentilesSummary() {
-        // we should also consider the case where >1 output messages are from 1 incoming
+    private static final double[] TABLE_PERCENTILES = {0.5, 0.9, 0.99, 0.999, 0.9999, 0.99999, 0.999999, 1.0};
+    private static final String[] TABLE_ROWS = {"count:", "50:", "90:", "99:", "99.9:", "99.99:", "99.999:", "99.9999:", "worst:"};
 
-        if (histos.size() == 0) {
+    /** Print only the percentile values available for each histogram, under their matching labels. */
+    private void printPercentilesSummary() {
+        if (histos.isEmpty()) {
             messageSink.accept("No data");
             return;
         }
-        int counter = 0;
         messageSink.accept("Timings below in " + timeUnit.name());
-        final StringBuilder sb = new StringBuilder("sourceId        ");
-        histos.forEach((id, histogram) -> sb.append(String.format("%12s ", id)));
-        messageSink.accept(sb.toString());
-        messageSink.accept("count:  " + count());
-        messageSink.accept("50:     " + percentiles(counter++));
-        messageSink.accept("90:     " + percentiles(counter++));
-        messageSink.accept("99:     " + percentiles(counter++));
-        messageSink.accept("99.9:   " + percentiles(counter++));
-        messageSink.accept("99.99:  " + percentiles(counter++));
-        messageSink.accept("99.999: " + percentiles(counter++));
-        messageSink.accept("99.9999:" + percentiles(counter++));
-        messageSink.accept("worst:  " + percentiles(-1));
+        StringBuilder header = new StringBuilder("sourceId        ");
+        StringBuilder[] rows = new StringBuilder[TABLE_ROWS.length];
+        for (int i = 0; i < rows.length; i++)
+            rows[i] = new StringBuilder(String.format(java.util.Locale.ROOT, "%-16s", TABLE_ROWS[i]));
+
+        for (Map.Entry<String, Histogram> entry : histos.entrySet()) {
+            Histogram histogram = entry.getValue();
+            double[] fractions = Histogram.percentilesFor(histogram.totalCount());
+            double[] values = histogram.getPercentiles();
+            String[] cells = new String[rows.length];
+            cells[0] = Long.toString(histogram.totalCount());
+            for (int i = 0; i < TABLE_PERCENTILES.length; i++) {
+                int index = Arrays.binarySearch(fractions, TABLE_PERCENTILES[i]);
+                cells[i + 1] = index < 0 ? "" : Long.toString(timeUnit.convert((long) values[index], TimeUnit.NANOSECONDS));
+            }
+            int width = Math.max(12, entry.getKey().length());
+            for (String cell : cells)
+                width = Math.max(width, cell.length());
+            appendCell(header, entry.getKey(), width);
+            for (int i = 0; i < rows.length; i++)
+                appendCell(rows[i], cells[i], width);
+        }
+        messageSink.accept(header.toString());
+        for (StringBuilder row : rows)
+            messageSink.accept(row.toString());
+    }
+
+    private static void appendCell(StringBuilder row, String cell, int width) {
+        for (int i = cell.length(); i < width; i++)
+            row.append(' ');
+        row.append(cell).append(' ');
     }
 
     /**
@@ -298,39 +316,6 @@ public class ChronicleHistoryReader implements HistoryReader, Closeable {
      */
     private double offset(double[] percentiles, int offset) {
         return offset >= 0 ? percentiles[offset] : percentiles[percentiles.length + offset];
-    }
-
-    /**
-     * Returns a formatted string representing the count of messages processed by each histogram.
-     *
-     * @return A string representing the message counts
-     */
-    private String count() {
-        final StringBuilder sb = new StringBuilder("        ");
-        histos.forEach((id, histogram) -> sb.append(String.format("%12d ", histogram.totalCount())));
-        return sb.toString();
-    }
-
-    /**
-     * Returns a formatted string representing the percentile values for the histograms.
-     *
-     * @param index The index of the percentile to retrieve
-     * @return A string representing the percentile values
-     */
-    private String percentiles(final int index) {
-        final StringBuilder sb = new StringBuilder("        ");
-        histos.forEach((id, histogram) -> {
-            double[] percentiles = histogram.getPercentiles();
-            if (index >= percentiles.length - 1) {
-                sb.append(String.format("%12s ", " "));
-                return;
-            }
-            int myIndex = index;
-            if (myIndex == -1) myIndex = percentiles.length - 1;
-            double value = percentiles[myIndex];
-            sb.append(String.format("%12d ", timeUnit.convert((long) value, TimeUnit.NANOSECONDS)));
-        });
-        return sb.toString();
     }
 
     /**
