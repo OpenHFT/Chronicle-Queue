@@ -1310,9 +1310,9 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                     longValue = metaStoreMap.get(keyBytes);
                     if (longValue == null || longValue.isClosed()) {
                         longValue = metaStore.acquireValueFor(key, defaultValue);
-                        int length = key.length();
+                        int length = Math.toIntExact(keyBytes.readRemaining());
                         HeapBytesStore<byte[]> key2 = HeapBytesStore.wrap(new byte[length]);
-                        key2.write(0, keyBytes, 0, length);
+                        key2.write(0, keyBytes, keyBytes.readPosition(), length);
                         metaStoreMap.put(key2, longValue);
                         return longValue;
                     }
