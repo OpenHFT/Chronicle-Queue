@@ -4,6 +4,7 @@
 package net.openhft.chronicle.queue.impl.single;
 
 import net.openhft.chronicle.bytes.MappedFile;
+import net.openhft.chronicle.core.Jvm;
 import net.openhft.chronicle.core.Maths;
 import net.openhft.chronicle.core.values.LongValue;
 import net.openhft.chronicle.core.values.TwoLongValue;
@@ -17,11 +18,19 @@ import java.util.concurrent.atomic.AtomicReference;
  * It is responsible for encoding the sequence and position, and handling sequence retrieval.
  */
 class RollCycleEncodeSequence implements Sequence {
+    static final String VERIFY_WRITE_POSITION = "chronicle.queue.verifyWritePosition";
+    final boolean verifyWritePosition = Jvm.getBoolean(VERIFY_WRITE_POSITION);
+    static final String SPARSE_TAIL_LOOKUP = "chronicle.queue.sparseTailLookup";
+    static final String READER_LOOKUP = "reader";
+    final boolean indexedTailLookup;
+    final boolean readerTailLookup;
+    private final boolean writerTailLookup;
     private final TwoLongValue writePositionAndSequence;
     private final int cycleShift;
     private final long sequenceMask;
     private final long positionMask;
-    private volatile TailPosition localTail;
+    private volatile long writerPosition;
+    private volatile long writerSequence;
     private MappedFile mappedFile;
     private AtomicReference<TailPosition> queueTail;
 
@@ -36,6 +45,10 @@ class RollCycleEncodeSequence implements Sequence {
         this.cycleShift = Math.max(32, Maths.intLog2(indexCount) * 2 + Maths.intLog2(indexSpacing));
         this.sequenceMask = (1L << cycleShift) - 1;
         this.positionMask = -1L >>> cycleShift;
+        String lookup = verifyWritePosition ? Jvm.getProperty(SPARSE_TAIL_LOOKUP) : null;
+        this.readerTailLookup = READER_LOOKUP.equals(lookup);
+        this.writerTailLookup = readerTailLookup || "writer".equals(lookup);
+        this.indexedTailLookup = writerTailLookup || "indexed".equals(lookup);
         this.writePositionAndSequence = writePositionAndSequence instanceof TwoLongValue ?
                 (TwoLongValue) writePositionAndSequence : null;
     }
@@ -59,20 +72,12 @@ class RollCycleEncodeSequence implements Sequence {
     }
 
     void rememberPosition(long position, long sequence) {
-        if (position <= positionMask)
+        if (queueTail == null || position <= positionMask)
             return;
-        TailPosition previous = tailPosition();
+        TailPosition previous = queueTail.get();
         if (previous != null && previous.get() == mappedFile && position - previous.position <= positionMask)
             return;
-        TailPosition next = new TailPosition(mappedFile, position, sequence);
-        if (queueTail == null)
-            localTail = next;
-        else
-            queueTail.compareAndSet(previous, next);
-    }
-
-    private TailPosition tailPosition() {
-        return queueTail == null ? localTail : queueTail.get();
+        queueTail.compareAndSet(previous, new TailPosition(mappedFile, position, sequence));
     }
 
     /**
@@ -87,7 +92,13 @@ class RollCycleEncodeSequence implements Sequence {
             return;
         long value = toLongValue(position, sequence);
         writePositionAndSequence.setOrderedValue2(value);
-        rememberPosition(position, sequence);
+        if (readerTailLookup && queueTail != null) {
+            rememberPosition(position, sequence);
+        } else if (writerTailLookup && position > positionMask && position - writerPosition > positionMask) {
+            // Queue writers hold the write lock. Publish the sequence before its full position.
+            writerSequence = sequence;
+            writerPosition = position;
+        }
     }
 
     /**
@@ -145,20 +156,34 @@ class RollCycleEncodeSequence implements Sequence {
      * did not advance between the caller reading the full position and us reading the tracker.
      */
     long getSequenceAt(long position) {
+        if (!verifyWritePosition)
+            return getSequence(position);
         return getSequenceAt(position, 0, 0);
     }
 
     long getSequenceAt(long position, long indexedPosition, long indexedSequence) {
-        // A matching tracker must describe a record between the indexed record and
-        // the published position. Its low bits are unique within one position period.
+        // The tracker's low bits are unique within one position period of the indexed record.
         if (position < indexedPosition)
             return Sequence.NOT_FOUND;
         if (position - indexedPosition > positionMask) {
-            TailPosition tail = tailPosition();
-            if (tail == null || tail.get() != mappedFile ||
-                    position < tail.position || position - tail.position > positionMask)
+            if (!writerTailLookup)
                 return Sequence.NOT_FOUND;
-            indexedSequence = Math.max(indexedSequence, tail.sequence);
+            long written;
+            long writtenSequence;
+            if (readerTailLookup && queueTail != null) {
+                TailPosition tail = queueTail.get();
+                if (tail == null || tail.get() != mappedFile)
+                    return Sequence.NOT_FOUND;
+                written = tail.position;
+                writtenSequence = tail.sequence;
+            } else {
+                written = writerPosition;
+                // Reading a later writer sequence only tightens this lower bound.
+                writtenSequence = writerSequence;
+            }
+            if (position < written || position - written > positionMask)
+                return Sequence.NOT_FOUND;
+            indexedSequence = Math.max(indexedSequence, writtenSequence);
         }
         long sequence = getSequence(position);
         if (sequence >= 0 && sequence < indexedSequence)

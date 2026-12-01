@@ -595,12 +595,18 @@ class SCQIndexing extends AbstractCloseable implements Indexing, Demarshallable,
         assert toPosition >= 0;
         Bytes<?> bytes = wire.bytes();
         long lastAddress = writePosition.getVolatileValue();
-        if (lastAddress > startAddress && (toPosition == lastAddress || toPosition == Long.MAX_VALUE)) {
-            long lastIndex = sequence.getSequenceAt(lastAddress, startAddress, indexOfNext);
-            if (lastIndex >= 0) {
-                startAddress = lastAddress;
-                indexOfNext = lastIndex;
-            }
+        boolean useTracker;
+        long lastIndex;
+        if (sequence.indexedTailLookup) {
+            useTracker = lastAddress > startAddress && (toPosition == lastAddress || toPosition == Long.MAX_VALUE);
+            lastIndex = useTracker ? sequence.getSequenceAt(lastAddress, startAddress, indexOfNext) : Sequence.NOT_FOUND;
+        } else {
+            lastIndex = sequence.getSequenceAt(lastAddress);
+            useTracker = lastAddress > 0 && toPosition == lastAddress;
+        }
+        if (useTracker && lastIndex >= 0) {
+            startAddress = lastAddress;
+            indexOfNext = lastIndex;
         }
         bytes.readPositionUnlimited(startAddress);
         long i = indexOfNext - 1;
@@ -610,7 +616,8 @@ class SCQIndexing extends AbstractCloseable implements Indexing, Demarshallable,
         while (bytes.readPosition() <= toPosition) {
             WireIn.HeaderType headerType = wire.readDataHeader(true);
             if (toPosition == Long.MAX_VALUE && (headerType == WireIn.HeaderType.EOF || headerType == WireIn.HeaderType.NONE)) {
-                sequence.rememberPosition(lastDataPosition, i);
+                if (sequence.readerTailLookup)
+                    sequence.rememberPosition(lastDataPosition, i);
                 return i;
             }
             if (headerType == WireIn.HeaderType.EOF)
@@ -629,7 +636,8 @@ class SCQIndexing extends AbstractCloseable implements Indexing, Demarshallable,
                     // Skip metadata
                     break;
                 case DATA:
-                    lastDataPosition = bytes.readPosition();
+                    if (sequence.readerTailLookup)
+                        lastDataPosition = bytes.readPosition();
                     ++i;
                     break;
                 case EOF:
@@ -1007,6 +1015,8 @@ class SCQIndexing extends AbstractCloseable implements Indexing, Demarshallable,
                 if (sequence == Sequence.NOT_FOUND_RETRY)
                     continue;
                 if (sequence == Sequence.NOT_FOUND) {
+                    if (!sequence1.readerTailLookup)
+                        return -1;
                     try {
                         long last = sequenceForPosition(wire, Long.MAX_VALUE, true);
                         return last < 0 ? -1 : last + 1;
