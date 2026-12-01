@@ -36,6 +36,8 @@ import java.util.concurrent.TimeUnit;
  * a queue and supports efficient roll cycles and indexing.
  */
 public class SingleChronicleQueueStore extends AbstractCloseable implements WireStore {
+    static final String TRUNCATE_COMPLETED_ROLLS = "chronicle.queue.truncateCompletedRolls";
+
 
     static {
         ClassAliasPool.CLASS_ALIASES.addAlias(SCQIndexing.class);
@@ -548,6 +550,8 @@ public class SingleChronicleQueueStore extends AbstractCloseable implements Wire
     // Best-effort cleanup must report even Errors without terminating the shared background releaser.
     @SuppressWarnings("java:S1181")
     static void truncateIfEOF(Wire wire, MappedFile file) {
+        if (!Jvm.getBoolean(TRUNCATE_COMPLETED_ROLLS))
+            return;
         final long end = wire.bytes().writePosition();
         // BinaryWire: END_OF_DATA then C3 'E' 'O' 'F', just written by this thread.
         // Use a plain long read: the marker need only be four-byte aligned.

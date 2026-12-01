@@ -18,6 +18,8 @@ import net.openhft.chronicle.queue.ExcerptTailer;
 import net.openhft.chronicle.queue.rollcycles.TestRollCycles;
 import net.openhft.chronicle.wire.BinaryWire;
 import net.openhft.chronicle.wire.Wires;
+import org.junit.After;
+import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -31,6 +33,21 @@ import static org.junit.Assume.assumeFalse;
 
 public class MinimalEofTruncationTest {
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
+    private String previous;
+
+    @Before
+    public void enableTruncation() {
+        previous = System.setProperty(SingleChronicleQueueStore.TRUNCATE_COMPLETED_ROLLS, "true");
+    }
+
+    @After
+    public void restoreTruncation() {
+        if (previous == null)
+            System.clearProperty(SingleChronicleQueueStore.TRUNCATE_COMPLETED_ROLLS);
+        else
+            System.setProperty(SingleChronicleQueueStore.TRUNCATE_COMPLETED_ROLLS, previous);
+    }
+
     @Test public void saturatedReleaserSkipsInlineCleanupAndReleasesReservation() throws Exception {
         assumeFalse(OS.isWindows());
         BackgroundResourceReleaser.releasePendingResources();
@@ -198,6 +215,20 @@ public class MinimalEofTruncationTest {
         }
     }
     @Test public void twoWritersRollResumeAndReadBack() throws Exception {
+        checkTwoWritersRoll(!OS.isWindows());
+    }
+
+    @Test public void completedRollsKeepTheirSizeByDefault() throws Exception {
+        System.clearProperty(SingleChronicleQueueStore.TRUNCATE_COMPLETED_ROLLS);
+        checkTwoWritersRoll(false);
+    }
+
+    @Test public void completedRollsKeepTheirSizeWhenDisabled() throws Exception {
+        System.setProperty(SingleChronicleQueueStore.TRUNCATE_COMPLETED_ROLLS, "false");
+        checkTwoWritersRoll(false);
+    }
+
+    private void checkTwoWritersRoll(boolean expectTruncation) throws Exception {
         File dir = temporary.newFolder();
         SetTimeProvider time = new SetTimeProvider(1000);
         try (SingleChronicleQueue first = queue(dir, time);
@@ -209,10 +240,10 @@ public class MinimalEofTruncationTest {
             long padded = old.length();
             time.advanceMillis(1000); a.writeText("a-after");
             BackgroundResourceReleaser.releasePendingResources();
-            if (OS.isWindows())
-                assertEquals("Windows must defer live truncation", padded, old.length());
-            else
+            if (expectTruncation)
                 assertTrue("completed cycle should shrink", old.length() < padded);
+            else
+                assertEquals("completed cycle must retain its padding", padded, old.length());
             b.writeText("b-after");
             try (ExcerptTailer tailer = first.createTailer()) {
                 assertEquals("a-before", tailer.readText()); assertEquals("b-before", tailer.readText());

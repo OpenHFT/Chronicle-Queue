@@ -4,6 +4,7 @@
 package net.openhft.chronicle.queue.impl.single;
 
 import net.openhft.chronicle.bytes.PageUtil;
+import net.openhft.chronicle.core.Jvm;
 import net.openhft.chronicle.core.OS;
 import net.openhft.chronicle.core.time.SetTimeProvider;
 import net.openhft.chronicle.queue.ExcerptAppender;
@@ -50,8 +51,9 @@ public class TestSecondlyIndexSizeTest extends QueueTestCommon {
         assertNotNull(rolls);
         assertEquals(30, rolls.length);
         java.util.Arrays.sort(rolls);
+        boolean shrink = !OS.isWindows() && Jvm.getBoolean(SingleChronicleQueueStore.TRUNCATE_COMPLETED_ROLLS);
         for (int i = 0; i < rolls.length; i++) {
-            long expected = OS.isWindows() || i == rolls.length - 1 ? expectedFileLength
+            long expected = !shrink || i == rolls.length - 1 ? expectedFileLength
                     : Math.min(expectedFileLength, completedLengths.get(rolls[i]));
             assertEquals(rolls[i].getName(), expected, rolls[i].length());
         }
