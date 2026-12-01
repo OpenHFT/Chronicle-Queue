@@ -166,9 +166,11 @@ usage: ChronicleHistoryReaderMain -d <directory> [-h] [-i <ignore>] [-m] [-p] [-
  -m                  By method
  -p                  Show progress
  -t <time unit>      Time unit, e.g. NANOSECONDS, MICROSECONDS, MILLISECONDS or SECONDS (case-insensitive; nanos, micros and millis also accepted). Default NANOSECONDS
- -u <histo offset>   Summary output. Instead of histograms, will show one value only, in CSV format. Set this to 0 for 50th, 1 for 90th etc., -1 for worst
+ -u <histo offset>   CSV percentile offset per histogram. Use 0 for 50th, 1 for 90th, 2 for 99th or -1 for worst.
  -w <window>         Window duration in time unit, must not be negative. Instead of one output at the end, will output every window period
 ----
+
+Other offsets index each histogram's own percentile list. They must exist in every column and can select different percentiles as sample counts vary.
 
 An option value that cannot be parsed, such as `-w abc`, `-i 1e3` or a negative `-w`, prints `Invalid value for -<option>: <value>` with the usage and exits with status 1.
 

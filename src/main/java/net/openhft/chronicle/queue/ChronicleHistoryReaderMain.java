@@ -233,7 +233,7 @@ public class ChronicleHistoryReaderMain {
         ChronicleReaderMain.addOption(options, "t", "time unit", true, "Time unit, e.g. NANOSECONDS, MICROSECONDS, MILLISECONDS or SECONDS (case-insensitive; nanos, micros and millis also accepted). Default NANOSECONDS", false);
         ChronicleReaderMain.addOption(options, "i", "ignore", true, "How many items to ignore from start", false);
         ChronicleReaderMain.addOption(options, "w", "window", true, "Window duration in time unit, must not be negative. Instead of one output at the end, will output every window period", false);
-        ChronicleReaderMain.addOption(options, "u", "histo offset", true, "Summary output. Instead of histograms, will show one value only, in CSV format. Set this to 0 for 50th, 1 for 90th etc., -1 for worst", false);
+        ChronicleReaderMain.addOption(options, "u", "histo offset", true, "CSV percentile offset per histogram. Use 0 for 50th, 1 for 90th, 2 for 99th or -1 for worst.", false);
         options.addOption(new Option("p", false, "Show progress"));
         options.addOption(new Option("m", false, "By method"));
         return options;
