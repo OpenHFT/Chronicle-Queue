@@ -1673,7 +1673,7 @@ class StoreTailer extends AbstractCloseable
         }
     }
 
-    private long countExcerptsAndRelease(int cycle) {
+    long countExcerptsAndRelease(int cycle) {
         try {
             return moveToCycle(cycle) ? store.lastSequenceNumber(this) + 1 : -1;
         } catch (StreamCorruptedException e) {

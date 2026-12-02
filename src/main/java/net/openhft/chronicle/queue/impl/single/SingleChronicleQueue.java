@@ -1100,7 +1100,7 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
             long lowerSeqNum = rollCycle.toSequenceNumber(fromIndex);
 
             if (lowerCycle + 1 == upperCycle) {
-                long l = tailer.excerptsInCycle(lowerCycle);
+                long l = countWithOwnedTailer(tailer, lowerCycle);
                 result += (l - lowerSeqNum) + upperSeqNum;
                 return result;
             }
@@ -1115,7 +1115,7 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
             if (cycles.first() == lowerCycle) {
                 // because we are inclusive, for example  if we were at the end, then this
                 // is 1 except rather than zero
-                long l = tailer.excerptsInCycle(lowerCycle);
+                long l = countWithOwnedTailer(tailer, lowerCycle);
                 result += (l - lowerSeqNum);
             } else {
                 throw new IllegalStateException("Cycle not found, lower-cycle=" + Long.toHexString(lowerCycle));
@@ -1132,12 +1132,19 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
 
             final long[] array = cycles.stream().mapToLong(i -> i).toArray();
             for (int i = 1; i < array.length - 1; i++) {
-                long x = tailer.excerptsInCycle(Math.toIntExact(array[i]));
+                long x = countWithOwnedTailer(tailer, Math.toIntExact(array[i]));
                 result += x;
             }
 
             return result;
         }
+    }
+
+    private static long countWithOwnedTailer(ExcerptTailer tailer, int cycle) {
+        // countExcerpts owns this cursor. Custom tailers keep their counting semantics.
+        if (tailer.getClass() == StoreTailer.class)
+            return ((StoreTailer) tailer).countExcerptsAndRelease(cycle);
+        return tailer.excerptsInCycle(cycle);
     }
 
     /**
