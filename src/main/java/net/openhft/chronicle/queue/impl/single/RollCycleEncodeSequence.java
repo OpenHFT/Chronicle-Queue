@@ -17,12 +17,16 @@ class RollCycleEncodeSequence implements Sequence {
     // TODO QUEUE-190: Make full write-position verification the default in 2027.x.
     static final String VERIFY_WRITE_POSITION = "chronicle.queue.verifyWritePosition";
     final boolean verifyWritePosition = Jvm.getBoolean(VERIFY_WRITE_POSITION);
-    // TODO QUEUE-190: In 2027.x, use indexed lookup by default for verified sparse tails.
+    // TODO QUEUE-190: In 2027.x, use writer mode by default for verified sparse tails, including indexed lookup.
     static final String SPARSE_TAIL_LOOKUP = "chronicle.queue.sparseTailLookup";
-    final boolean indexedTailLookup = verifyWritePosition && "indexed".equals(Jvm.getProperty(SPARSE_TAIL_LOOKUP));
+    final boolean indexedTailLookup;
+    private final boolean writerTailLookup;
     private final TwoLongValue writePositionAndSequence;
     private final int cycleShift;
     private final long sequenceMask;
+    private final long positionMask;
+    private volatile long writerPosition;
+    private volatile long writerSequence;
 
     /**
      * Constructs an instance of RollCycleEncodeSequence.
@@ -34,6 +38,10 @@ class RollCycleEncodeSequence implements Sequence {
     RollCycleEncodeSequence(LongValue writePositionAndSequence, int indexCount, int indexSpacing) {
         this.cycleShift = Math.max(32, Maths.intLog2(indexCount) * 2 + Maths.intLog2(indexSpacing));
         this.sequenceMask = (1L << cycleShift) - 1;
+        this.positionMask = -1L >>> cycleShift;
+        String lookup = verifyWritePosition ? Jvm.getProperty(SPARSE_TAIL_LOOKUP) : null;
+        this.writerTailLookup = "writer".equals(lookup);
+        this.indexedTailLookup = writerTailLookup || "indexed".equals(lookup);
         this.writePositionAndSequence = writePositionAndSequence instanceof TwoLongValue ?
                 (TwoLongValue) writePositionAndSequence : null;
     }
@@ -50,6 +58,11 @@ class RollCycleEncodeSequence implements Sequence {
             return;
         long value = toLongValue(position, sequence);
         writePositionAndSequence.setOrderedValue2(value);
+        if (writerTailLookup && position > positionMask && position - writerPosition > positionMask) {
+            // Queue writers hold the write lock. Publish the sequence before its full position.
+            writerSequence = sequence;
+            writerPosition = position;
+        }
     }
 
     /**
@@ -114,8 +127,17 @@ class RollCycleEncodeSequence implements Sequence {
 
     long getSequenceAt(long position, long indexedPosition, long indexedSequence) {
         // The tracker's low bits are unique within one position period of the indexed record.
-        if (position < indexedPosition || position - indexedPosition > (-1L >>> cycleShift))
+        if (position < indexedPosition)
             return Sequence.NOT_FOUND;
+        if (position - indexedPosition > positionMask) {
+            if (!writerTailLookup)
+                return Sequence.NOT_FOUND;
+            long written = writerPosition;
+            if (position < written || position - written > positionMask)
+                return Sequence.NOT_FOUND;
+            // Reading a later writer sequence only tightens this lower bound.
+            indexedSequence = Math.max(indexedSequence, writerSequence);
+        }
         long sequence = getSequence(position);
         if (sequence >= 0 && sequence < indexedSequence)
             return Sequence.NOT_FOUND;
