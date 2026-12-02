@@ -60,7 +60,7 @@ class SCQIndexing extends AbstractCloseable implements Indexing, Demarshallable,
     @NotNull
     private final WriteMarshallable indexTemplate;
     LongValue writePosition;
-    Sequence sequence;
+    RollCycleEncodeSequence sequence;
     // visible for testing
     int linearScanCount;
     int linearScanByPositionCount;
@@ -499,7 +499,7 @@ class SCQIndexing extends AbstractCloseable implements Indexing, Demarshallable,
 
         // optimized if the `toIndex` is the last sequence
         long lastAddress = writePosition.getVolatileValue();
-        long lastIndex = this.sequence.getSequence(lastAddress);
+        long lastIndex = this.sequence.getSequenceAt(lastAddress);
         if (toIndex == lastIndex) {
             assert (lastAddress >= knownAddress && lastIndex >= fromKnownIndex);
             knownAddress = lastAddress;
@@ -614,25 +614,36 @@ class SCQIndexing extends AbstractCloseable implements Indexing, Demarshallable,
         linearScanByPositionCount++;
         assert toPosition >= 0;
         Bytes<?> bytes = wire.bytes();
-        long i;
-
-        // Optimized path if the `toPosition` is the last written position.
         long lastAddress = writePosition.getVolatileValue();
-        long lastIndex = useLastSequenceShortcut
-                ? this.sequence.getSequence(lastAddress)
-                : Sequence.NOT_FOUND;
-
-        i = calculateInitialValue(toPosition, indexOfNext, startAddress, bytes,
-                lastAddress, lastIndex, useLastSequenceShortcut);
+        if (useLastSequenceShortcut) {
+            boolean useTracker;
+            long lastIndex;
+            if (sequence.indexedTailLookup) {
+                useTracker = lastAddress > startAddress && (toPosition == lastAddress || toPosition == Long.MAX_VALUE);
+                lastIndex = useTracker ? sequence.getSequenceAt(lastAddress, startAddress, indexOfNext) : Sequence.NOT_FOUND;
+            } else {
+                lastIndex = sequence.getSequenceAt(lastAddress);
+                useTracker = lastAddress > 0 && toPosition == lastAddress;
+            }
+            if (useTracker && lastIndex >= 0) {
+                startAddress = lastAddress;
+                indexOfNext = lastIndex;
+            }
+        }
+        bytes.readPositionUnlimited(startAddress);
+        long i = indexOfNext - 1;
+        long lastDataPosition = 0;
 
         // Scan through the entries until the target position is found or exceeded.
         while (bytes.readPosition() <= toPosition) {
             WireIn.HeaderType headerType = wire.readDataHeader(true);
-            if (headerType == WireIn.HeaderType.EOF) {
-                if (toPosition == Long.MAX_VALUE)
-                    return i;
-                throw new EOFException();
+            if (toPosition == Long.MAX_VALUE && (headerType == WireIn.HeaderType.EOF || headerType == WireIn.HeaderType.NONE)) {
+                if (sequence.readerTailLookup)
+                    sequence.rememberPosition(lastDataPosition, i);
+                return i;
             }
+            if (headerType == WireIn.HeaderType.EOF)
+                throw new EOFException();
 
             if (!inclusive && toPosition == bytes.readPosition())
                 return i;
@@ -640,10 +651,6 @@ class SCQIndexing extends AbstractCloseable implements Indexing, Demarshallable,
             switch (headerType) {
                 case NONE:
                     // Case where no data header is found
-                    if (toPosition == Long.MAX_VALUE) {
-                        return i;
-                    }
-
                     int header = bytes.readVolatileInt(bytes.readPosition());
                     throwIndexNotWritten(toPosition, startAddress, bytes, header);
                     break;
@@ -651,7 +658,8 @@ class SCQIndexing extends AbstractCloseable implements Indexing, Demarshallable,
                     // Skip metadata
                     break;
                 case DATA:
-                    // Increment the index for each valid data entry
+                    if (sequence.readerTailLookup)
+                        lastDataPosition = bytes.readPosition();
                     ++i;
                     break;
                 case EOF:
@@ -672,35 +680,6 @@ class SCQIndexing extends AbstractCloseable implements Indexing, Demarshallable,
         }
 
         return throwPositionNotAtStartOfMessage(toPosition, bytes);
-    }
-
-    /**
-     * Calculates the initial index value to start scanning from, based on whether
-     * the target position is the last written position or a known earlier position.
-     *
-     * @param toPosition   The target position in the wire.
-     * @param indexOfNext  The index of the next known entry.
-     * @param startAddress The starting address for the scan.
-     * @param bytes        The bytes object associated with the wire.
-     * @param lastAddress  The address of the last written entry.
-     * @param lastIndex    The index of the last written entry.
-     * @return The starting index for the scan.
-     */
-    private long calculateInitialValue(long toPosition,
-                                       long indexOfNext,
-                                       long startAddress,
-                                       Bytes<?> bytes,
-                                       long lastAddress,
-                                       long lastIndex,
-                                       boolean useLastSequenceShortcut) {
-        if (useLastSequenceShortcut && lastAddress > 0 && toPosition == lastAddress
-                && lastIndex != Sequence.NOT_FOUND && lastIndex != Sequence.NOT_FOUND_RETRY) {
-            bytes.readPositionUnlimited(toPosition);
-            return lastIndex - 1;
-        } else {
-            bytes.readPositionUnlimited(startAddress);
-            return indexOfNext - 1;
-        }
     }
 
     /**
@@ -765,6 +744,11 @@ class SCQIndexing extends AbstractCloseable implements Indexing, Demarshallable,
         //! sparse index but not the usual last-position shortcut. That shortcut trusts the lossy paired sequence, so
         //! a crash can make an older aliased pair validate a newer full write position and misclassify exact-next.
         return sequenceForPosition(wire, position, inclusive, false);
+    }
+
+    private long sequenceForPosition(@NotNull Wire wire, final long position,
+                                     boolean inclusive) throws StreamCorruptedException {
+        return sequenceForPosition(wire, position, inclusive, true);
     }
 
     private long sequenceForPosition(@NotNull Wire wire,
@@ -1013,7 +997,7 @@ class SCQIndexing extends AbstractCloseable implements Indexing, Demarshallable,
             throws StreamCorruptedException {
         throwExceptionIfClosed();
 
-        Sequence sequence1 = this.sequence;
+        RollCycleEncodeSequence sequence1 = this.sequence;
         if (sequence1 != null) {
             for (int i = 0; i < 128; i++) {
 
@@ -1025,7 +1009,7 @@ class SCQIndexing extends AbstractCloseable implements Indexing, Demarshallable,
                 //! pre-existing non-zero-address scan and deliberately does not claim this changed branch.
                 if (address == 0)
                     break;
-                long sequence = sequence1.getSequence(address);
+                long sequence = sequence1.getSequenceAt(address);
                 if (sequence == Sequence.NOT_FOUND_RETRY)
                     continue;
                 if (sequence == Sequence.NOT_FOUND)
@@ -1082,18 +1066,27 @@ class SCQIndexing extends AbstractCloseable implements Indexing, Demarshallable,
      * @return The last sequence number, or {@code -1} if it cannot be determined.
      */
     public long moveToEnd(final Wire wire) {
-        Sequence sequence1 = this.sequence;
+        RollCycleEncodeSequence sequence1 = this.sequence;
         if (sequence1 != null) {
             for (int i = 0; i < 128; i++) {
 
                 long endAddress = writePosition.getVolatileValue(0);
                 if (endAddress == 0)
                     return -1;
-                long sequence = sequence1.getSequence(endAddress);
+                long sequence = sequence1.getSequenceAt(endAddress);
                 if (sequence == Sequence.NOT_FOUND_RETRY)
                     continue;
-                if (sequence == Sequence.NOT_FOUND)
-                    return -1;
+                if (sequence == Sequence.NOT_FOUND) {
+                    if (!sequence1.readerTailLookup)
+                        return -1;
+                    try {
+                        long last = sequenceForPosition(wire, Long.MAX_VALUE, true);
+                        return last < 0 ? -1 : last + 1;
+                    } catch (StreamCorruptedException e) {
+                        // Let the tailer use its existing recovery path.
+                        return -1;
+                    }
+                }
 
                 Bytes<?> bytes = wire.bytes();
                 if (wire.usePadding())
