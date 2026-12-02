@@ -458,6 +458,14 @@ public class ChronicleReaderTest extends QueueTestCommon {
     }
 
     @Test
+    public void zeroHistorySkipsExistingRecords() {
+        basicReader().historyRecords(0).execute();
+        assertTrue(capturedOutput.isEmpty());
+        basicReader().inReverseOrder().historyRecords(0).execute();
+        assertTrue(capturedOutput.isEmpty());
+    }
+
+    @Test
     public void shouldReturnNoMoreThanTheSpecifiedNumberOfMaxRecords() {
         basicReader().historyRecords(5).execute();
 
