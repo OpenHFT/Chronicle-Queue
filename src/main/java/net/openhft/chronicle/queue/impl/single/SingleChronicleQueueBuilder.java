@@ -946,6 +946,8 @@ public class SingleChronicleQueueBuilder extends SelfDescribingMarshallable impl
     /**
      * Sets the block size for memory-mapped files used by the queue.
      * The block size must be at least {@link #SMALL_BLOCK_SIZE}.
+     * Blocks of 4 GiB or larger have a 1 GiB overlap. The document header
+     * can represent an encoded body of at most 1 GiB minus one byte.
      *
      * @param blockSize the block size in bytes
      * @return the current builder instance for method chaining
