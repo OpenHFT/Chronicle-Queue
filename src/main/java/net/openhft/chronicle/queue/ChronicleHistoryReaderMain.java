@@ -70,7 +70,7 @@ public class ChronicleHistoryReaderMain {
             try {
                 chronicleHistoryReader.withTimeUnit(parseTimeUnit(value));
             } catch (IllegalArgumentException e) {
-                invalidOption('t', value);
+                invalidOption('t', value, e);
             }
         }
         if (commandLine.hasOption('i')) {
@@ -78,7 +78,7 @@ public class ChronicleHistoryReaderMain {
             try {
                 chronicleHistoryReader.withIgnore(Long.parseLong(value.trim()));
             } catch (NumberFormatException e) {
-                invalidOption('i', value);
+                invalidOption('i', value, e);
             }
         }
         if (commandLine.hasOption('w')) {
@@ -87,7 +87,7 @@ public class ChronicleHistoryReaderMain {
                 // withMeasurementWindow rejects a negative window
                 chronicleHistoryReader.withMeasurementWindow(Long.parseLong(value.trim()));
             } catch (IllegalArgumentException e) {
-                invalidOption('w', value);
+                invalidOption('w', value, e);
             }
         }
         if (commandLine.hasOption('u')) {
@@ -95,7 +95,7 @@ public class ChronicleHistoryReaderMain {
             try {
                 chronicleHistoryReader.withSummaryOutput(Integer.parseInt(value.trim()));
             } catch (NumberFormatException e) {
-                invalidOption('u', value);
+                invalidOption('u', value, e);
             }
         }
     }
@@ -127,12 +127,13 @@ public class ChronicleHistoryReaderMain {
      *
      * @param option the option letter
      * @param value  the value that could not be used
+     * @param cause  the original option failure
      */
-    private void invalidOption(char option, String value) {
+    private void invalidOption(char option, String value, IllegalArgumentException cause) {
         final String message = "Invalid value for -" + option + ": " + value;
         printHelpAndExit(options(), 1, message);
         // only reached if exit(int) has been overridden to return
-        throw new IllegalArgumentException(message);
+        throw new IllegalArgumentException(message, cause);
     }
 
     /**

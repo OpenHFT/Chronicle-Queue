@@ -26,6 +26,31 @@ public class ChronicleHistoryReaderOptionsTest {
     Path dir;
 
     @Test
+    public void returningFromExitKeepsTheOptionFailureAsCause() {
+        class EmbeddedMain extends ChronicleHistoryReaderMain {
+            @Override
+            protected void exit(int status) {
+                assertEquals(1, status);
+            }
+        }
+        EmbeddedMain main = new EmbeddedMain();
+        assertCause(main, "-i", "many", NumberFormatException.class);
+        assertCause(main, "-u", "2147483648", NumberFormatException.class);
+        assertCause(main, "-w", "weeks", NumberFormatException.class);
+        assertCause(main, "-t", "fortnights", IllegalArgumentException.class);
+        assertCause(main, "-w", "-1", IllegalArgumentException.class);
+    }
+
+    private void assertCause(ChronicleHistoryReaderMain main, String option, String value,
+                             Class<? extends IllegalArgumentException> expected) {
+        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> main.run(new String[]{"-d", dir.toString(), option, value}));
+        assertEquals("Invalid value for " + option + ": " + value, failure.getMessage());
+        assertNotNull(failure.getCause());
+        assertEquals(expected, failure.getCause().getClass());
+    }
+
+    @Test
     public void negativeMeasurementWindowIsRejected() {
         try (ChronicleHistoryReader reader = new ChronicleHistoryReader()) {
             try {
