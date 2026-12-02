@@ -1482,8 +1482,13 @@ class StoreAppender extends AbstractCloseable
 
             prepared = true;
             assert isInsideHeader(wire);
-            beforeAppend(wire, wire.headerNumber() + 1);
             Bytes<?> wireBytes = wire.bytes();
+            if (bytes.readRemaining() > wireBytes.writeRemaining()) {
+                position0(lastPosition, lastPosition, wireBytes);
+                ((InternalWire) wire).forceNotInsideHeader();
+                throw new BufferOverflowException();
+            }
+            beforeAppend(wire, wire.headerNumber() + 1);
             wireBytes.write(bytes);
             publishing = true;
             wire.updateHeader(positionOfHeader, false, 0);
@@ -2019,6 +2024,10 @@ class StoreAppender extends AbstractCloseable
             try {
                 final Bytes<?> bytes0 = context.wire().bytes();
                 bytes0.readPosition(bytes0.writePosition());
+                if (bytes.readRemaining() > bytes0.writeRemaining()) {
+                    context.rollbackOnClose();
+                    throw new BufferOverflowException();
+                }
                 bytes0.write(bytes);
             } finally {
                 context.close(false);
@@ -2596,7 +2605,8 @@ class StoreAppender extends AbstractCloseable
                 // zero out all contents...
                 final Bytes<?> bytes = wire.bytes();
                 try {
-                    for (long i = positionOfHeader; i <= bytes.writePosition(); i++)
+                    long clearEnd = bytes.writePosition() + Math.min(1, bytes.writeRemaining());
+                    for (long i = positionOfHeader; i < clearEnd; i++)
                         bytes.writeByte(i, (byte) 0);
                     long lastPosition = StoreAppender.this.lastPosition;
                     position0(lastPosition, lastPosition, bytes);
