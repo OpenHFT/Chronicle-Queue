@@ -40,6 +40,7 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
@@ -2289,36 +2290,37 @@ public class SingleChronicleQueueTest extends QueueTestCommon {
         for (int i = 0; i < 5; i++) sb.append(UUID.randomUUID());
         String text = sb.toString();
 
-        try (ChronicleQueue q = builder(getTmpDir(), this.wireType)
+        ChronicleQueue q = builder(getTmpDir(), this.wireType)
                 .rollCycle(TEST_SECONDLY)
-                .build()) {
-
-            System.err.println(q.file());
+                .testBlockSize()
+                .build();
+        // The Enterprise subclass can interrupt this body after five seconds. Join writers before closing their queue.
+        // TestWorkerScopeTest controls failure, interrupted cleanup and a worker surviving the shutdown deadline.
+        try (TestWorkerScope workers = new TestWorkerScope(q::close)) {
 
             int size = 50_000;
             int threadCount = 8;
             int sizePerThread = size / threadCount;
-            CountDownLatch latch = new CountDownLatch(threadCount);
-
             for (int j = 0; j < threadCount; j++) {
-                new Thread(() -> {
+                workers.start(() -> {
                     try (final ExcerptAppender appender = q.createAppender()) {
-                        for (int i = 0; i < sizePerThread; i++)
+                        for (int i = 0; i < sizePerThread && !workers.isStopping(); i++)
                             writeTestDocument(appender, text);
                     }
-                    latch.countDown();
-                }).start();
+                });
             }
 
-            latch.await();
+            workers.awaitCompletion();
 
-            ExcerptTailer tailer = q.createTailer(named ? "named" : null);
-            for (int i = 0; i < size; i++) {
-                try (DocumentContext dc = tailer.readingDocument(false)) {
-                    long index = dc.index();
-                    long actual = dc.wire().read("key").int64();
+            try (ExcerptTailer tailer = q.createTailer(named ? "named" : null)) {
+                for (int i = 0; i < size; i++) {
+                    try (DocumentContext dc = tailer.readingDocument(false)) {
+                        assertTrue("Missing appended record " + i, dc.isPresent());
+                        long index = dc.index();
+                        long actual = dc.wire().read("key").int64();
 
-                    assertEquals(toTextIndex(q, index), toTextIndex(q, actual));
+                        assertEquals(toTextIndex(q, index), toTextIndex(q, actual));
+                    }
                 }
             }
         }
@@ -3654,36 +3656,88 @@ public class SingleChronicleQueueTest extends QueueTestCommon {
     }
 
     @Test
-    public void shouldWaitForConditionWhenCreatingAppender() throws TimeoutException {
+    public void shouldWaitForConditionWhenCreatingAppender() throws TimeoutException, InterruptedException {
         File tmpDir = getTmpDir();
         AtomicBoolean gotAppender = new AtomicBoolean(false);
         ReentrantLock createAppenderLock = new ReentrantLock();
         final Condition createAppenderCondition = createAppenderLock.newCondition();
+        CountDownLatch entered = new CountDownLatch(1);
+        AtomicReference<Throwable> workerFailure = new AtomicReference<>();
         try (final SingleChronicleQueue queue = SingleChronicleQueueBuilder.single(tmpDir)
                 .wireType(wireType)
+                .testBlockSize()
                 .createAppenderConditionCreator(q -> createAppenderCondition)
                 .build()) {
-            new Thread(() -> {
+            //! A sleep does not establish that the worker reached Condition.await; an early signal is lost.
+            //! Publish entry while holding its lock, then acquire that lock before signalling. Keep the
+            //! existing one-second appender deadline and always join before closing the queue.
+            //! Control: shouldWaitForConditionWhenCreatingAppender across all wire/named combinations.
+            //! Regressions: SingleChronicleQueueTest#shouldWaitForConditionWhenCreatingAppender and
+            //! SingleChronicleQueueTest#doesNotSignalAnUnreadyAppender. Replacing entry-wait with sleep
+            //! signals an unready condition and fails the latter deterministic rejection assertion.
+            Thread worker = new Thread(() -> {
                 createAppenderLock.lock();
-                try (final ExcerptAppender appender = queue.createAppender()) {
-                    gotAppender.set(true);
+                try {
+                    entered.countDown();
+                    try (final ExcerptAppender appender = queue.createAppender()) {
+                        gotAppender.set(true);
+                    }
+                } catch (Throwable failure) {
+                    workerFailure.set(failure);
+                } finally {
+                    createAppenderLock.unlock();
                 }
-            }).start();
-
-            // Assert createAppender is blocked
-            Jvm.pause(100L);
-            assertFalse(gotAppender.get());
-
-            // Release
-            createAppenderLock.lock();
-            createAppenderCondition.signal();
-            createAppenderLock.unlock();
-
-            // Assert appender is acquired
-            YieldingPauser pauser = new YieldingPauser(0);
-            while (!gotAppender.get()) {
-                pauser.pause(1, TimeUnit.SECONDS);
+            }, "condition-appender-test");
+            worker.start();
+            try {
+                signalReadyAppender(entered, createAppenderLock, createAppenderCondition, gotAppender);
+                YieldingPauser pauser = new YieldingPauser(0);
+                while (!gotAppender.get() && workerFailure.get() == null)
+                    pauser.pause(1, TimeUnit.SECONDS);
+            } finally {
+                if (!gotAppender.get())
+                    worker.interrupt();
+                worker.join(1000);
+                if (worker.isAlive()) {
+                    worker.interrupt();
+                    worker.join(1000);
+                }
+                assertFalse("Appender worker survived fixture cleanup", worker.isAlive());
             }
+            assertNull("Appender worker failed", workerFailure.get());
+        }
+    }
+
+    @Test
+    public void doesNotSignalAnUnreadyAppender() {
+        CountDownLatch entered = new CountDownLatch(1);
+        ReentrantLock lock = new ReentrantLock();
+        Condition condition = (Condition) java.lang.reflect.Proxy.newProxyInstance(
+                Condition.class.getClassLoader(), new Class<?>[]{Condition.class},
+                (proxy, method, arguments) -> {
+                    throw new AssertionError("Unready appender touched condition: " + method.getName());
+                });
+        AssertionError failure = org.junit.Assert.assertThrows(AssertionError.class,
+                () -> signalReadyAppender(entered, lock, condition, new AtomicBoolean(false)));
+        assertEquals("unready appender rejected before signal",
+                "Worker did not enter appender creation", failure.getMessage());
+        assertFalse("entry rejection does not retain the lock", lock.isLocked());
+    }
+
+    //! Wait for actual worker entry and lock release before signalling; a sleep can lose
+    //! the signal while the worker is still unready. Keep both one-second waits unchanged.
+    //! SingleChronicleQueueTest#doesNotSignalAnUnreadyAppender rejects a sleep-only control;
+    //! SingleChronicleQueueTest#shouldWaitForConditionWhenCreatingAppender checks the real worker.
+    private static void signalReadyAppender(CountDownLatch entered, ReentrantLock lock,
+                                            Condition condition, AtomicBoolean gotAppender)
+            throws InterruptedException {
+        assertTrue("Worker did not enter appender creation", entered.await(1, TimeUnit.SECONDS));
+        assertTrue("Worker did not release its lock in await", lock.tryLock(1, TimeUnit.SECONDS));
+        try {
+            assertFalse(gotAppender.get());
+            condition.signal();
+        } finally {
+            lock.unlock();
         }
     }
 
