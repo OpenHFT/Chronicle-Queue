@@ -21,10 +21,12 @@ import org.junit.jupiter.params.provider.CsvSource;
 import java.io.StreamCorruptedException;
 import java.nio.file.Path;
 
+import static net.openhft.chronicle.wire.Sequence.NOT_FOUND;
 import static org.easymock.EasyMock.createMock;
 import static org.easymock.EasyMock.expect;
 import static org.easymock.EasyMock.replay;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
@@ -65,7 +67,7 @@ class SparseTailScanTest extends QueueTestCommon {
     }
 
     @ParameterizedTest
-    @CsvSource({",,false", "false,indexed,false", "true,,false", "true,unknown,false", "true,indexed,true", "true,writer,true"})
+    @CsvSource({",,false", "false,indexed,false", "true,,false", "true,unknown,false", "true,indexed,true", "true,writer,true", "true,reader,true"})
     void sparseTailScanUsesTheIndexOnlyWhenSelected(String verify, String lookup, boolean indexed) throws StreamCorruptedException {
         openQueue(verify, lookup);
         for (int i = 0; i < 63; i++)
@@ -82,13 +84,41 @@ class SparseTailScanTest extends QueueTestCommon {
     }
 
     @ParameterizedTest
-    @CsvSource({"true,,false", "false,writer,false", "true,indexed,false", "true,writer,true"})
-    void longSparseScanUsesLocalWritesOnlyInWriterMode(String verify, String lookup, boolean writer) throws StreamCorruptedException {
+    @CsvSource({"true,,false", "false,writer,false", "true,indexed,false", "true,writer,true", "true,reader,true"})
+    void longSparseScanUsesLocalWritesInWriterAndReaderModes(String verify, String lookup, boolean writer) throws StreamCorruptedException {
         openQueue(verify, lookup);
         appender.writeBytes(bytes -> bytes.writeSkip(1 << 16));
         for (int i = 1; i < 256; i++)
             appender.writeText("data");
         assertTailLookup(255, 2, writer, Boolean.parseBoolean(verify));
+    }
+
+    @ParameterizedTest
+    @CsvSource({",reader", "false,reader", "true,", "true,unknown", "true,indexed", "true,writer", "true,reader"})
+    void reacquiredStoresShareProgressOnlyInReaderMode(String verify, String lookup) throws StreamCorruptedException {
+        openQueue(verify, lookup);
+        boolean verified = Boolean.parseBoolean(verify);
+        boolean shared = verified && "reader".equals(lookup);
+        appender.writeBytes(bytes -> bytes.writeSkip(1 << 16));
+        appender.writeText("last");
+        long position = appender.store.writePosition();
+        try (SingleChronicleQueue reader = SingleChronicleQueueBuilder.binary(queue.file())
+                .testBlockSize().rollCycle(queue.rollCycle()).timeProvider(new SetTimeProvider()).build();
+             SingleChronicleQueueStore cold = reader.storeForCycle(0, 0, false, null)) {
+            assertEquals(verified ? NOT_FOUND : 1, cold.indexing.sequence.getSequenceAt(position));
+
+            try (StoreTailer readerTailer = (StoreTailer) reader.createTailer()) {
+                assertEquals(2, readerTailer.excerptsInCycle(0));
+                appender.writeText("next");
+                position = appender.store.writePosition();
+                assertEquals(3, readerTailer.excerptsInCycle(0));
+            }
+
+            try (SingleChronicleQueueStore reacquired = reader.storeForCycle(0, 0, false, null)) {
+                assertNotSame(cold, reacquired);
+                assertEquals(!verified || shared ? 2 : NOT_FOUND, reacquired.indexing.sequence.getSequenceAt(position));
+            }
+        }
     }
 
     private void assertTailLookup(long sequence, int shortScan, boolean optimised, boolean verified) throws StreamCorruptedException {
