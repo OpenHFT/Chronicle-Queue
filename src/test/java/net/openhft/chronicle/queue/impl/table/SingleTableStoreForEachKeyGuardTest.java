@@ -3,6 +3,12 @@
  */
 package net.openhft.chronicle.queue.impl.table;
 
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import net.openhft.chronicle.bytes.Byteable;
 import net.openhft.chronicle.bytes.MappedBytes;
 import net.openhft.chronicle.core.OS;
@@ -16,15 +22,11 @@ import java.io.File;
 import java.nio.file.Files;
 import java.util.HashSet;
 import java.util.Set;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 public class SingleTableStoreForEachKeyGuardTest extends QueueTestCommon {
@@ -73,10 +75,7 @@ public class SingleTableStoreForEachKeyGuardTest extends QueueTestCommon {
                     assertEquals(originalReadLimit, scannerBytes.readLimit());
                     assertEquals(staleWriteLimit, scannerBytes.writePosition());
                     assertEquals(staleWriteLimit, scannerBytes.writeLimit());
-                    assertEquals(1, boundInitial.getValue());
 
-                    scannerBytes.writePosition(staleWriteLimit);
-                    scannerBytes.writeLimit(staleWriteLimit);
                     Set<String> keys = new HashSet<>();
                     scanner.forEachKey(keys, (result, key, value) -> {
                         result.add(key.toString());
@@ -88,12 +87,39 @@ public class SingleTableStoreForEachKeyGuardTest extends QueueTestCommon {
                     assertEquals(staleWriteLimit, scannerBytes.writePosition());
                     assertEquals(staleWriteLimit, scannerBytes.writeLimit());
                     assertEquals(1, boundInitial.getValue());
+
+                    RuntimeException failure = new IllegalStateException("callback failure");
+                    assertSame(failure, assertThrows(IllegalStateException.class,
+                            () -> scanner.forEachKey(null, (ignored, key, value) -> {
+                                throw failure;
+                            })));
+                    assertEquals(originalReadPosition, scannerBytes.readPosition());
+                    assertEquals(originalReadLimit, scannerBytes.readLimit());
+                    assertEquals(staleWriteLimit, scannerBytes.writePosition());
+                    assertEquals(staleWriteLimit, scannerBytes.writeLimit());
+                    assertEquals(1, boundInitial.getValue());
+
+                    for (int i = 0; i < 2000; i++) {
+                        try (LongValue value = writer.acquireValueFor("growth-key-" + i, i)) {
+                            assertEquals(i, value.getValue());
+                        }
+                    }
+                    keys.clear();
+                    scanner.forEachKey(keys, (result, key, value) -> {
+                        result.add(key.toString());
+                        value.int64();
+                    });
+                    assertEquals(2002, keys.size());
+                    assertEquals(originalReadPosition, scannerBytes.readPosition());
+                    assertEquals(originalReadLimit, scannerBytes.readLimit());
+                    assertEquals(staleWriteLimit, scannerBytes.writePosition());
+                    assertEquals(staleWriteLimit, scannerBytes.writeLimit());
+                    assertEquals(1, boundInitial.getValue());
                 }
             }
         }
     }
 
-    // Concurrent scans must restore their positions so later bound-value reads remain valid.
     @Test
     public void scansWhileAnotherStoreAppendsKeys() throws Exception {
         File directory = getTmpDir();
