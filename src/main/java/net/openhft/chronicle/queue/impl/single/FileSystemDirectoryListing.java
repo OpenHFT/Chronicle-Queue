@@ -75,7 +75,8 @@ final class FileSystemDirectoryListing extends SimpleCloseable implements Direct
         int max = UNSET_CYCLE;
         if (fileNamesList != null) {
             for (String fileName : fileNamesList) {
-                if (fileName.endsWith(SingleChronicleQueue.SUFFIX)) {
+                if (fileName.endsWith(SingleChronicleQueue.SUFFIX)
+                        && new File(queueDir, fileName).isFile()) {
                     int cycle = requireCycle(fileNameToCycleFunction.applyAsInt(fileName), "physical cycle");
                     min = Math.min(min, cycle);
                     max = Math.max(max, cycle);
