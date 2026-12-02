@@ -41,6 +41,17 @@ public class InternalDumpMain {
      * @throws FileNotFoundException if the provided file path is invalid
      */
     public static void main(String[] args) throws FileNotFoundException {
+        if (args.length == 0) {
+            err.println("Usage: DumpMain <queue-directory | .cq4 file | .cq4t file>");
+            System.exit(1);
+            return;
+        }
+        File path = new File(args[0]);
+        if (!path.exists() || !(path.isDirectory() || path.isFile() && isDumpFile(path))) {
+            err.println((path.exists() ? "Unsupported dump input: " : "Path not found: ") + path);
+            System.exit(1);
+            return;
+        }
         dump(args[0]);
     }
 
@@ -84,9 +95,14 @@ public class InternalDumpMain {
                 dumpFile(file, out, upperLimit);
             }
 
-        } else if (path.getName().endsWith(SingleChronicleQueue.SUFFIX) || path.getName().endsWith(SingleTableStore.SUFFIX)) {
+        } else if (isDumpFile(path)) {
             dumpFile(path, out, upperLimit);
         }
+    }
+
+    private static boolean isDumpFile(File path) {
+        String name = path.getName();
+        return name.endsWith(SingleChronicleQueue.SUFFIX) || name.endsWith(SingleTableStore.SUFFIX);
     }
 
     /**
