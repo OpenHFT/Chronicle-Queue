@@ -269,7 +269,8 @@ public class SingleChronicleQueueStore extends AbstractCloseable implements Wire
     public WireStore writePosition(long position) {
         throwExceptionIfClosed();
 
-        assert writePosition.getVolatileValue() + mappedFile.chunkSize() > position;
+        // A document may occupy the rest of the previous header's chunk and its overlap.
+        assert position - writePosition.getVolatileValue() <= mappedFile.chunkSize() + mappedFile.overlapSize();
         writePosition.setMaxValue(position);
         return this;
     }

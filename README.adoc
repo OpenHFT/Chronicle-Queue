@@ -621,9 +621,12 @@ You can change this parameter using the method `SingleChronicleQueueBuilder.bloc
 
 NOTE: You should avoid changing `blockSize` unnecessarily.
 
-If you are sending large messages then you should set a large `blockSize` i.e. the `blockSize` should be at least four times the message size.
-
-WARNING:  If you use small `blockSize` for large messages you receive an `IllegalStateException` and the write is aborted.
+For structured documents that must fit anywhere in the roll, choose a `blockSize` at least four times the largest encoded document size, including framing, and check the resulting overlap.
+The working assumption is that documents larger than the overlap are most likely at the start of a roll.
+The first application header normally lies near the start of a mapping block, after Queue metadata and indexes.
+A larger document can use the remaining space in that block and its overlap. The same document can exceed the available space later in the block.
+Blocks of 4 GiB or larger have a 1 GiB overlap. Wire's 30-bit length field supports an encoded body of at most 1 GiB minus one byte, plus its four-byte header.
+See the link:docs/antora/modules/configuration/pages/block-size.adoc[block size guide] for an example.
 
 We recommend that you use the same `blockSize` for each queue instance when replicating queues, the `blockSize` is not written to the queue's metadata, so should ideally be set to the same value when creating your instances of chronicle queue (this is recommended but if you wish to run with a different `blocksize` you can).
 
