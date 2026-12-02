@@ -19,6 +19,7 @@ import net.openhft.chronicle.queue.RollCycle;
 import net.openhft.chronicle.queue.impl.ExcerptContext;
 import net.openhft.chronicle.queue.impl.WireStorePool;
 import net.openhft.chronicle.queue.impl.WireStoreSupplier;
+import net.openhft.chronicle.queue.TailerDirection;
 import net.openhft.chronicle.queue.impl.table.AbstractTSQueueLock;
 import net.openhft.chronicle.queue.util.MicroTouched;
 import net.openhft.chronicle.wire.*;
@@ -31,6 +32,7 @@ import java.io.File;
 import java.io.IOException;
 import java.io.StreamCorruptedException;
 import java.nio.BufferOverflowException;
+import java.text.ParseException;
 import java.time.DateTimeException;
 import java.util.NavigableSet;
 import java.util.TreeSet;
@@ -164,6 +166,7 @@ class StoreAppender extends AbstractCloseable
 
                     // Don't hold the back-scan's store open; the first write re-acquires it
                     releaseParkedStore();
+                    cycle = scannedCycle; // retain the forward floor without retaining its mapping
                 }
             } finally {
                 writeLock.unlock();
@@ -277,11 +280,14 @@ class StoreAppender extends AbstractCloseable
         try (DocumentContext dc = writingDocument()) {
             Bytes<?> bytes = dc.wire().bytes();
             long wp = bytes.writePosition();
-            marshallable.writeMarshallable(bytes);
-
-            // Rollback if no data was written
-            if (wp == bytes.writePosition())
-                dc.rollbackOnClose();
+            boolean encoded = false;
+            try {
+                marshallable.writeMarshallable(bytes);
+                encoded = true;
+            } finally {
+                // A failed encoder has not supplied a complete document.
+                if (!encoded || wp == bytes.writePosition()) dc.rollbackOnClose();
+            }
         }
     }
 
@@ -496,14 +502,16 @@ class StoreAppender extends AbstractCloseable
         wire.parent(this);
         wire.pauser(queue.pauserSupplier.get());
         resetPosition();
+        // Rollback and micro-touch must use a position from this store, even if
+        // its first encoder fails before publishing a document.
+        lastPosition = store.writePosition();
         queue.onRoll(cycle);
     }
 
     /**
      * Releases the store (and its wires) that the construction-time EOF back-scan left this appender
-     * parked on, returning the appender to the same "never written" state as one created on an empty
-     * queue. The next write re-acquires the current cycle. Only the mapped-file reservation and open
-     * FD are dropped; nothing on disk changes.
+     * parked on. The caller retains the discovered cycle as a forward floor for the next write.
+     * Only the mapped-file reservation and open FD are dropped; nothing on disk changes.
      */
     private void releaseParkedStore() {
         //! Parking must release every cursor, including the private exact-append view, before dropping the store.
@@ -672,9 +680,8 @@ class StoreAppender extends AbstractCloseable
         // we allow the sink process to write metaData
         checkAppendLock(metaData);
         count++;
+        boolean failed = true;
         try {
-            return prepareAndReturnWriteContext(metaData);
-        } catch (Throwable e) {
             //! listenerErrorRollsBackHeldDocumentAndLeavesAppenderUsable and
             //! documentApplicationHeaderFailureDoesNotRepeatSuccessfulListener require Error as well as
             //! RuntimeException to restore count, including failure after successful listener output;
@@ -682,8 +689,15 @@ class StoreAppender extends AbstractCloseable
             //! DocumentAcquisitionFailureTest#acquisitionErrorReleasesLockAndRestoresCount also injects before
             //! Wire header entry without a listener. It retains the listener-free acquisition coverage inherited
             //! from Q1; neither that test nor the listener test simulates arbitrary partial Wire mutation.
-            count--;
-            throw Jvm.rethrow(e);
+        //! DocumentAcquisitionFailureTest#acquisitionErrorReleasesLockAndRestoresCount injects before Wire header
+        //! entry without a listener. Error must restore nesting just like RuntimeException or later writes reuse
+        //! a context that never opened; the test does not simulate arbitrary partial Wire mutation.
+            DocumentContext writeContext = prepareAndReturnWriteContext(metaData);
+            failed = false;
+            return writeContext;
+        } finally {
+            if (failed)
+                count--;
         }
     }
 
@@ -729,6 +743,7 @@ class StoreAppender extends AbstractCloseable
         } else {
             writeLock.lock();
 
+            boolean failed = true;
             try {
                 final long safeLength = queue.overlapSize();
                 if (listenerState.requiresDestinationPreflight(metaData)) {
@@ -762,15 +777,18 @@ class StoreAppender extends AbstractCloseable
 
                 // Move readPosition to the start of the context. i.e. readRemaining() == 0
                 wire.bytes().readPosition(wire.bytes().writePosition());
-            } catch (Throwable e) {
                 //! ContextListenerCoreTest#listenerErrorRollsBackHeldDocumentAndLeavesAppenderUsable
                 //! covers failure inside the callback; #documentApplicationHeaderFailureDoesNotRepeatSuccessfulListener
                 //! covers the later application acquisition. Both require this lock to be released on Throwable,
                 //! while the outer catch restores count; only failed listener output is rolled back by its lifecycle.
                 //! DocumentAcquisitionFailureTest#acquisitionErrorReleasesLockAndRestoresCount retains the same
                 //! lock-release guarantee without a listener. Count cleanup alone would leave later writers blocked.
-                writeLock.unlock();
-                throw Jvm.rethrow(e);
+            //! DocumentAcquisitionFailureTest#acquisitionErrorReleasesLockAndRestoresCount also requires the shared
+            //! write lock to be released on Error. Counting cleanup alone leaves every subsequent appender blocked.
+                failed = false;
+            } finally {
+                if (failed)
+                    writeLock.unlock();
             }
         }
 
@@ -1178,7 +1196,15 @@ class StoreAppender extends AbstractCloseable
         //! exact recovery to inspect the next physical header before Wire opens or overwrites it. Ordinary writes
         //! still call this combined helper; splitting positioning from enterHeader changes no ordinary semantics.
         positionForNextHeader();
-        return wire.enterHeader(safeLength);
+        boolean entered = false;
+        try {
+            long headerPosition = wire.enterHeader(safeLength);
+            entered = true;
+            return headerPosition;
+        } finally {
+            if (!entered)
+                ((InternalWire) wire).forceNotInsideHeader();
+        }
     }
 
     /**
@@ -1323,7 +1349,7 @@ class StoreAppender extends AbstractCloseable
         context.isClosed = false;
         context.rollbackOnClose = false;
         context.buffered = false;
-        context.wire = wire; // Jvm.isDebug() ? acquireBufferWire() : wire;
+        context.wire = wire;
         context.metaData(metaData);
     }
 
@@ -1426,6 +1452,9 @@ class StoreAppender extends AbstractCloseable
         checkAppendLock();
         ContextListenerState listenerState = contextListenerState;
         writeLock.lock();
+        boolean prepared = false;
+        boolean publishing = false;
+        long previousLimit = 0;
         try {
             if (listenerState.requiresDestinationPreflight(false)) {
                 //! sealedHighestRollIsResolvedBeforeRawListener pins sequential raw writes to the
@@ -1434,6 +1463,7 @@ class StoreAppender extends AbstractCloseable
                 acceptContextListenerWriteAttempt(false, listenerState);
                 if (listenerState.beforeRawDocument(lastOrdinaryContextCount))
                     resetPosition();
+                previousLimit = wire.bytes().writeLimit();
                 this.positionOfHeader = writeHeader(queue.overlapSize());
             } else {
                 //! sequentialWriteBytesIgnoresClockRollback preserves Q1 selection for listener-free byte writes;
@@ -1441,15 +1471,18 @@ class StoreAppender extends AbstractCloseable
                 moveToCycleForAppend();
                 //! sequentialWriteBytesRollsForwardPastSealedCurrentCycle preserves Q2's bounded EOF retry for this
                 //! caller. Listener preflight must not leave ordinary listener-free bytes stranded behind a seal.
+                previousLimit = wire.bytes().writeLimit();
                 this.positionOfHeader = writeHeaderForOrdinaryAppend(queue.overlapSize());
                 acceptContextListenerWriteAttempt(false, listenerState);
                 lastOrdinaryContextCount = cycle;
             }
 
+            prepared = true;
             assert isInsideHeader(wire);
             beforeAppend(wire, wire.headerNumber() + 1);
             Bytes<?> wireBytes = wire.bytes();
             wireBytes.write(bytes);
+            publishing = true;
             wire.updateHeader(positionOfHeader, false, 0);
             //! writeBytesAndIndexFiveTimesTest and testIndexQueue require ordinary byte appends to publish local
             //! position, mapped writePosition and sparse index through the same ordering used by exact recovery.
@@ -1459,7 +1492,15 @@ class StoreAppender extends AbstractCloseable
         } finally {
             //! ContextListenerCoreTest#rawApplicationHeaderFailureDoesNotRepeatSuccessfulListener requires this
             //! release even when the listener committed successfully and subsequent application acquisition failed.
-            writeLock.unlock();
+            try {
+                if (prepared && !publishing) {
+                    ((InternalWire) wire).forceNotInsideHeader();
+                    wire.bytes().writeLimit(previousLimit);
+                    position0(positionOfHeader, positionOfHeader, wire.bytes());
+                }
+            } finally {
+                writeLock.unlock();
+            }
         }
     }
 
