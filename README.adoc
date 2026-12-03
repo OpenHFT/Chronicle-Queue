@@ -139,8 +139,8 @@ The more often you take measurements, the more accurate this running minimum is.
 ==== Compacting logs
 
 Chronicle Queue manages storage by cycle.
-You can add a `StoreFileListener` which will notify you when a file is added, and when it is no longer retained.
-You can move, compress, or delete all the messages for a day, at once.
+A `StoreFileListener` reports when an appender or tailer acquires or releases a cycle file.
+An appender can still be writing to that file when a tailer releases it. See <<File retention>> before moving or deleting rolled files.
 NOTE : Unfortunately on Windows, if an IO operation is interrupted, it can close the underlying FileChannel.
 
 ==== Avoid Interrupts
@@ -1523,8 +1523,8 @@ public void read5thMessageTest() {
 '''
 ==== File retention
 
-You can add a `StoreFileListener` to notify you when a file is added, or no longer used.
-This can be used to delete files after a period of time.
+The same file can trigger several `StoreFileListener.onReleased` callbacks. A tailer rewinding to an older cycle can trigger one while an appender continues writing to the current cycle.
+Keep a cycle file in place until it has rolled, every process using it has released it, and your retention policy permits removing it. This includes consumers that may need the cycle after restarting.
 However, by default, files are retained forever.
 Our largest users have over 100 TB of data stored in queues.
 

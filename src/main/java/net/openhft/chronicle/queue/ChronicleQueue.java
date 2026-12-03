@@ -448,6 +448,9 @@ public interface ChronicleQueue extends Closeable {
      * Queue detects that inconsistency when it refreshes, opens, or transitions to the missing roll, rather than
      * performing a filesystem lookup for every append to an already-open mapped roll.
      * <p>
+     * Check retention before removing a file. A file-release callback can occur while the
+     * current cycle is still being written or another reader still needs it.
+     * <p>
      * To replace a Queue, close every instance and delete the complete Queue directory, including its metadata,
      * before creating the replacement.
      *

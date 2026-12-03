@@ -7,8 +7,7 @@ import java.io.File;
 
 /**
  * The {@code StoreFileListener} interface provides a mechanism for receiving notifications when a store file is
- * acquired or released. This can be useful in scenarios where certain actions need to be triggered when files are
- * opened or closed, such as managing resources or triggering background processes.
+ * acquired or released by an appender or tailer. Each notification describes one user of the file.
  *
  * <p>The interface provides a default method for determining if the listener is active, and methods for handling
  * file acquisition and release events. It also defines a {@code NO_OP} listener that performs no actions.
@@ -48,10 +47,10 @@ public interface StoreFileListener {
     }
 
     /**
-     * Called when a file is released.
-     *
-     * <p>This method is called asynchronously when a store file is released, allowing for any
-     * necessary handling of the file release event.
+     * Called when an appender or tailer releases its use of a cycle file.
+     * Other users may still have the file open. For example, a tailer can release the
+     * current cycle while an appender continues to write to it. A file can trigger
+     * multiple callbacks. Determine retention separately before moving or deleting it.
      *
      * @param cycle the cycle associated with the released file.
      * @param file the {@link File} object representing the released file.

@@ -232,3 +232,9 @@ This keeps jitter to a minimum, as only one minute’s worth of data has to be u
 
 It is generally recommended to limit the size of queue files to around < 250GB, as unmapping a large `.cq4` file can cause unwanted jitter.
 Therefore, if possible, use a more regular roll-cycle to avoid any performance penalties associated with unmapping large files.
+
+== Retaining rolled files
+
+A tailer that rewinds can release the file that the appender is still writing.
+A `StoreFileListener.onReleased` callback reports that one user released the file.
+Before moving or deleting a rolled file, check that other processes have released it and that all consumers can resume without it.
