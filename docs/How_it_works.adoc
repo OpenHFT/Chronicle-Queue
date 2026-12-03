@@ -28,8 +28,10 @@ File portions can be used as `ByteBuffers` if the portion is mapped into memory.
 === What is the effect of page faults when we have a huge Chronicle and not enough RAM ?
 
 Pages are swapped in and out by the operating system on demand.
-Writes are performed asynchronously, and under moderate loads do not impact the latency of writes.
-A completed append becomes visible when its writing document context closes. The builder's `syncMode` setting governs synchronisation of the mapped file.
+A completed append becomes visible to tailers when its writing document context closes.
+By default, mapped-file synchronisation is asynchronous. A reader can see a record before storage has persisted it.
+To choose a mode for one queue, set the builder's `syncMode`.
+Without an explicit setting the builder uses the Bytes default, which reads `mappedFile.defaultSyncMode` at class initialisation and uses `ASYNC` when the property is unset.
 Sequential reads are also read using look-ahead, that is, before you ask for them.
 Random reads perform best when the data accessed is already in memory
 

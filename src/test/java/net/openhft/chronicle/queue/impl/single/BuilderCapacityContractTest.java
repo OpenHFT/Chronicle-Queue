@@ -49,6 +49,7 @@ class BuilderCapacityContractTest {
     @Test
     void syncModeUsesTheBytesDefaultUntilOverridden() {
         SingleChronicleQueueBuilder builder = SingleChronicleQueueBuilder.builder();
+        assertEquals(SyncMode.valueOf(System.getProperty("mappedFile.defaultSyncMode", "ASYNC")), MappedFile.DEFAULT_SYNC_MODE);
         assertEquals(MappedFile.DEFAULT_SYNC_MODE, builder.syncMode());
         assertEquals(SyncMode.SYNC, builder.syncMode(SyncMode.SYNC).syncMode());
     }
