@@ -49,7 +49,12 @@ final class TestWorkerScope implements AutoCloseable {
     }
 
     void awaitCompletion() throws InterruptedException {
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        // Eight writers retain all 50,000 records under coverage instrumentation; this is not a throughput limit.
+        awaitCompletion(30, TimeUnit.SECONDS);
+    }
+
+    void awaitCompletion(long timeout, TimeUnit unit) throws InterruptedException {
+        long deadline = System.nanoTime() + unit.toNanos(timeout);
         for (Thread worker : workers) {
             while (worker.isAlive()) {
                 checkFailure();

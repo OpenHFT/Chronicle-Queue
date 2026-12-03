@@ -14,6 +14,30 @@ import static org.junit.Assert.*;
 
 public class TestWorkerScopeTest {
     @Test
+    public void completionTimeoutKeepsStorageAliveUntilWorkersExit() throws Exception {
+        AtomicBoolean storageClosed = new AtomicBoolean();
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        TestWorkerScope scope = new TestWorkerScope(() -> storageClosed.set(true));
+        Thread worker = scope.start(() -> {
+            entered.countDown();
+            awaitRelease(release);
+        });
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            AssertionError error = assertThrows(AssertionError.class, () -> scope.awaitCompletion(1, TimeUnit.MILLISECONDS));
+            assertTrue(error.getMessage().startsWith("Writer did not complete:"));
+            assertTrue(worker.isAlive());
+            assertFalse(storageClosed.get());
+        } finally {
+            release.countDown();
+            scope.close();
+        }
+        assertFalse(worker.isAlive());
+        assertTrue(storageClosed.get());
+    }
+
+    @Test
     public void workerFailureReachesTheTestAndStorageClosesAfterExit() {
         AtomicBoolean storageClosed = new AtomicBoolean();
         AssertionError injected = new AssertionError("writer control");

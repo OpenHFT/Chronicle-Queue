@@ -2247,7 +2247,7 @@ public class SingleChronicleQueueTest extends QueueTestCommon {
                 .rollCycle(TEST_SECONDLY)
                 .testBlockSize()
                 .build();
-        // The Enterprise subclass can interrupt this body after five seconds. Join writers before closing their queue.
+        // The Enterprise subclass can interrupt this body. Join writers before closing their queue.
         // TestWorkerScopeTest controls failure, interrupted cleanup and a worker surviving the shutdown deadline.
         try (TestWorkerScope workers = new TestWorkerScope(q::close)) {
 
