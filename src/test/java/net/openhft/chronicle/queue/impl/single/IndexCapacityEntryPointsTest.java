@@ -65,6 +65,14 @@ class IndexCapacityEntryPointsTest {
             }
             assertEquals("after-roll", tailer.readText());
             assertNull(tailer.readText());
+            if (unindexed) {
+                assertTrue(tailer.moveToIndex(last + 1));
+                try (DocumentContext dc = tailer.readingDocument()) {
+                    assertEquals("boundary", dc.wire().bytes().toString());
+                }
+            } else {
+                assertFalse(tailer.moveToIndex(last + 1));
+            }
         }
     }
 

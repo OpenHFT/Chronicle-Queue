@@ -353,10 +353,13 @@ class SCQIndexing extends AbstractCloseable implements Indexing, Demarshallable,
 
         Wire wireForIndex = ec.wireForIndex();
         LongArrayValues index2index = getIndex2index(wireForIndex);
-        long primaryOffset = toAddress0(index);
-
+        // An unindexed suffix can be present in older queues or when indexing failure is ignored.
+        // Start from the final representable sparse entry instead of wrapping to an earlier entry.
+        long startIndex = exceedsIndexCapacity(index)
+                ? ((long) indexCount * indexCount - 1) << indexSpacingBits
+                : index & -indexSpacing;
+        long primaryOffset = toAddress0(startIndex);
         long secondaryAddress = 0;
-        long startIndex = index & -indexSpacing;
         while (primaryOffset >= 0) {
             secondaryAddress = index2index.getValueAt(primaryOffset);
             if (secondaryAddress != 0) {
@@ -384,7 +387,7 @@ class SCQIndexing extends AbstractCloseable implements Indexing, Demarshallable,
      * @return A {@link ScanResult} indicating whether the index was found, or if a linear scan is required.
      */
     private ScanResult scanSecondaryIndexBackwards(@NotNull final ExcerptContext ec, LongArrayValues array1, long startIndex, long index) {
-        long secondaryOffset = toAddress1(index);
+        long secondaryOffset = toAddress1(startIndex);
 
         do {
             long fromAddress = array1.getValueAt(secondaryOffset);
@@ -961,8 +964,12 @@ class SCQIndexing extends AbstractCloseable implements Indexing, Demarshallable,
     }
 
     void checkSequenceCapacity(long sequenceNumber) {
-        if (!IGNORE_INDEXING_FAILURE && (sequenceNumber >>> (indexCountBits + indexSpacingBits)) >= indexCount)
+        if (!IGNORE_INDEXING_FAILURE && exceedsIndexCapacity(sequenceNumber))
             throwNumEntriesExceededForRollCycle(sequenceNumber);
+    }
+
+    private boolean exceedsIndexCapacity(long sequenceNumber) {
+        return (sequenceNumber >>> (indexCountBits + indexSpacingBits)) >= indexCount;
     }
 
     /**

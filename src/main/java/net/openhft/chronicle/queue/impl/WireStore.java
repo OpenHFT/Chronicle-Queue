@@ -39,7 +39,7 @@ public interface WireStore extends CommonStore, Closeable {
      * Moves to the index for reading based on the provided {@code index}.
      *
      * @param ec    the {@link ExcerptContext} for managing the wire and bytes during the operation
-     * @param index the index to move to
+     * @param index the sequence number within this store's roll cycle
      * @return {@link ScanResult} indicating the result of the move operation
      */
     @Nullable
