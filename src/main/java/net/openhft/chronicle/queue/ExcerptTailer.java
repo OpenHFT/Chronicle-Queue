@@ -26,6 +26,9 @@ public interface ExcerptTailer extends ExcerptCommon<ExcerptTailer>, Marshallabl
      * <p>
      * This method is the ExcerptTailer equivalent of {@link net.openhft.chronicle.wire.WireIn#readingDocument()}
      *
+     * <p>
+     * Call {@link DocumentContext#rollbackOnClose()} on the read context to read the same excerpt again.
+     *
      * @return the document context
      */
     @Override

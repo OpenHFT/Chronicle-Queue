@@ -29,6 +29,7 @@ File portions can be used as `ByteBuffers` if the portion is mapped into memory.
 
 Pages are swapped in and out by the operating system on demand.
 Writes are performed asynchronously, and under moderate loads do not impact the latency of writes.
+A completed append becomes visible when its writing document context closes. The builder's `syncMode` setting governs synchronisation of the mapped file.
 Sequential reads are also read using look-ahead, that is, before you ask for them.
 Random reads perform best when the data accessed is already in memory
 
