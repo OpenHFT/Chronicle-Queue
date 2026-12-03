@@ -145,8 +145,8 @@ public class IndexUpdaterFactory {
          */
         @Override
         public void update(long index) {
+            versionIndexLock.lock();
             try {
-                versionIndexLock.lock();
                 indexValue.setVolatileValue(index);
                 indexVersionValue.addAtomicValue(1);
             } finally {
