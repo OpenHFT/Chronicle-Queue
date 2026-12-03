@@ -960,6 +960,11 @@ class SCQIndexing extends AbstractCloseable implements Indexing, Demarshallable,
         throw new IllegalStateException("sa2: " + secondaryAddress);
     }
 
+    void checkSequenceCapacity(long sequenceNumber) {
+        if (!IGNORE_INDEXING_FAILURE && (sequenceNumber >>> (indexCountBits + indexSpacingBits)) >= indexCount)
+            throwNumEntriesExceededForRollCycle(sequenceNumber);
+    }
+
     /**
      * Throws an {@link IllegalStateException} when the sequence number exceeds the allowed maximum
      * number of entries for the current roll cycle.

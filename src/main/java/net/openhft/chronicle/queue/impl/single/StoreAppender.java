@@ -1165,8 +1165,11 @@ class StoreAppender extends AbstractCloseable
         //! #trailingMetadataIsSkippedBeforeListenerDestination specifically requires ready metadata
         //! beyond the published application position to be skipped before EOF selects the next cycle.
         positionForNextHeader();
+        return nextHeaderAt(wire.bytes().writePosition());
+    }
+
+    private int nextHeaderAt(long position) {
         final Bytes<?> bytes = wire.bytes();
-        long position = bytes.writePosition();
         for (; ; ) {
             if (store.dataVersion() > 0)
                 position += BytesUtil.padOffset(position);
@@ -1182,13 +1185,18 @@ class StoreAppender extends AbstractCloseable
      * is set for the next write operation.
      *
      * @param safeLength the safe length of data that can be written
+     * @param metaData   whether the document is excluded from the sequence index
      * @return the position of the written header
      */
-    private long writeHeader(final long safeLength) {
+    private long writeHeader(final long safeLength, final boolean metaData) {
         //! exactWritePreservesHistoricalSeal and exactWritePreservesIncompleteHeader require
         //! exact recovery to inspect the next physical header before Wire opens or overwrites it. Ordinary writes
         //! still call this combined helper; splitting positioning from enterHeader changes no ordinary semantics.
         positionForNextHeader();
+        if (!metaData && nextHeaderAt(wire.bytes().writePosition()) != END_OF_DATA) {
+            long nextSequence = wire.headerNumber() - queue.rollCycle().toIndex(cycle, 0) + 1;
+            store.indexing.checkSequenceCapacity(nextSequence);
+        }
         boolean entered = false;
         try {
             long headerPosition = wire.enterHeader(safeLength);
@@ -1211,11 +1219,11 @@ class StoreAppender extends AbstractCloseable
         Bytes<?> bytes = wire.bytes();
         // writePosition points at the last record in the queue, so we can just skip it and we're ready for write
         long lastPos = store.writePosition();
-        if (positionOfHeader < lastPos) {
+        if (positionOfHeader < lastPos || wire.headerNumber() == Long.MIN_VALUE) {
             // queue moved since we last touched it - recalculate header number
 
             try {
-                wire.headerNumber(queue.rollCycle().toIndex(cycle, store.lastSequenceNumber(this)));
+                wire.headerNumber(queue.rollCycle().toIndex(cycle, store.lastSequenceNumber(this) + 1) - 1);
             } catch (StreamCorruptedException ex) {
                 Jvm.warn().on(getClass(), "Couldn't find last sequence", ex);
             }
@@ -1297,12 +1305,12 @@ class StoreAppender extends AbstractCloseable
      * Opens an ordinary header. END_OF_DATA advances to cycle + 1 exactly once. A second EOF
      * indicates inconsistent state and is propagated. Exact-index writes do not use this path.
      */
-    private long writeHeaderForOrdinaryAppend(final long safeLength) {
+    private long writeHeaderForOrdinaryAppend(final long safeLength, final boolean metaData) {
         //! ordinaryWritingDocumentRollsForwardPastSealedCurrentCycle and
         //! sequentialWriteBytesRollsForwardPastSealedCurrentCycle require the same single retry for both ordinary
         //! entry points. They establish an observed END_OF_DATA boundary, not crash durability.
         try {
-            return writeHeader(safeLength);
+            return writeHeader(safeLength, metaData);
         } catch (WriteAfterEOFException ignored) {
             //! Current Wire clears insideHeader before throwing, so tests against that dependency cannot discriminate
             //! this compatibility call. Older binary-compatible Wire versions leave the transient state set; clearing
@@ -1312,7 +1320,7 @@ class StoreAppender extends AbstractCloseable
             ((InternalWire) wire).forceNotInsideHeader();
             advanceOrdinaryAppendCycle();
             try {
-                return writeHeader(safeLength);
+                return writeHeader(safeLength, metaData);
             } catch (WriteAfterEOFException secondEOF) {
                 //! secondConsecutiveEofIsPropagated fails if the retry becomes a loop and verifies that cleanup
                 //! leaves the appender reusable after the second observed seal is propagated.
@@ -1337,8 +1345,8 @@ class StoreAppender extends AbstractCloseable
         //! remain listener-free and strict at EOF. Keeping the policy explicit prevents writeBytesInternal() from
         //! accidentally inheriting the ordinary one-advance helper when both paths share context construction.
         this.positionOfHeader = rollAtEndOfData
-                ? writeHeaderForOrdinaryAppend(safeLength)
-                : writeHeader(safeLength);
+                ? writeHeaderForOrdinaryAppend(safeLength, metaData)
+                : writeHeader(safeLength, metaData);
         context.isClosed = false;
         context.rollbackOnClose = false;
         context.buffered = false;
@@ -1459,7 +1467,7 @@ class StoreAppender extends AbstractCloseable
                 if (listenerState.beforeRawDocument(lastOrdinaryContextCount))
                     resetPosition();
                 previousLimit = wire.bytes().writeLimit();
-                this.positionOfHeader = writeHeader(queue.overlapSize());
+                this.positionOfHeader = writeHeader(queue.overlapSize(), false);
             } else {
                 //! sequentialWriteBytesIgnoresClockRollback preserves Q1 selection for listener-free byte writes;
                 //! choosing from wall time alone would diverge from the ordinary document path.
@@ -1467,7 +1475,7 @@ class StoreAppender extends AbstractCloseable
                 //! sequentialWriteBytesRollsForwardPastSealedCurrentCycle preserves Q2's bounded EOF retry for this
                 //! caller. Listener preflight must not leave ordinary listener-free bytes stranded behind a seal.
                 previousLimit = wire.bytes().writeLimit();
-                this.positionOfHeader = writeHeaderForOrdinaryAppend(queue.overlapSize());
+                this.positionOfHeader = writeHeaderForOrdinaryAppend(queue.overlapSize(), false);
                 acceptContextListenerWriteAttempt(false, listenerState);
                 lastOrdinaryContextCount = cycle;
             }
