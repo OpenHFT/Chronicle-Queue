@@ -726,7 +726,10 @@ public class SingleChronicleQueueBuilder extends SelfDescribingMarshallable impl
             storeFilePath = new File(QUEUE_METADATA_FILE);
         } else {
             storeFilePath = new File(path, QUEUE_METADATA_FILE);
-            path.mkdirs();
+            //! ReadOnlyMissingDirectoryTest starts a tailer before the writable queue exists.
+            //! Only the writer creates its directory, and the existing reader can discover the first roll.
+            if (!readOnly())
+                path.mkdirs();
         }
         return storeFilePath;
     }
