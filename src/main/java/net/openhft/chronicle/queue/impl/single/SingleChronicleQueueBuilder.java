@@ -963,7 +963,8 @@ public class SingleChronicleQueueBuilder extends SelfDescribingMarshallable impl
     }
 
     /**
-     * @return - this is the size of a memory mapping chunk, a queue is read/written by using a number of blocks, you should avoid changing this unnecessarily.
+     * Returns the effective mapping block size. Queue raises the configured size
+     * to at least {@link #SMALL_BLOCK_SIZE} and at least 32 bytes per index entry.
      */
     public long blockSize() {
 
@@ -1026,14 +1027,16 @@ public class SingleChronicleQueueBuilder extends SelfDescribingMarshallable impl
     }
 
     /**
-     * @return ring buffer capacity in bytes [ Chronicle-Ring is an enterprise product ]
+     * Returns the ring buffer capacity for Enterprise asynchronous mode.
+     * The default is 2 MiB. Both the default and an explicit request are
+     * capped at one quarter of the effective {@link #blockSize()}.
      */
     public long bufferCapacity() {
         return Math.min(blockSize() / 4, bufferCapacity == null ? 2 << 20 : bufferCapacity);
     }
 
     /**
-     * @param bufferCapacity sets the ring buffer capacity in bytes
+     * @param bufferCapacity requested ring buffer capacity in bytes, subject to the cap in {@link #bufferCapacity()}
      * @return this
      */
     @NotNull
@@ -1694,7 +1697,12 @@ public class SingleChronicleQueueBuilder extends SelfDescribingMarshallable impl
     }
 
     /**
-     * Sets the synchronization mode for the queue's memory-mapped files.
+     * Sets the synchronisation mode for the queue's memory-mapped files.
+     * Closing a completed writing document publishes it to tailers. With asynchronous
+     * synchronisation, another reader can see the record before storage has persisted it.
+     * Without an explicit setting the builder uses {@link MappedFile#DEFAULT_SYNC_MODE}.
+     * Bytes reads {@code mappedFile.defaultSyncMode} at class initialisation, using
+     * {@code ASYNC} when the property is unset.
      *
      * @param syncMode the sync mode to set
      * @return the current builder instance for method chaining
@@ -1716,7 +1724,7 @@ public class SingleChronicleQueueBuilder extends SelfDescribingMarshallable impl
 
     /**
      * A default supplier for the {@link TimingPauser}, used when no explicit supplier is provided.
-     * This implementation returns a {@link YieldingPauser} with a 500,000 nanosecond yield duration.
+     * This implementation returns a {@link YieldingPauser} that spins for 500,000 pause calls before yielding.
      */
     enum DefaultPauserSupplier implements Supplier<TimingPauser> {
         INSTANCE;
