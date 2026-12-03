@@ -86,6 +86,9 @@ public interface ExcerptTailer extends ExcerptCommon<ExcerptTailer>, Marshallabl
      * the cycle number in the index, must be present and the roll file must
      * contain the sequence number contained in the index.
      * <p>
+     * A backward tailer positioned on an existing record keeps its next record when the requested
+     * cycle file is missing.
+     * <p>
      * If the index is not a valid index, the operation is undefined.
      *
      * @param index to move to.
@@ -98,6 +101,9 @@ public interface ExcerptTailer extends ExcerptCommon<ExcerptTailer>, Marshallabl
      * <p>
      * In order for the operation to succeed, the roll file, corresponding to
      * the cycle number, must be present.
+     * <p>
+     * A backward tailer positioned on an existing record keeps its next record when the requested
+     * cycle file is missing.
      * <p>
      * If the cycle is not a valid cycle, the operation is undefined.
      *

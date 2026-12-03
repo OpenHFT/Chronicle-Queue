@@ -15,6 +15,10 @@ import java.util.Date;
 import java.util.concurrent.TimeUnit;
 
 import static junit.framework.TestCase.assertEquals;
+import static net.openhft.chronicle.queue.rollcycles.TestRollCycles.TEST_SECONDLY;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 
 public class QueueReadBackwardsTest extends QueueTestCommon {
     @Rule
@@ -27,6 +31,43 @@ public class QueueReadBackwardsTest extends QueueTestCommon {
     public void setup() throws IOException {
         this.dataDir = temporaryFolder.newFolder();
         this.timeProvider = new SetTimeProvider(new Date().getTime());
+    }
+
+    @Test
+    public void failedIndexSeekKeepsNextBackwardRecord() {
+        assertMissingCyclePreservesPosition(true);
+    }
+
+    @Test
+    public void failedCycleSeekKeepsNextBackwardRecord() {
+        assertMissingCyclePreservesPosition(false);
+    }
+
+    private void assertMissingCyclePreservesPosition(boolean byIndex) {
+        SetTimeProvider clock = new SetTimeProvider(TimeUnit.SECONDS.toNanos(1));
+        try (ChronicleQueue queue = ChronicleQueue.singleBuilder(dataDir)
+                .rollCycle(TEST_SECONDLY).timeProvider(clock).testBlockSize().build();
+             ExcerptAppender writer = queue.createAppender();
+             ExcerptTailer reader = queue.createTailer().direction(TailerDirection.BACKWARD)) {
+            writer.writeText("first");
+            long first = writer.lastIndexAppended();
+            writer.writeText("second");
+            long second = writer.lastIndexAppended();
+            int missingCycle = TEST_SECONDLY.toCycle(first) + 1;
+            clock.advanceMillis(2000);
+            writer.writeText("later cycle");
+
+            assertTrue(reader.moveToIndex(second));
+            assertEquals("second", reader.readText());
+            assertEquals(first, reader.index());
+            if (byIndex)
+                assertFalse(reader.moveToIndex(TEST_SECONDLY.toIndex(missingCycle, 0)));
+            else
+                assertFalse(reader.moveToCycle(missingCycle));
+            assertEquals(first, reader.index());
+            assertEquals("first", reader.readText());
+            assertNull(reader.readText());
+        }
     }
 
     @Test
