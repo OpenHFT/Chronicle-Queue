@@ -1575,8 +1575,24 @@ class StoreAppender extends AbstractCloseable
         //! appender's current roll, to classify published and physical state through a read-only view first. Deferring
         //! this until after resetPosition() and crash-record adoption makes a rejected gap or old duplicate publish
         //! unrelated ready data.
-        final ExactIndexState exactIndexState = exactIndexStateWithoutMutation(
+        ExactIndexState exactIndexState = exactIndexStateWithoutMutation(
                 cycle, sequenceNumber, bytes);
+        //! ExactFirstHeaderRecoveryTest#exactAppendRecoversInterruptedFirstHeaderAfterRestart reproduces a replicated
+        //! writer restart after the first store header was interrupted. The read-only probe returns null for both
+        //! an unfinished header and an absent file; treating both as deletion prevents replication from restarting.
+        //! Reinitialise only an existing file, preserving the interrupted segment as a diagnostic backup. Reject a
+        //! non-zero first sequence before mutation: exactGapDoesNotReinitialiseInterruptedFirstHeader verifies that
+        //! a rejected gap leaves the file intact. exactAppendDoesNotRecreateDeletedPublishedCycle retains the deletion guard.
+        if (!exactIndexState.targetExists && queue.cycleFileExists(cycle)) {
+            if (sequenceNumber != 0)
+                throw new IllegalIndexException(index, rollCycle.toIndex(cycle, 0) - 1);
+            try (SingleChronicleQueueStore recovered = storePool.acquire(
+                    cycle, WireStoreSupplier.CreateStrategy.REINITIALIZE_EXISTING, null)) {
+                if (recovered == null)
+                    throw missingPublishedCycle(cycle);
+            }
+            exactIndexState = exactIndexStateWithoutMutation(cycle, sequenceNumber, bytes);
+        }
         //! exactWriteDoesNotRecreateDeletedPublishedMaximum and
         //! exactWriteRejectsAbsentCycleWithinPublishedRange require absence to remain distinct from an existing
         //! empty store. The published maximum is authoritative, and an absent interior generation is ambiguous
