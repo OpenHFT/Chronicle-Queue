@@ -23,6 +23,10 @@
         <zero.cost.assertions>disabled</zero.cost.assertions>
         <!-- Each reused test fork shares a bounded heap; leave room for native and mapped storage. -->
         <queue.test.heapSize>1g</queue.test.heapSize>
+        <!-- Keep javac's source graph separate from Maven's retained plugin and dependency objects. -->
+        <maven.compiler.fork>true</maven.compiler.fork>
+        <maven.compiler.meminitial>64m</maven.compiler.meminitial>
+        <maven.compiler.maxmem>512m</maven.compiler.maxmem>
         <!-- Define the target coverage thresholds as properties -->
         <jacoco.line.coverage>0.780</jacoco.line.coverage>
         <jacoco.branch.coverage>0.690</jacoco.branch.coverage>
@@ -211,6 +215,17 @@
     <build>
 
         <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <configuration>
+                    <!-- Dependency JAR manifests list sibling JARs that Maven supplies on its own classpath.
+                         External javac warns about those absent siblings; retain all other lint and -Werror checks. -->
+                    <compilerArgs combine.children="append">
+                        <arg>-Xlint:-path</arg>
+                    </compilerArgs>
+                </configuration>
+            </plugin>
             <plugin>
                 <groupId>net.openhft</groupId>
                 <artifactId>binary-compatibility-enforcer-plugin</artifactId>
