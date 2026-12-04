@@ -31,6 +31,8 @@ import static org.junit.Assert.*;
 public class ChronicleRollingIssueTest extends QueueTestCommon {
     private File path;
     private volatile Thread fixtureThread;
+    private volatile int messagesRead;
+    private final AtomicInteger messagesWritten = new AtomicInteger();
 
     // JUnit's timeout reports before the interrupted body finishes finally/After.
     // Join outside the inherited Timeout rule so its exception-handler restoration
@@ -43,6 +45,8 @@ public class ChronicleRollingIssueTest extends QueueTestCommon {
             try {
                 base.evaluate();
             } catch (Throwable failure) {
+                failure.addSuppressed(new AssertionError("Rolling progress: written=" + messagesWritten.get()
+                        + ", read=" + messagesRead));
                 original = failure;
                 throw failure;
             } finally {
@@ -112,7 +116,9 @@ public class ChronicleRollingIssueTest extends QueueTestCommon {
     }
 
     private void runRolling(int writers, int messages, Runnable beforeReady) throws InterruptedException {
-        AtomicInteger written = new AtomicInteger();
+        AtomicInteger written = messagesWritten;
+        written.set(0);
+        messagesRead = 0;
         AtomicReference<Throwable> workerFailure = new AtomicReference<>();
         AtomicBoolean stopping = new AtomicBoolean();
         CountDownLatch ready = new CountDownLatch(writers);
@@ -164,13 +170,16 @@ public class ChronicleRollingIssueTest extends QueueTestCommon {
                     checkWriterFailure(workerFailure, written.get(), read, tailer.index());
                     if (Thread.currentThread().isInterrupted())
                         throw new InterruptedException("Rolling reader interrupted; written=" + written + ", read=" + read);
-                    if (tailer.readMap() != null)
+                    if (tailer.readMap() != null) {
                         read++;
+                        messagesRead = read;
+                    }
                     else
-                        Thread.yield();
-                    assertTrue("Rolling deadline; written=" + written + ", read=" + read
-                                    + ", index=" + Long.toHexString(tailer.index()),
-                            System.nanoTime() - started < TimeUnit.SECONDS.toNanos(60));
+                        Jvm.pause(1);
+                    // Keep the idle reader from competing with the writers or allocating a diagnostic on every poll.
+                    if (System.nanoTime() - started >= TimeUnit.SECONDS.toNanos(60))
+                        fail("Rolling deadline; written=" + written + ", read=" + read
+                                + ", index=" + Long.toHexString(tailer.index()));
                 }
                 assertEquals(writers * messages, read);
             }
