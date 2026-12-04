@@ -6,6 +6,7 @@ package net.openhft.chronicle.queue;
 import net.openhft.chronicle.core.Jvm;
 import net.openhft.chronicle.core.annotation.RequiredForClient;
 import net.openhft.chronicle.core.threads.InterruptedRuntimeException;
+import net.openhft.chronicle.core.time.SetTimeProvider;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -16,9 +17,12 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -78,6 +82,16 @@ public class ChronicleRollingIssueTest extends QueueTestCommon {
     }
 
     @Test
+    public void rollsAcrossCoordinatedBatches() throws InterruptedException {
+        runRolling(2, 20, () -> { });
+        File[] rolls = path.listFiles((directory, name) -> name.endsWith(".cq4"));
+        assertNotNull(rolls);
+        assertEquals("Each batch must occupy its own real roll file", 2, rolls.length);
+        assertEquals(40, messagesWritten.get());
+        assertEquals(40, messagesRead);
+    }
+
+    @Test
     public void writerFailureReachesTheReaderAndClosesWorkers() {
         AssertionError original = new AssertionError("Deliberate appender setup failure");
         AssertionError actual = assertThrows(AssertionError.class,
@@ -123,13 +137,17 @@ public class ChronicleRollingIssueTest extends QueueTestCommon {
         AtomicBoolean stopping = new AtomicBoolean();
         CountDownLatch ready = new CountDownLatch(writers);
         CountDownLatch startWriting = new CountDownLatch(1);
+        SetTimeProvider clock = new SetTimeProvider("2020/01/01T00:00:00");
+        // Advance only after every writer completes a batch. This keeps ten real rolls and
+        // the original writer/message counts without making Windows file I/O race wall-clock seconds.
+        CyclicBarrier nextCycle = new CyclicBarrier(writers, () -> clock.advanceMillis(1_000));
         List<Thread> threads = new ArrayList<>();
         Throwable original = null;
         try {
             for (int i = 0; i < writers; i++) {
                 Thread thread = new Thread(() -> {
                     try (ChronicleQueue queue = ChronicleQueue.singleBuilder(path)
-                            .testBlockSize().rollCycle(TEST_SECONDLY).build();
+                            .testBlockSize().rollCycle(TEST_SECONDLY).timeProvider(clock).build();
                          ExcerptAppender appender = queue.createAppender()) {
                         beforeReady.run();
                         // Construction also takes the write lock. Prepare each appender on
@@ -139,13 +157,12 @@ public class ChronicleRollingIssueTest extends QueueTestCommon {
                         for (int message = 0; message < messages && !stopping.get(); message++) {
                             if (Thread.currentThread().isInterrupted())
                                 throw new InterruptedException("Rolling writer interrupted");
-                            long millis = System.currentTimeMillis() % 100;
-                            if (millis > 1 && millis < 99)
-                                Jvm.pause(99 - millis);
                             Map<String, Object> map = new HashMap<>();
                             map.put("key", Thread.currentThread().getName() + " - " + message);
                             appender.writeMap(map);
                             written.incrementAndGet();
+                            if ((message + 1) % 10 == 0 && message + 1 < messages)
+                                nextCycle.await(30, TimeUnit.SECONDS);
                         }
                     } catch (Throwable failure) {
                         if (!stopping.get() || !(failure instanceof InterruptedException
@@ -162,15 +179,18 @@ public class ChronicleRollingIssueTest extends QueueTestCommon {
             startWriting.countDown();
 
             try (ChronicleQueue queue = ChronicleQueue.singleBuilder(path)
-                    .testBlockSize().rollCycle(TEST_SECONDLY).build();
+                    .testBlockSize().rollCycle(TEST_SECONDLY).timeProvider(clock).build();
                  ExcerptTailer tailer = queue.createTailer()) {
                 int read = 0;
+                Set<Object> seen = new HashSet<>();
                 long started = System.nanoTime();
                 while (read < writers * messages) {
                     checkWriterFailure(workerFailure, written.get(), read, tailer.index());
                     if (Thread.currentThread().isInterrupted())
                         throw new InterruptedException("Rolling reader interrupted; written=" + written + ", read=" + read);
-                    if (tailer.readMap() != null) {
+                    Map<String, Object> message = tailer.readMap();
+                    if (message != null) {
+                        assertTrue("Every message must be read exactly once", seen.add(message.get("key")));
                         read++;
                         messagesRead = read;
                     }
