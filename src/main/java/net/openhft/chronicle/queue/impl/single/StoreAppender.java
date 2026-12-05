@@ -92,6 +92,12 @@ class StoreAppender extends AbstractCloseable
     private ContextListenerState contextListenerState;
     private int lastOrdinaryContextCount = -1;
     private int count = 0;
+    private final Object closeDrainLock = new Object();
+    private volatile Thread activeDocumentOwner;
+    private volatile int closeState;
+    private volatile boolean teardownDeferred;
+    private volatile boolean teardownCompleted;
+    private volatile boolean teardownFinished;
 
     /**
      * Constructor for StoreAppender. Initializes the appender by finding the first open cycle
@@ -289,31 +295,128 @@ class StoreAppender extends AbstractCloseable
         }
     }
 
+    boolean isActiveForQueueClose(@Nullable final Thread excludeThread) {
+        final Thread owner = activeDocumentOwner;
+        if (owner != null && owner != excludeThread)
+            return true;
+        return teardownDeferred && !teardownFinished;
+    }
+
+    private boolean isActiveOnOtherThread(@NotNull final Thread current) {
+        final Thread owner = activeDocumentOwner;
+        return owner != null && owner != current;
+    }
+
+    private void beginWriteOperation(@NotNull final Thread current) {
+        activeDocumentOwner = current;
+        if (isClosing() || queue.isCloseInitiated()) {
+            endWriteOperation();
+            throw new ClosedIllegalStateException(getClass().getName() + " closed for " + current.getName(), closedHere);
+        }
+    }
+
+    private void endWriteOperation() {
+        if (activeDocumentOwner == null)
+            return;
+        activeDocumentOwner = null;
+        if (closeState != 0 || teardownDeferred || queue.isCloseInitiated()) {
+            onWriteOperationEndedDuringClose();
+        }
+    }
+
+    private void onWriteOperationEndedDuringClose() {
+        boolean finishNow = false;
+        synchronized (closeDrainLock) {
+            closeDrainLock.notifyAll();
+            if (teardownDeferred && !teardownCompleted && activeDocumentOwner == null) {
+                teardownCompleted = true;
+                finishNow = true;
+            }
+        }
+        if (finishNow) {
+            finishPerformClose();
+        }
+        queue.onHandleOperationEnded();
+    }
+
     /**
      * Handles the cleanup when the appender is closed, releasing resources and closing the store.
      */
     @Override
     protected void performClose() {
-        //! The exact-append allocation regression's reference checks require this private view to close too.
-        releaseExactIndexPreflightBytes();
-        releaseBytesFor(wireForIndex);
-        releaseBytesFor(wire);
-        releaseBytesFor(bufferWire);
-
-        if (pretoucher != null)
-            pretoucher.close();
-
-        if (store != null) {
-            storePool.closeStore(store);
-            store = null;
+        boolean finishNow = false;
+        final Thread current = Thread.currentThread();
+        if (!isActiveOnOtherThread(current)) {
+            synchronized (closeDrainLock) {
+                if (!teardownCompleted) {
+                    teardownCompleted = true;
+                    finishNow = true;
+                }
+            }
+        } else {
+            final long waitTimeoutMs = Math.max(100L, queue.timeoutMS);
+            final long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitTimeoutMs);
+            synchronized (closeDrainLock) {
+                closeState = 1;
+                try {
+                    while (isActiveOnOtherThread(current)) {
+                        final long remainingNs = deadlineNs - System.nanoTime();
+                        if (remainingNs <= 0L) {
+                            Jvm.warn().on(getClass(), "Timed out after " + waitTimeoutMs
+                                    + " ms waiting for active write document on appender to complete before close; deferring teardown");
+                            teardownDeferred = true;
+                            break;
+                        }
+                        final long waitMs = remainingNs / 1_000_000L;
+                        final int waitNs = (int) (remainingNs % 1_000_000L);
+                        try {
+                            closeDrainLock.wait(waitMs, waitNs);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            Jvm.warn().on(getClass(), "Interrupted while waiting for active write document on appender to complete before close; deferring teardown");
+                            teardownDeferred = true;
+                            break;
+                        }
+                    }
+                    if (!teardownCompleted && !isActiveOnOtherThread(current)) {
+                        teardownCompleted = true;
+                        finishNow = true;
+                    }
+                } finally {
+                    closeState = 0;
+                }
+            }
         }
+        if (finishNow) {
+            finishPerformClose();
+        }
+    }
 
-        storePool.close();
+    private void finishPerformClose() {
+        try {
+            //! The exact-append allocation regression's reference checks require this private view to close too.
+            releaseExactIndexPreflightBytes();
+            releaseBytesFor(wireForIndex);
+            releaseBytesFor(wire);
+            releaseBytesFor(bufferWire);
 
-        pretoucher = null;
-        wireForIndex = null;
-        wire = null;
-        bufferWire = null;
+            if (pretoucher != null)
+                pretoucher.close();
+
+            if (store != null) {
+                storePool.closeStore(store);
+                store = null;
+            }
+
+            storePool.close();
+
+            pretoucher = null;
+            wireForIndex = null;
+            wire = null;
+            bufferWire = null;
+        } finally {
+            teardownFinished = true;
+        }
     }
 
     @Override
@@ -671,19 +774,26 @@ class StoreAppender extends AbstractCloseable
     @Override
     // throws UnrecoverableTimeoutException
     public DocumentContext writingDocument(final boolean metaData) {
-        throwExceptionIfClosed();
+        final Thread current = Thread.currentThread();
+        final boolean nestedByActiveOwner = count > 0 && activeDocumentOwner == current;
+        if (!nestedByActiveOwner) {
+            throwExceptionIfClosed();
+            if (isClosing() || queue.isCloseInitiated()) {
+                throw new ClosedIllegalStateException(getClass().getName() + " closing for " + current.getName(), closedHere);
+            }
+        }
         //! ContextListenerCoreTest#appenderWriteFromListenerFailsFast mutation-times out without
         //! rejection before the captured appender attempts to reacquire its non-reentrant write lock.
         queue.throwIfContextListenerCallbackActive();
         // we allow the sink process to write metaData
         checkAppendLock(metaData);
+        final boolean outer = !nestedByActiveOwner && count == 0;
+        if (outer) {
+            beginWriteOperation(current);
+        }
         count++;
         boolean failed = true;
         try {
-            DocumentContext writeContext = prepareAndReturnWriteContext(metaData);
-            failed = false;
-            return writeContext;
-        } finally {
             //! listenerErrorRollsBackHeldDocumentAndLeavesAppenderUsable and
             //! documentApplicationHeaderFailureDoesNotRepeatSuccessfulListener require Error as well as
             //! RuntimeException to restore count, including failure after successful listener output;
@@ -691,8 +801,16 @@ class StoreAppender extends AbstractCloseable
             //! DocumentAcquisitionFailureTest#acquisitionErrorReleasesLockAndRestoresCount also injects before
             //! Wire header entry without a listener. It retains the listener-free acquisition coverage inherited
             //! from Q1; neither that test nor the listener test simulates arbitrary partial Wire mutation.
-            if (failed)
+            DocumentContext writeContext = prepareAndReturnWriteContext(metaData);
+            failed = false;
+            return writeContext;
+        } finally {
+            if (failed) {
                 count--;
+                if (outer) {
+                    endWriteOperation();
+                }
+            }
         }
     }
 
@@ -1399,7 +1517,7 @@ class StoreAppender extends AbstractCloseable
         int savedCount = count;
         try {
             count = 1;
-            context.close(false);
+            context.close(false, false);
         } finally {
             count = savedCount;
         }
@@ -1467,10 +1585,22 @@ class StoreAppender extends AbstractCloseable
 
     private void appendBytes(@NotNull final BytesStore<?, ?> bytes, boolean structured) {
         throwExceptionIfClosed();
+        if (isClosing() || queue.isCloseInitiated()) {
+            throw new ClosedIllegalStateException(getClass().getName() + " closing for " + Thread.currentThread().getName(), closedHere);
+        }
         //! ContextListenerCoreTest#capturedRawWriteFromListenerFailsFast requires rejection before
         //! sequential raw output can reacquire the callback's held Queue write lock.
         queue.throwIfContextListenerCallbackActive();
         checkAppendLock();
+        beginWriteOperation(Thread.currentThread());
+        try {
+            writeBytesWithLock(bytes, structured);
+        } finally {
+            endWriteOperation();
+        }
+    }
+
+    private void writeBytesWithLock(@NotNull final BytesStore<?, ?> bytes, boolean structured) {
         ContextListenerState listenerState = contextListenerState;
         writeLock.lock();
         boolean prepared = false;
@@ -1551,15 +1681,23 @@ class StoreAppender extends AbstractCloseable
     @Override
     public void writeBytes(final long index, @NotNull final BytesStore<?, ?> bytes) {
         throwExceptionIfClosed();
+        if (isClosing() || queue.isCloseInitiated()) {
+            throw new ClosedIllegalStateException(getClass().getName() + " closing for " + Thread.currentThread().getName(), closedHere);
+        }
         //! ContextListenerCoreTest#capturedExactWriteFromListenerFailsFast requires rejection before
         //! exact recovery can take the callback's held lock or reposition historical appender state.
         queue.throwIfContextListenerCallbackActive();
         checkAppendLock();
-        writeLock.lock();
+        beginWriteOperation(Thread.currentThread());
         try {
-            writeBytesInternal(index, bytes);
+            writeLock.lock();
+            try {
+                writeBytesInternal(index, bytes);
+            } finally {
+                writeLock.unlock();
+            }
         } finally {
-            writeLock.unlock();
+            endWriteOperation();
         }
     }
 
@@ -2048,7 +2186,7 @@ class StoreAppender extends AbstractCloseable
                 }
                 bytes0.write(bytes);
             } finally {
-                context.close(false);
+                context.close(false, false);
                 count = 0;
             }
         } finally {
@@ -2452,6 +2590,10 @@ class StoreAppender extends AbstractCloseable
          * @param unlock true if the {@link StoreAppender#writeLock} should be unlocked.
          */
         public void close(boolean unlock) {
+            close(unlock, true);
+        }
+
+        private void close(boolean unlock, boolean releaseOperation) {
             if (!closePreconditionsAreSatisfied()) return;
 
             //! BufferedDocumentOwnershipTest#bufferedRollbackDoesNotUnlockAnotherAppender fails if private-buffer
@@ -2466,7 +2608,8 @@ class StoreAppender extends AbstractCloseable
                     updateHeaderAndIndex();
                 } else if (wire != null) {
                     if (buffered) {
-                        appendBytes(wire.bytes(), true);
+                        checkAppendLock();
+                        writeBytesWithLock(wire.bytes(), true);
                     } else {
                         writeBytesInternal(wire.bytes(), metaData, true);
                         wire = StoreAppender.this.wire;
@@ -2485,7 +2628,7 @@ class StoreAppender extends AbstractCloseable
                     if (buffered && wire != null)
                         wire.clear();
                 } finally {
-                    closeCleanup(unlock);
+                    closeCleanup(unlock, releaseOperation);
                 }
             }
         }
@@ -2580,17 +2723,23 @@ class StoreAppender extends AbstractCloseable
          *
          * @param unlock true if the {@link StoreAppender#writeLock} should be unlocked.
          */
-        private void closeCleanup(boolean unlock) {
-            if (wire == null) throw new NullPointerException("Wire must not be null");
-            Bytes<?> bytes = wire.bytes();
-            bytes.writePositionForHeader(true);
-            isClosed = true;
-            if (unlock) {
-                try {
-                    writeLock.unlock();
-                } catch (Exception ex) {
-                    Jvm.warn().on(getClass(), "Exception while unlocking: ", ex);
+        private void closeCleanup(boolean unlock, boolean releaseOperation) {
+            try {
+                if (wire != null) {
+                    Bytes<?> bytes = wire.bytes();
+                    bytes.writePositionForHeader(true);
                 }
+                isClosed = true;
+                if (unlock) {
+                    try {
+                        writeLock.unlock();
+                    } catch (Exception ex) {
+                        Jvm.warn().on(getClass(), "Exception while unlocking: ", ex);
+                    }
+                }
+            } finally {
+                if (releaseOperation)
+                    endWriteOperation();
             }
         }
 

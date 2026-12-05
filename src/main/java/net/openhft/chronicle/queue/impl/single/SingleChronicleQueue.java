@@ -133,6 +133,11 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     @NotNull
     private final BiFunction<RollingChronicleQueue, Wire, SingleChronicleQueueStore> storeFactory;
     private final Set<Closeable> closers = Collections.newSetFromMap(new IdentityHashMap<>());
+    private final Object closeDrainLock = new Object();
+    private volatile boolean closeInitiated = false;
+    private volatile Thread closeCallerThread;
+    private volatile boolean queueTeardownDeferred = false;
+    private volatile boolean queueTeardownCompleted = false;
     private final boolean readOnly;
     @NotNull
     private final CycleCalculator cycleCalculator;
@@ -1183,11 +1188,81 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
      * @param key the Closeable to add to the close listeners
      */
     public <T> void addCloseListener(Closeable key) {
+        boolean closeImmediately = false;
         synchronized (closers) {
-            if (!closers.isEmpty())
-                closers.removeIf(Closeable::isClosed);
-            closers.add(key);
+            if (queueTeardownCompleted) {
+                closeImmediately = true;
+            } else {
+                if (!closers.isEmpty())
+                    closers.removeIf(SingleChronicleQueue::canPruneCloser);
+                closers.add(key);
+            }
         }
+        if (closeImmediately)
+            closeQuietly(key);
+    }
+
+    private static boolean canPruneCloser(final Closeable c) {
+        if (!c.isClosed())
+            return false;
+        if (c instanceof StoreAppender)
+            return !((StoreAppender) c).isActiveForQueueClose(null);
+        if (c instanceof StoreTailer)
+            return !((StoreTailer) c).isActiveForQueueClose(null);
+        return true;
+    }
+
+    boolean isCloseInitiated() {
+        return closeInitiated
+                || (getClass() == SingleChronicleQueue.class && isClosing());
+    }
+
+    void onHandleOperationEnded() {
+        if (!isCloseInitiated())
+            return;
+        boolean finishNow = false;
+        synchronized (closeDrainLock) {
+            closeDrainLock.notifyAll();
+            if (queueTeardownDeferred && !queueTeardownCompleted
+                    && !hasOtherThreadActiveOperation(closeCallerThread)) {
+                queueTeardownCompleted = true;
+                finishNow = true;
+            }
+        }
+        if (finishNow) {
+            finishQueueClose();
+        }
+    }
+
+    private boolean hasOtherThreadActiveOperation(@Nullable final Thread excludeThread) {
+        synchronized (closers) {
+            for (Closeable c : closers) {
+                if (c instanceof StoreAppender) {
+                    if (((StoreAppender) c).isActiveForQueueClose(excludeThread))
+                        return true;
+                } else if (c instanceof StoreTailer) {
+                    if (((StoreTailer) c).isActiveForQueueClose(excludeThread))
+                        return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private int countOtherThreadActiveOperations(@Nullable final Thread excludeThread) {
+        int count = 0;
+        synchronized (closers) {
+            for (Closeable c : closers) {
+                if (c instanceof StoreAppender) {
+                    if (((StoreAppender) c).isActiveForQueueClose(excludeThread))
+                        count++;
+                } else if (c instanceof StoreTailer) {
+                    if (((StoreTailer) c).isActiveForQueueClose(excludeThread))
+                        count++;
+                }
+            }
+        }
+        return count;
     }
 
     /**
@@ -1207,11 +1282,69 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
 
     @Override
     protected void performClose() {
+        final Thread caller = Thread.currentThread();
+        closeCallerThread = caller;
+        closeInitiated = true;
+
+        boolean finishNow = false;
+        if (!hasOtherThreadActiveOperation(caller)) {
+            synchronized (closeDrainLock) {
+                if (!queueTeardownCompleted) {
+                    queueTeardownCompleted = true;
+                    finishNow = true;
+                }
+            }
+        } else {
+            final long waitTimeoutMs = Math.max(100L, timeoutMS);
+            final long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitTimeoutMs);
+            synchronized (closeDrainLock) {
+                while (hasOtherThreadActiveOperation(caller)) {
+                    final long remainingNs = deadlineNs - System.nanoTime();
+                    if (remainingNs <= 0L) {
+                        Jvm.warn().on(getClass(), "Timed out after " + waitTimeoutMs
+                                + " ms waiting for " + countOtherThreadActiveOperations(caller)
+                                + " active document operation(s) to complete before closing queue " + path
+                                + "; deferring queue teardown");
+                        queueTeardownDeferred = true;
+                        break;
+                    }
+                    final long waitMs = remainingNs / 1_000_000L;
+                    final int waitNs = (int) (remainingNs % 1_000_000L);
+                    try {
+                        closeDrainLock.wait(waitMs, waitNs);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        Jvm.warn().on(getClass(), "Interrupted while waiting for "
+                                + countOtherThreadActiveOperations(caller)
+                                + " active document operation(s) to complete before closing queue " + path
+                                + "; deferring queue teardown");
+                        queueTeardownDeferred = true;
+                        break;
+                    }
+                }
+                if (!queueTeardownCompleted && !hasOtherThreadActiveOperation(caller)) {
+                    queueTeardownCompleted = true;
+                    finishNow = true;
+                }
+            }
+        }
+        if (finishNow) {
+            finishQueueClose();
+        }
+    }
+
+    private void finishQueueClose() {
         synchronized (metaStoreMap) {
             metaStoreMapClosed = true;
             metaStoreMap.values().forEach(Closeable::closeQuietly);
             metaStoreMap.clear();
         }
+        final List<Closeable> toClose;
+        synchronized (closers) {
+            toClose = new ArrayList<>(closers);
+            closers.clear();
+        }
+        toClose.forEach(Closeable::closeQuietly);
         synchronized (closers) {
             closers.forEach(Closeable::closeQuietly);
             closers.clear();

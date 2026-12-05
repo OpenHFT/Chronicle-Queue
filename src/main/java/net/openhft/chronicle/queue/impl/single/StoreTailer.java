@@ -12,6 +12,7 @@ import net.openhft.chronicle.core.Jvm;
 import net.openhft.chronicle.core.annotation.PackageLocal;
 import net.openhft.chronicle.core.io.AbstractCloseable;
 import net.openhft.chronicle.core.io.Closeable;
+import net.openhft.chronicle.core.io.ClosedIllegalStateException;
 import net.openhft.chronicle.core.pool.StringBuilderPool;
 import net.openhft.chronicle.core.scoped.ScopedResourcePool;
 import net.openhft.chronicle.queue.*;
@@ -27,6 +28,7 @@ import java.io.File;
 import java.io.IOException;
 import java.io.StreamCorruptedException;
 import java.text.ParseException;
+import java.util.concurrent.TimeUnit;
 
 import static net.openhft.chronicle.queue.TailerDirection.*;
 import static net.openhft.chronicle.queue.TailerState.*;
@@ -71,6 +73,12 @@ class StoreTailer extends AbstractCloseable
     private long unreadyFileLength = -1L;
     private long unreadyLastModified = -1L;
     private int unreadyFirstHeader = Wires.NOT_INITIALIZED;
+    private final Object closeDrainLock = new Object();
+    private volatile Thread activeDocumentOwner;
+    private volatile int closeState;
+    private volatile boolean teardownDeferred;
+    private volatile boolean teardownCompleted;
+    private volatile boolean teardownFinished;
 
     /**
      * Constructs a StoreTailer to read from the provided queue with the given store pool.
@@ -168,19 +176,122 @@ class StoreTailer extends AbstractCloseable
         return readingDocument(false);
     }
 
+    boolean isActiveForQueueClose(@Nullable final Thread excludeThread) {
+        final Thread owner = activeDocumentOwner;
+        if (owner != null && owner != excludeThread)
+            return true;
+        return teardownDeferred && !teardownFinished;
+    }
+
+    private boolean isActiveOnOtherThread(@NotNull final Thread current) {
+        final Thread owner = activeDocumentOwner;
+        return owner != null && owner != current;
+    }
+
+    private void beginReadOperation() {
+        final Thread current = Thread.currentThread();
+        if (activeDocumentOwner == current) {
+            if (isClosing() || queue.isCloseInitiated())
+                throw new ClosedIllegalStateException("Tailer is closing: " + queue.file(), closedHere);
+            return;
+        }
+        activeDocumentOwner = current;
+        if (isClosing() || queue.isCloseInitiated()) {
+            endReadOperation();
+            throw new ClosedIllegalStateException("Tailer is closing: " + queue.file(), closedHere);
+        }
+    }
+
+    private void endReadOperation() {
+        if (activeDocumentOwner == null)
+            return;
+        activeDocumentOwner = null;
+        if (closeState != 0 || teardownDeferred || queue.isCloseInitiated()) {
+            onReadOperationEndedDuringClose();
+        }
+    }
+
+    private void onReadOperationEndedDuringClose() {
+        boolean finishNow = false;
+        synchronized (closeDrainLock) {
+            closeDrainLock.notifyAll();
+            if (teardownDeferred && !teardownCompleted && activeDocumentOwner == null) {
+                teardownCompleted = true;
+                finishNow = true;
+            }
+        }
+        if (finishNow) {
+            finishPerformClose();
+        }
+        queue.onHandleOperationEnded();
+    }
+
     /**
      * Closes the tailer and releases resources like the index updater and wire.
      */
     @Override
     protected void performClose() {
-        Closeable.closeQuietly(indexUpdater);
-        // the wire ref count will be released here by setting it to null
-        context.wire(null);
-        final Wire w0 = wireForIndex;
-        if (w0 != null)
-            w0.bytes().release(INIT);
-        wireForIndex = null;
-        releaseStore();
+        boolean finishNow = false;
+        final Thread current = Thread.currentThread();
+        if (!isActiveOnOtherThread(current)) {
+            synchronized (closeDrainLock) {
+                if (!teardownCompleted) {
+                    teardownCompleted = true;
+                    finishNow = true;
+                }
+            }
+        } else {
+            final long waitTimeoutMs = Math.max(100L, queue.timeoutMS);
+            final long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitTimeoutMs);
+            synchronized (closeDrainLock) {
+                closeState = 1;
+                try {
+                    while (isActiveOnOtherThread(current)) {
+                        final long remainingNs = deadlineNs - System.nanoTime();
+                        if (remainingNs <= 0L) {
+                            Jvm.warn().on(getClass(), "Timed out after " + waitTimeoutMs
+                                    + " ms waiting for active read document on tailer to complete before close; deferring teardown");
+                            teardownDeferred = true;
+                            break;
+                        }
+                        final long waitMs = remainingNs / 1_000_000L;
+                        final int waitNs = (int) (remainingNs % 1_000_000L);
+                        try {
+                            closeDrainLock.wait(waitMs, waitNs);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            Jvm.warn().on(getClass(), "Interrupted while waiting for active read document on tailer to complete before close; deferring teardown");
+                            teardownDeferred = true;
+                            break;
+                        }
+                    }
+                    if (!teardownCompleted && !isActiveOnOtherThread(current)) {
+                        teardownCompleted = true;
+                        finishNow = true;
+                    }
+                } finally {
+                    closeState = 0;
+                }
+            }
+        }
+        if (finishNow) {
+            finishPerformClose();
+        }
+    }
+
+    private void finishPerformClose() {
+        try {
+            Closeable.closeQuietly(indexUpdater);
+            // the wire ref count will be released here by setting it to null
+            context.wire(null);
+            final Wire w0 = wireForIndex;
+            if (w0 != null)
+                w0.bytes().release(INIT);
+            wireForIndex = null;
+            releaseStore();
+        } finally {
+            teardownFinished = true;
+        }
     }
 
     @Override
@@ -261,6 +372,71 @@ class StoreTailer extends AbstractCloseable
      */
     DocumentContext readingDocument0(final boolean includeMetaData) {
         throwExceptionIfClosed();
+        if (isClosing() || queue.isCloseInitiated()) {
+            throw new ClosedIllegalStateException("Tailer is closing: " + queue.file(), closedHere);
+        }
+        if (state == FOUND_IN_CYCLE && direction == FORWARD
+                && !readAfterReplicaAcknowledged && !includeMetaData
+                && activeDocumentOwner == null) {
+            final Wire wire = context.wire();
+            if (wire != null) {
+                final Bytes<?> bytes = wire.bytes();
+                final long savedPos = bytes.readPosition();
+                bytes.readLimitToCapacity();
+                try {
+                    final WireIn.HeaderType headerType = wire.readDataHeader(false);
+                    if (headerType == WireIn.HeaderType.NONE) {
+                        if (this.cycle < queue.lastCycle()) {
+                            bytes.readPosition(savedPos);
+                        } else {
+                            if (isClosing() || queue.isCloseInitiated()) {
+                                throw new ClosedIllegalStateException("Tailer is closing: " + queue.file(), closedHere);
+                            }
+                            return INSTANCE;
+                        }
+                    } else if (headerType == WireIn.HeaderType.DATA) {
+                        beginReadOperation();
+                        boolean keepOperationOpen = false;
+                        try {
+                            context.metaData(false);
+                            inACycleFound(bytes);
+                            if (context.present(true)) {
+                                context.setStart(bytes.readPosition() - 4);
+                                readingDocumentFound = true;
+                                this.lastReadIndex = this.index();
+                                keepOperationOpen = true;
+                                return context;
+                            }
+                            return INSTANCE;
+                        } finally {
+                            if (!keepOperationOpen) {
+                                endReadOperation();
+                            }
+                        }
+                    } else if (headerType == WireIn.HeaderType.EOF) {
+                        state = TailerState.END_OF_CYCLE;
+                    } else {
+                        bytes.readPosition(savedPos);
+                    }
+                } catch (EOFException eof) {
+                    state = TailerState.END_OF_CYCLE;
+                } catch (UnrecoverableTimeoutException notComplete) {
+                    return INSTANCE;
+                } catch (DecoratedBufferUnderflowException e) {
+                    readingDocumentDBUE(e);
+                    return INSTANCE;
+                } catch (ClosedIllegalStateException e) {
+                    throw e;
+                } catch (RuntimeException e) {
+                    if (isClosing() || isClosed() || queue.isCloseInitiated()) {
+                        throw new ClosedIllegalStateException("Tailer is closing: " + queue.file(), closedHere);
+                    }
+                    throw e;
+                }
+            }
+        }
+        beginReadOperation();
+        boolean keepOperationOpen = false;
 
         try {
             boolean next = false;
@@ -284,6 +460,7 @@ class StoreTailer extends AbstractCloseable
                 context.setStart(bytes.readPosition() - 4);
                 readingDocumentFound = true;
                 this.lastReadIndex = this.index();
+                keepOperationOpen = true;
                 return context;
             }
 
@@ -297,6 +474,10 @@ class StoreTailer extends AbstractCloseable
             // read-only tailer view is fixed, a writer could continue past the end of the view
             // at the point this tailer was created. Log a warning and return no document.
             readingDocumentDBUE(e);
+        } finally {
+            if (!keepOperationOpen) {
+                endReadOperation();
+            }
         }
         return INSTANCE;
     }
@@ -2246,13 +2427,17 @@ class StoreTailer extends AbstractCloseable
          */
         @Override
         public void close() {
-            if (rollbackIfNeeded())
-                return;
+            try {
+                if (rollbackIfNeeded())
+                    return;
 
-            if (isPresent() && !isMetaData())
-                incrementIndex();
+                if (isPresent() && !isMetaData())
+                    incrementIndex();
 
-            super.close();
+                super.close();
+            } finally {
+                endReadOperation();
+            }
         }
 
         /**
