@@ -8,6 +8,7 @@ import net.openhft.chronicle.wire.WireIn;
 import net.openhft.chronicle.wire.WireType;
 import org.jetbrains.annotations.NotNull;
 
+import java.nio.charset.StandardCharsets;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
@@ -35,4 +36,20 @@ public interface QueueEntryHandler extends BiConsumer<WireIn, Consumer<String>>,
     static QueueEntryHandler messageToText(@NotNull final WireType wireType) {
         return new InternalMessageToTextQueueEntryHandler(wireType);
     }
+
+    /** Decodes the whole readable payload of each data document as UTF-8 text. */
+    static QueueEntryHandler rawUtf8() {
+        return new QueueEntryHandler() {
+            @Override
+            public void accept(WireIn document, Consumer<String> sink) {
+                sink.accept(new String(document.bytes().toByteArray(), StandardCharsets.UTF_8));
+            }
+
+            @Override
+            public void close() {
+                // This decoder owns no buffer.
+            }
+        };
+    }
+
 }

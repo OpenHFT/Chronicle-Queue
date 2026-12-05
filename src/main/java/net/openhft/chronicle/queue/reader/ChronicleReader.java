@@ -403,6 +403,20 @@ public class ChronicleReader implements Reader {
     }
 
     /**
+     * Reads each data document as a raw UTF-8 payload, including text beginning with a non-ASCII
+     * character. Use this mode for queues written with raw UTF-8 bytes.
+     * <p>
+     * Calling this method clears any previously configured method-reader interface on this reader.
+     *
+     * @return this reader
+     */
+    public ChronicleReader asRawUtf8() {
+        methodReaderInterface = null;
+        entryHandlerFactory = QueueEntryHandler::rawUtf8;
+        return this;
+    }
+
+    /**
      * Enables or disables showing message history in the reader.
      *
      * @param showMessageHistory {@code true} to show message history, {@code false} otherwise
