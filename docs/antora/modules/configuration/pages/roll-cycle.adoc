@@ -115,8 +115,8 @@ SingleChronicleQueue queue = ChronicleQueue.singleBuilder("rollCycleTest")
     .build();
 ----
 
-In the open-source version of Chronicle-Queue, any `ZoneId` other than `UTC` will be converted to `UTC` and a warning message logged.
-In the open-source version, this will not take into account periodic time zone changes such as for daylight saving time.
+For open-source Chronicle Queue, use `ZoneOffset.UTC` or `ZoneId.of("UTC")` for the roll time.
+A named zone such as `Europe/London` requires Chronicle Queue Enterprise. If Enterprise is absent from the class path, `build()` throws `IllegalStateException`.
 
 == Available Roll-Cycles [[available_roll_cycles]]
 
