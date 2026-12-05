@@ -36,8 +36,8 @@ class IndexingMoveToIndexTest extends IndexingTestCommon {
     }
 
     /**
-     * Surprising results here. Even though the tailer doesn't exist the tailer index is still moved to this position.
-     * This should be investigated separately.
+     * Even though the entry doesn't exist the tailer index is still moved to this position, because it is the next
+     * index of the last cycle: the tailer waits for it, see {@link net.openhft.chronicle.queue.ExcerptTailer#moveToIndex(long)}.
      */
     @Test
     void moveNonExistent() {
@@ -48,7 +48,7 @@ class IndexingMoveToIndexTest extends IndexingTestCommon {
     }
 
     /**
-     * See {@link #moveNonExistent()}. Same applies here.
+     * Unlike {@link #moveNonExistent()}, cycle 1 has rolled, so sequence 10 can never be written and the tailer stays where it was.
      */
     @Test
     void moveNonExistentAtEndOfCycle() {
@@ -60,6 +60,7 @@ class IndexingMoveToIndexTest extends IndexingTestCommon {
         timeProvider.advanceMillis(1_001);
         long nonExistentIndex = queue.rollCycle().toIndex(1, 10);
         assertFalse(tailer.moveToIndex(nonExistentIndex));
-        assertEquals(nonExistentIndex, tailer.index());
+        assertEquals(0, tailer.index());
+        assertEquals("a", tailer.readText());
     }
 }

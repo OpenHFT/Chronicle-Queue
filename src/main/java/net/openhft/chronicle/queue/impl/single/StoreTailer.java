@@ -793,7 +793,12 @@ class StoreTailer extends AbstractCloseable
 
         if (moveToState.canReuseLastIndexMove(index, state, direction, queue, privateWire())) {
             return setAddress(true);
-        } else if (moveToState.indexIsCloseToAndAheadOfLastIndexMove(index, state, direction, queue)) {
+        }
+        final long indexBefore = this.index();
+        final TailerState stateBefore = state;
+        final int cycleBefore = this.cycle;
+        final long indexAtCreationBefore = this.indexAtCreation;
+        if (moveToState.indexIsCloseToAndAheadOfLastIndexMove(index, state, direction, queue)) {
             final long knownIndex = moveToState.lastMovedToIndex;
             final boolean found =
                     this.store.linearScanTo(index, knownIndex, this,
@@ -801,11 +806,85 @@ class StoreTailer extends AbstractCloseable
             if (found) {
                 index(index);
                 moveToState.onSuccessfulScan(index, direction, privateWire().bytes().readPosition());
+                return setAddress(true);
             }
-            return setAddress(found);
+            // the scan moved the read position but not the index, so let the full lookup below
+            // decide where a failed move leaves this tailer
         }
 
-        return moveToIndexInternal(index);
+        if (moveToIndexInternal(index))
+            return true;
+        if (state == NOT_REACHED_IN_CYCLE && this.cycle < queue.lastCycle()) {
+            // A writer may have appended the target and rolled between the lookup and the lastCycle() check.
+            if (moveToIndexInternal(index))
+                return true;
+            // Only restore if the target is still beyond the rolled cycle (a concurrent roll could also
+            // have ended the cycle immediately before this sequence, leaving state == END_OF_CYCLE).
+            if (state == NOT_REACHED_IN_CYCLE) {
+                restorePosition(indexBefore, stateBefore, cycleBefore, indexAtCreationBefore);
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Moves back to where this tailer was before a {@link #moveToIndex(long)} that cannot succeed.
+     * If the previous store cannot be re-acquired, releases the failed store and wires and resets
+     * the tailer to a clean uninitialised (or prior absent-cycle) state without corrupting index,
+     * cycle, or wire references.
+     *
+     * @param indexBefore           the index before the move
+     * @param stateBefore           the state before the move
+     * @param cycleBefore           the cycle before the move
+     * @param indexAtCreationBefore the creation index before the move
+     */
+    private void restorePosition(final long indexBefore,
+                                 final TailerState stateBefore,
+                                 final int cycleBefore,
+                                 final long indexAtCreationBefore) {
+        if (stateBefore == UNINITIALISED || stateBefore == BEYOND_START_OF_CYCLE) {
+            resetStoreAndState(indexBefore, cycleBefore, indexAtCreationBefore);
+            state = stateBefore;
+            return;
+        }
+        moveToState.indexMoveCount++;
+        final ScanResult restored = moveToIndexResult0(indexBefore);
+        if (!isRestored(indexBefore, restored)) {
+            resetStoreAndState(indexBefore, Integer.MIN_VALUE, indexAtCreationBefore);
+            if (stateBefore == CYCLE_NOT_FOUND) {
+                state = CYCLE_NOT_FOUND;
+            }
+        }
+    }
+
+    private void resetStoreAndState(final long indexBefore,
+                                    final int cycleToRestore,
+                                    final long indexAtCreationBefore) {
+        clearStoreAndWires();
+        setCycle(cycleToRestore);
+        index0(indexBefore);
+        indexAtCreation = indexAtCreationBefore;
+        moveToState.reset();
+    }
+
+    private boolean isRestored(final long indexBefore, final ScanResult restored) {
+        if (indexBefore < 0 || store == null)
+            return false;
+        if (this.cycle != queue.rollCycle().toCycle(indexBefore) || this.index() != indexBefore)
+            return false;
+        return restored == FOUND
+                || restored == END_OF_FILE
+                || (restored == NOT_FOUND && state == FOUND_IN_CYCLE)
+                || (restored == NOT_REACHED && state == NOT_REACHED_IN_CYCLE && this.cycle >= queue.lastCycle());
+    }
+
+    private void clearStoreAndWires() {
+        context.wire(null);
+        final Wire w0 = wireForIndex;
+        if (w0 != null)
+            w0.bytes().release(INIT);
+        wireForIndex = null;
+        releaseStore();
     }
 
     /**

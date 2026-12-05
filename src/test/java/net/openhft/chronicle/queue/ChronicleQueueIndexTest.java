@@ -186,10 +186,11 @@ public class ChronicleQueueIndexTest extends QueueTestCommon {
             }
 
             long index = queue.rollCycle().toIndex(cycle, 5);
+            // there is no 5th message in that cycle, which has rolled, so the tailer stays where it was
             assertFalse(tailer.moveToIndex(index));
             try (DocumentContext dc = tailer.readingDocument()) {
-                // there is no 5th message in that cycle.
-                assertFalse(dc.isPresent());
+                assertTrue(dc.isPresent());
+                assertEquals(msg + 1, dc.wire().read("hello").text());
             }
 
             // wind to start
