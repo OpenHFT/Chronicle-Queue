@@ -24,6 +24,7 @@ import org.jetbrains.annotations.Nullable;
 
 import java.io.EOFException;
 import java.io.File;
+import java.io.IOException;
 import java.io.StreamCorruptedException;
 import java.text.ParseException;
 
@@ -66,6 +67,10 @@ class StoreTailer extends AbstractCloseable
     private long indexAtCreation = Long.MIN_VALUE;
     private boolean readingDocumentFound = false;
     private boolean striding = false;
+    private int unreadyCycle = Integer.MIN_VALUE;
+    private long unreadyFileLength = -1L;
+    private long unreadyLastModified = -1L;
+    private int unreadyFirstHeader = Wires.NOT_INITIALIZED;
 
     /**
      * Constructs a StoreTailer to read from the provided queue with the given store pool.
@@ -345,11 +350,61 @@ class StoreTailer extends AbstractCloseable
         for (int i = 0; i < 1000; i++) {
             switch (state) {
                 case UNINITIALISED:
+                    if (indexUpdater != null && direction == FORWARD) {
+                        final long checkpoint = index();
+                        if (checkpoint > 0) {
+                            final int savedCycle = queue.rollCycle().toCycle(checkpoint);
+                            if (!queue.cycleFileExists(savedCycle)) {
+                                if (advancePastHistoricalGap(savedCycle, checkpoint, includeMetaData,
+                                        "missing historical cycle")) {
+                                    break;
+                                }
+                                return false;
+                            }
+                            if (isUnchangedUnreadyCycle(savedCycle)) {
+                                if (advancePastHistoricalGap(savedCycle, checkpoint, includeMetaData,
+                                        "uninitialised historical cycle")) {
+                                    break;
+                                }
+                                return false;
+                            }
+                            final SingleChronicleQueue.FirstHeaderState headerState =
+                                    SingleChronicleQueue.firstHeaderState(queue.cycleFile(savedCycle));
+                            if (headerState == SingleChronicleQueue.FirstHeaderState.NOT_INITIALIZED) {
+                                if (advancePastHistoricalGap(savedCycle, checkpoint, includeMetaData,
+                                        "uninitialised historical cycle")) {
+                                    break;
+                                }
+                                if (moveToIndexInternal(checkpoint)) {
+                                    clearUnreadyCycle();
+                                    break;
+                                }
+                                rememberUnreadyCycle(savedCycle);
+                                return false;
+                            }
+                            if (headerState == SingleChronicleQueue.FirstHeaderState.IO_ERROR) {
+                                if (moveToIndexInternal(checkpoint)) {
+                                    clearUnreadyCycle();
+                                    break;
+                                }
+                                return false;
+                            }
+                        }
+                    }
                     final long firstIndex = queue.firstIndex();
                     if (firstIndex == Long.MAX_VALUE)
                         return false;
+                    final int firstCycle = queue.rollCycle().toCycle(firstIndex);
+                    if (direction == FORWARD && isUnchangedUnreadyCycle(firstCycle)) {
+                        if (advancePastHistoricalGap(firstCycle, firstIndex, includeMetaData,
+                                "uninitialised historical cycle")) {
+                            break;
+                        }
+                        return false;
+                    }
                     if (includeMetaData) {
-                        if (moveToCycle(queue.rollCycle().toCycle(firstIndex))) {
+                        if (moveToCycle(firstCycle)) {
+                            clearUnreadyCycle();
                             final Bytes<?> bytes = wire().bytes();
                             inACycleFound(bytes);
                             final int header = bytes.readInt(bytes.readPosition() - 4);
@@ -357,10 +412,30 @@ class StoreTailer extends AbstractCloseable
                             return true;
                         }
                     } else {
-                        if (!moveToIndexInternal(firstIndex))
-                            return false;
+                        if (moveToIndexInternal(firstIndex)) {
+                            clearUnreadyCycle();
+                            break;
+                        }
                     }
-                    break;
+                    if (direction == FORWARD) {
+                        if (queue.cycleFileExists(firstCycle)) {
+                            if (SingleChronicleQueue.firstHeaderState(queue.cycleFile(firstCycle))
+                                    == SingleChronicleQueue.FirstHeaderState.NOT_INITIALIZED) {
+                                if (advancePastHistoricalGap(firstCycle, firstIndex, includeMetaData,
+                                        "uninitialised historical cycle")) {
+                                    break;
+                                }
+                                rememberUnreadyCycle(firstCycle);
+                            }
+                        } else {
+                            final int nextRetained = queue.nextRetainedCycle(firstCycle);
+                            if (nextRetained >= 0 && moveToCycle(nextRetained)) {
+                                clearUnreadyCycle();
+                                break;
+                            }
+                        }
+                    }
+                    return false;
 
                 case NOT_REACHED_IN_CYCLE:
                     if (!moveToIndexInternal(index))
@@ -522,16 +597,39 @@ class StoreTailer extends AbstractCloseable
      * @return true if the next cycle was found and successfully moved to, otherwise false
      */
     private boolean nextCycleNotFound() {
-        if (index() == Long.MIN_VALUE) {
+        final long currentIndex = index();
+        if (currentIndex == Long.MIN_VALUE) {
             if (this.store != null)
                 queue.closeStore(this.store);
             this.store = null;
             return false;
         }
 
-        if (moveToIndexInternal(index())) {
+        if (moveToIndexInternal(currentIndex)) {
+            clearUnreadyCycle();
             state = FOUND_IN_CYCLE;
             return true;
+        }
+        if (direction == FORWARD && currentIndex >= 0) {
+            final RollCycle rollCycle = queue.rollCycle();
+            final int missingCycle = rollCycle.toCycle(currentIndex);
+            final long sequenceNumber = rollCycle.toSequenceNumber(currentIndex);
+            if (missingCycle >= queue.firstCycle()
+                    && sequenceNumber != rollCycle.toSequenceNumber(-1)) {
+                if (!queue.cycleFileExists(missingCycle)) {
+                    return advancePastHistoricalGap(missingCycle, currentIndex, false,
+                            "missing historical cycle");
+                }
+                if ((store == null || this.cycle != missingCycle)
+                        && SingleChronicleQueue.firstHeaderState(queue.cycleFile(missingCycle))
+                        == SingleChronicleQueue.FirstHeaderState.NOT_INITIALIZED) {
+                    if (advancePastHistoricalGap(missingCycle, currentIndex, false,
+                            "uninitialised historical cycle")) {
+                        return true;
+                    }
+                    rememberUnreadyCycle(missingCycle);
+                }
+            }
         }
         return false;
     }
@@ -572,6 +670,29 @@ class StoreTailer extends AbstractCloseable
 
         switch (wire.readDataHeader(includeMetaData)) {
             case NONE:
+                if (direction == FORWARD && this.cycle < queue.lastCycle()) {
+                    // Re-check after observing a later cycle so a normal concurrent roll is not treated as a gap.
+                    switch (wire.readDataHeader(includeMetaData)) {
+                        case NONE:
+                            if (advancePastHistoricalGap(this.cycle, index(), includeMetaData,
+                                    "unsealed or incomplete historical cycle")) {
+                                return inACycleAfterGap(includeMetaData);
+                            }
+                            return false;
+                        case META_DATA:
+                            context.metaData(true);
+                            inACycleFound(bytes);
+                            return true;
+                        case DATA:
+                            context.metaData(false);
+                            inACycleFound(bytes);
+                            return true;
+                        case EOF:
+                            throw EOF_EXCEPTION;
+                        default:
+                            throw new IllegalStateException("Unknown header type");
+                    }
+                }
                 // no more polling - appender will always write (or recover) EOF
                 return false;
             case META_DATA:
@@ -587,6 +708,123 @@ class StoreTailer extends AbstractCloseable
         }
 
         inACycleFound(bytes);
+        return true;
+    }
+
+    private boolean inACycleAfterGap(final boolean includeMetaData) throws EOFException {
+        final Wire wire = privateWire();
+        if (wire == null) {
+            throwExceptionIfClosed();
+            return false;
+        }
+        final Bytes<?> bytes = wire.bytes();
+        bytes.readLimitToCapacity();
+        switch (wire.readDataHeader(includeMetaData)) {
+            case NONE:
+                return false;
+            case META_DATA:
+                context.metaData(true);
+                break;
+            case DATA:
+                context.metaData(false);
+                break;
+            case EOF:
+                throw EOF_EXCEPTION;
+            default:
+                throw new IllegalStateException("Unknown header type");
+        }
+        inACycleFound(bytes);
+        return true;
+    }
+
+    private boolean advancePastHistoricalGap(final int fromCycle,
+                                             final long skippedStart,
+                                             final boolean includeMetaData,
+                                             final String reason) {
+        int candidateCycle = queue.nextRetainedCycle(fromCycle);
+        while (candidateCycle >= 0) {
+            if (moveToCycle(candidateCycle)) {
+                if (!includeMetaData) {
+                    final Wire wire = privateWire();
+                    if (wire != null) {
+                        WireIn.HeaderType headerType;
+                        try {
+                            headerType = wire.readDataHeader(false);
+                        } catch (EOFException eof) {
+                            headerType = WireIn.HeaderType.EOF;
+                        }
+                        if ((headerType == WireIn.HeaderType.EOF || headerType == WireIn.HeaderType.NONE)
+                                && queue.nextRetainedCycle(candidateCycle) >= 0) {
+                            candidateCycle = queue.nextRetainedCycle(candidateCycle);
+                            continue;
+                        }
+                    }
+                }
+                final long resumeIndex = index();
+                Jvm.warn().on(getClass(), "Skipped historical gap index range [0x"
+                        + Long.toHexString(skippedStart) + ", 0x" + Long.toHexString(resumeIndex)
+                        + ") from cycle " + fromCycle + " to retained cycle " + candidateCycle
+                        + " (" + reason + ")");
+                clearUnreadyCycle();
+                return true;
+            }
+            candidateCycle = queue.nextRetainedCycle(candidateCycle);
+        }
+        return false;
+    }
+
+    private void clearUnreadyCycle() {
+        unreadyCycle = Integer.MIN_VALUE;
+        unreadyFileLength = -1L;
+        unreadyLastModified = -1L;
+        unreadyFirstHeader = Wires.NOT_INITIALIZED;
+    }
+
+    private void rememberUnreadyCycle(final int cycle) {
+        final File file = queue.cycleFile(cycle);
+        if (!file.exists()) {
+            clearUnreadyCycle();
+            return;
+        }
+        final int header;
+        try {
+            header = SingleChronicleQueue.readFirstHeaderInt(file);
+        } catch (IOException e) {
+            clearUnreadyCycle();
+            return;
+        }
+        if (Wires.isReady(header)) {
+            clearUnreadyCycle();
+            return;
+        }
+        unreadyCycle = cycle;
+        unreadyFileLength = file.length();
+        unreadyLastModified = file.lastModified();
+        unreadyFirstHeader = header;
+    }
+
+    private boolean isUnchangedUnreadyCycle(final int cycle) {
+        if (cycle != unreadyCycle)
+            return false;
+        final File file = queue.cycleFile(cycle);
+        if (!file.exists()) {
+            clearUnreadyCycle();
+            return false;
+        }
+        final int header;
+        try {
+            header = SingleChronicleQueue.readFirstHeaderInt(file);
+        } catch (IOException e) {
+            clearUnreadyCycle();
+            return false;
+        }
+        if (Wires.isReady(header)
+                || file.length() != unreadyFileLength
+                || file.lastModified() != unreadyLastModified
+                || header != unreadyFirstHeader) {
+            clearUnreadyCycle();
+            return false;
+        }
         return true;
     }
 
@@ -693,18 +931,44 @@ class StoreTailer extends AbstractCloseable
 
         long nextIndex;
         final int nextCycle = cycle + direction.add();
+        if (direction == FORWARD && isUnchangedUnreadyCycle(nextCycle)) {
+            if (advancePastHistoricalGap(nextCycle, queue.rollCycle().toIndex(nextCycle, 0),
+                    false, "uninitialised historical cycle")) {
+                return index();
+            }
+            return Long.MIN_VALUE;
+        }
         final boolean found = cycle(nextCycle);
-        if (found)
+        if (found) {
+            clearUnreadyCycle();
             nextIndex = nextIndexWithinFoundCycle(nextCycle);
-        else
+        } else {
             try {
                 final int nextCycle0 = queue.nextCycle(this.cycle, direction);
                 if (nextCycle0 == -1)
                     return Long.MIN_VALUE;
 
-                if (cycle(nextCycle0)) {
+                if (direction == FORWARD && nextCycle0 != nextCycle && isUnchangedUnreadyCycle(nextCycle0)) {
+                    if (advancePastHistoricalGap(nextCycle0, queue.rollCycle().toIndex(nextCycle0, 0),
+                            false, "uninitialised historical cycle")) {
+                        return index();
+                    }
+                    return Long.MIN_VALUE;
+                }
+
+                if (nextCycle0 != nextCycle && cycle(nextCycle0)) {
+                    clearUnreadyCycle();
                     nextIndex = nextIndexWithinFoundCycle(nextCycle0);
                 } else {
+                    if (direction == FORWARD && queue.cycleFileExists(nextCycle0)
+                            && SingleChronicleQueue.firstHeaderState(queue.cycleFile(nextCycle0))
+                            == SingleChronicleQueue.FirstHeaderState.NOT_INITIALIZED) {
+                        if (advancePastHistoricalGap(nextCycle0, queue.rollCycle().toIndex(nextCycle0, 0),
+                                false, "uninitialised historical cycle")) {
+                            return index();
+                        }
+                        rememberUnreadyCycle(nextCycle0);
+                    }
                     queue.refreshDirectoryListing();
                     return Long.MIN_VALUE;
                 }
@@ -712,6 +976,7 @@ class StoreTailer extends AbstractCloseable
             } catch (ParseException e) {
                 throw new IllegalStateException(e);
             }
+        }
 
         if (Jvm.isResourceTracing()) {
             final int nextIndexCycle = queue.rollCycle().toCycle(nextIndex);
@@ -1030,10 +1295,15 @@ class StoreTailer extends AbstractCloseable
         if (firstCycle != this.cycle) {
             // Move to the first cycle if it differs
             final boolean found = cycle(firstCycle);
-            if (found)
+            if (found) {
+                clearUnreadyCycle();
                 state = FOUND_IN_CYCLE;
-            else if (store != null || !queueHasRollFiles())
+            } else if (store != null || !queueHasRollFiles()) {
                 throw new MissingStoreFileException("Missing first store file cycle=" + firstCycle);
+            } else {
+                state = UNINITIALISED;
+                return this;
+            }
         } else if (store != null && !store.file().exists()) {
             // The tailer is already positioned on this cycle, so the block above short-circuits,
             // but the store file backing it has been deleted from under us and the cached directory

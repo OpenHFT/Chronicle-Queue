@@ -36,6 +36,11 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.io.*;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.channels.FileChannel;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.StandardOpenOption;
 import java.security.SecureRandom;
 import java.text.ParseException;
 import java.time.DateTimeException;
@@ -1433,6 +1438,50 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
         return dateCache.resourceFor(cycle).path.isFile();
     }
 
+    File cycleFile(final int cycle) {
+        return dateCache.resourceFor(cycle).path;
+    }
+
+    int nextRetainedCycle(final int cycle) {
+        final File cycleFile = dateCache.resourceFor(cycle).path;
+        return storeSupplier.toCycle(storeSupplier.cycleTree(true).higherEntry(dateCache.toLong(cycleFile)));
+    }
+
+    boolean hasRetainedSuccessor(final int cycle) {
+        return nextRetainedCycle(cycle) >= 0;
+    }
+
+    enum FirstHeaderState {
+        READY,
+        NOT_INITIALIZED,
+        IO_ERROR
+    }
+
+    static int readFirstHeaderInt(@NotNull final File path) throws IOException {
+        if (!path.exists())
+            return Wires.NOT_INITIALIZED;
+        final ByteBuffer buf = ByteBuffer.allocate(Integer.BYTES).order(ByteOrder.nativeOrder());
+        try (FileChannel ch = FileChannel.open(path.toPath(), StandardOpenOption.READ)) {
+            while (buf.hasRemaining()) {
+                if (ch.read(buf) < 0)
+                    return Wires.NOT_INITIALIZED;
+            }
+        } catch (NoSuchFileException e) {
+            return Wires.NOT_INITIALIZED;
+        }
+        return buf.getInt(0);
+    }
+
+    static FirstHeaderState firstHeaderState(@NotNull final File path) {
+        try {
+            return Wires.isReady(readFirstHeaderInt(path))
+                    ? FirstHeaderState.READY
+                    : FirstHeaderState.NOT_INITIALIZED;
+        } catch (IOException e) {
+            return FirstHeaderState.IO_ERROR;
+        }
+    }
+
     /**
      * Returns the consumer that handles {@link BytesRingBufferStats}.
      *
@@ -1864,6 +1913,10 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
         @SuppressWarnings("java:S1181")
         @Override
         public SingleChronicleQueueStore acquire(int cycle, CreateStrategy createStrategy) {
+            return acquire0(cycle, createStrategy, true);
+        }
+
+        private SingleChronicleQueueStore acquire0(int cycle, CreateStrategy createStrategy, boolean retryOnReplace) {
             throwExceptionIfClosed();
 
             SingleChronicleQueue that = SingleChronicleQueue.this;
@@ -1883,6 +1936,43 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                     return null;
                 }
 
+                if (createStrategy == CreateStrategy.READ_ONLY) {
+                    if ((path.length() < Integer.BYTES || cycle < directoryListing.getMaxCreatedCycle())
+                            && firstHeaderState(path) == FirstHeaderState.NOT_INITIALIZED
+                            && hasRetainedSuccessor(cycle)
+                            && firstHeaderState(path) == FirstHeaderState.NOT_INITIALIZED) {
+                        if (Jvm.debug().isEnabled(SingleChronicleQueue.class)) {
+                            Jvm.debug().on(SingleChronicleQueue.class, "Historical cycle file not ready: " + path.getAbsolutePath());
+                        }
+                        return null;
+                    }
+                    if (readOnly && path.length() < Integer.BYTES) {
+                        final TimingPauser pauser = pauserSupplier.get();
+                        while (path.exists() && path.length() < Integer.BYTES) {
+                            final FirstHeaderState headerState = firstHeaderState(path);
+                            if (headerState == FirstHeaderState.IO_ERROR) {
+                                break;
+                            }
+                            if (headerState == FirstHeaderState.NOT_INITIALIZED && hasRetainedSuccessor(cycle)) {
+                                if (Jvm.debug().isEnabled(SingleChronicleQueue.class)) {
+                                    Jvm.debug().on(SingleChronicleQueue.class, "Historical cycle file not ready: " + path.getAbsolutePath());
+                                }
+                                return null;
+                            }
+                            try {
+                                pauser.pause(timeoutMS, TimeUnit.MILLISECONDS);
+                            } catch (TimeoutException e) {
+                                if (Jvm.debug().isEnabled(SingleChronicleQueue.class)) {
+                                    Jvm.debug().on(SingleChronicleQueue.class, "Cycle file not ready: " + path.getAbsolutePath());
+                                }
+                                return null;
+                            }
+                        }
+                        if (!path.exists() || (path.length() < Integer.BYTES && firstHeaderState(path) != FirstHeaderState.IO_ERROR))
+                            return null;
+                    }
+                }
+
                 throwExceptionIfClosed();
                 if (createStrategy == CreateStrategy.CREATE && !path.exists() && !dateValue.pathExists)
                     PrecreatedFiles.renamePreCreatedFileToRequiredFile(path);
@@ -1896,6 +1986,8 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                     //! Queue lock, while external maintenance does not. If the path vanishes after the initial check,
                     //! an existing-only acquisition must return absent instead of recreating it through createFile();
                     //! otherwise completion could certify a different generation from the one it enumerated.
+                    if (path.exists())
+                        throw e;
                     if (createStrategy != CreateStrategy.CREATE)
                         return null;
                     createFile(path);
@@ -1942,12 +2034,17 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                                 // Windows cannot rename a mapped file. Closing the bytes/cache can queue
                                 // the unmapping, so finish pending releases before attempting recovery.
                                 BackgroundResourceReleaser.releasePendingResources();
-                                SingleChronicleQueueStore acquired = acquire(cycle, backupCycleFile(cycle, cycleFile));
+                                SingleChronicleQueueStore acquired = acquire0(cycle, backupCycleFile(cycle, cycleFile), false);
 
                                 if (acquired == null)
                                     throw e;
 
                                 return acquired;
+                            }
+
+                            if (retryOnReplace && createStrategy == CreateStrategy.READ_ONLY
+                                    && firstHeaderState(path) == FirstHeaderState.READY) {
+                                return acquire0(cycle, createStrategy, false);
                             }
 
                             if (Jvm.debug().isEnabled(SingleChronicleQueue.class)) {
