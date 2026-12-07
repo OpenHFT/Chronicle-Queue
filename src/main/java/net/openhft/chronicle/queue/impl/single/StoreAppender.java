@@ -752,7 +752,8 @@ class StoreAppender extends AbstractCloseable
                 throw new AssertionError(message);
             }
         } catch (Exception e) {
-            // TODO FIX
+            // TODO: Verify caller cleanup on AssertionError or rethrown checked exceptions;
+            //  current handlers may leave writeLock held and count incremented.
             Jvm.warn().on(getClass(), e);
             throw Jvm.rethrow(e);
         }
