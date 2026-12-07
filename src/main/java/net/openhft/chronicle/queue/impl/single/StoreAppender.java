@@ -493,6 +493,8 @@ class StoreAppender extends AbstractCloseable
         //! #capturedAppenderMicroTouchFromListenerFailsFast require mutable application Wire access
         //! to fail before direct or composed paths can corrupt the held outer document.
         queue.throwIfContextListenerCallbackActive();
+        if (activeDocumentOwner != Thread.currentThread())
+            throwExceptionIfClosed();
         return wire;
     }
 
@@ -505,6 +507,8 @@ class StoreAppender extends AbstractCloseable
         //! ContextListenerCoreTest#capturedAppenderIndexWireAccessFromListenerFailsFast requires the
         //! public mutable index Wire to be hidden while Queue internals use wireForIndexInternal().
         queue.throwIfContextListenerCallbackActive();
+        if (activeDocumentOwner != Thread.currentThread())
+            throwExceptionIfClosed();
         return wireForIndex;
     }
 
@@ -936,8 +940,10 @@ class StoreAppender extends AbstractCloseable
         queue.throwIfContextListenerCallbackActive();
         if (!DISABLE_SINGLE_THREADED_CHECK)
             this.threadSafetyCheck(true);
-        if (context.wire != null && context.isOpen() && context.chainedElement())
+        if (context.wire != null && context.isOpen() && context.chainedElement()) {
+            throwExceptionIfClosed();
             return context;
+        }
         return writingDocument(metaData);
     }
 
@@ -953,6 +959,7 @@ class StoreAppender extends AbstractCloseable
         //! ContextListenerCoreTest#capturedAppenderNormalisationFromListenerFailsFast requires
         //! rejection before normalization attempts to reacquire the callback's Queue write lock.
         queue.throwIfContextListenerCallbackActive();
+        throwExceptionIfClosed();
         long start = System.nanoTime();
         final WriteLock writeLock = queue.writeLock();
         writeLock.lock();
@@ -2236,6 +2243,8 @@ class StoreAppender extends AbstractCloseable
     @Override
     public int cycle() {
         if (cycle == Integer.MIN_VALUE) {
+            if (isClosing() || queue.isClosing())
+                return queue.cycle();
             int cycle = this.queue.lastCycle();
             if (cycle < 0)
                 cycle = queue.cycle();
@@ -2439,6 +2448,7 @@ class StoreAppender extends AbstractCloseable
         //! ContextListenerCoreTest#capturedAppenderSyncFromListenerFailsFast requires rejection
         //! before flushing durability state for a document the callback does not own.
         queue.throwIfContextListenerCallbackActive();
+        throwExceptionIfClosed();
         if (store == null || wire == null)
             return;
 

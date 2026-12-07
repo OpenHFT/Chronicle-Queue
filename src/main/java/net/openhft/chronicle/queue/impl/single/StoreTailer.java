@@ -109,7 +109,9 @@ class StoreTailer extends AbstractCloseable
             if (indexUpdater == null) {
                 toStart();
             } else {
-                moveToIndex(indexUpdater.index().getVolatileValue());
+                long persistedIndex = indexUpdater.index().getVolatileValue();
+                this.index = persistedIndex;
+                moveToIndex(persistedIndex);
             }
             finalizer = Jvm.isResourceTracing() ? new Finalizer() : null;
             error = false;
@@ -169,9 +171,12 @@ class StoreTailer extends AbstractCloseable
     @NotNull
     public DocumentContext readingDocument() {
         // trying to create an initial document without a direction should not consume a message
-        final long index = index();
-        if (direction == NONE && (index == indexAtCreation || index == 0) && !readingDocumentFound) {
-            return INSTANCE;
+        if (direction == NONE) {
+            throwExceptionIfClosed();
+            final long index = index();
+            if ((index == indexAtCreation || index == 0) && !readingDocumentFound) {
+                return INSTANCE;
+            }
         }
         return readingDocument(false);
     }
@@ -281,6 +286,13 @@ class StoreTailer extends AbstractCloseable
 
     private void finishPerformClose() {
         try {
+            if (indexUpdater != null) {
+                try {
+                    this.index = indexUpdater.index().getValue();
+                } catch (ClosedIllegalStateException ignored) {
+                    // retain the last cached index for passive inspection after close
+                }
+            }
             Closeable.closeQuietly(indexUpdater);
             // the wire ref count will be released here by setting it to null
             context.wire(null);
@@ -1216,7 +1228,13 @@ class StoreTailer extends AbstractCloseable
      */
     @Override
     public long index() {
-        return indexUpdater == null ? this.index : indexUpdater.index().getValue();
+        if (indexUpdater == null || isClosing())
+            return this.index;
+        try {
+            return indexUpdater.index().getValue();
+        } catch (ClosedIllegalStateException e) {
+            return this.index;
+        }
     }
 
     /**
@@ -1513,6 +1531,7 @@ class StoreTailer extends AbstractCloseable
     @NotNull
     @Override
     public final ExcerptTailer toStart() {
+        throwExceptionIfClosed();
         if (context.isPresent())
             throw new IllegalStateException("Cannot move tailer to start during document reading");
 
@@ -2053,9 +2072,8 @@ class StoreTailer extends AbstractCloseable
      * @param index The new index value to set.
      */
     void index0(final long index) {
-        if (indexUpdater == null) {
-            this.index = index;
-        } else {
+        this.index = index;
+        if (indexUpdater != null) {
             indexUpdater.update(index);
         }
     }
@@ -2187,8 +2205,6 @@ class StoreTailer extends AbstractCloseable
      */
     @Override
     public boolean readAfterReplicaAcknowledged() {
-        throwExceptionIfClosed();
-
         return readAfterReplicaAcknowledged;
     }
 
@@ -2228,6 +2244,7 @@ class StoreTailer extends AbstractCloseable
     }
 
     public void setCycle(final int cycle) {
+        throwExceptionIfClosed();
         this.cycle = cycle;
     }
 
@@ -2268,6 +2285,7 @@ class StoreTailer extends AbstractCloseable
     @SuppressWarnings("rawtypes")
     @Override
     public void sync() {
+        throwExceptionIfClosed();
         if (store == null)
             return;
 
