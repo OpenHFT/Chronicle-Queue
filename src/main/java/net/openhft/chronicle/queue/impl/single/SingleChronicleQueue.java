@@ -14,6 +14,7 @@ import net.openhft.chronicle.core.io.AbstractCloseable;
 import net.openhft.chronicle.core.io.BackgroundResourceReleaser;
 import net.openhft.chronicle.core.io.Closeable;
 import net.openhft.chronicle.core.io.ClosedIllegalStateException;
+import net.openhft.chronicle.core.io.IORuntimeException;
 import net.openhft.chronicle.core.scoped.ScopedResource;
 import net.openhft.chronicle.core.threads.CleaningThreadLocal;
 import net.openhft.chronicle.core.threads.EventLoop;
@@ -171,6 +172,16 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     private final long forceDirectoryListingRefreshIntervalMs;
     private final long[] chunkCount = {0};
     private final SyncMode syncMode;
+    private final AtomicReference<SyncWatermark> requestedSyncWatermark = new AtomicReference<>(SyncWatermark.UNSET);
+    private final AtomicReference<SyncWatermark> confirmedSyncWatermark = new AtomicReference<>(SyncWatermark.UNSET);
+    private volatile SyncHandler syncHandler = DEFAULT_SYNC_HANDLER;
+
+    static final SyncHandler DEFAULT_SYNC_HANDLER = (mbs, mappedFile, position, mode) -> {
+        mbs.syncUpTo(position, mode);
+        if (mode == SyncMode.SYNC && mappedFile != null && !mappedFile.readOnly()) {
+            mappedFile.raf().getChannel().force(false);
+        }
+    };
 
     /**
      * Constructs a SingleChronicleQueue with the specified builder configuration.
@@ -458,6 +469,93 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     public void lastIndexMSynced(long lastIndexMSynced) {
         if (this.lastIndexMSynced != null)
             this.lastIndexMSynced.setMaxValue(lastIndexMSynced);
+    }
+
+    @Override
+    public long lastRequestedSyncIndex() {
+        return requestedSyncWatermark.get().index;
+    }
+
+    @Override
+    public long lastRequestedSyncPosition() {
+        return requestedSyncWatermark.get().position;
+    }
+
+    @Override
+    public long lastConfirmedSyncIndex() {
+        return confirmedSyncWatermark.get().index;
+    }
+
+    @Override
+    public long lastConfirmedSyncPosition() {
+        return confirmedSyncWatermark.get().position;
+    }
+
+    /**
+     * Returns the configured {@link SyncMode} for mapped cycle files.
+     *
+     * @return the queue sync mode
+     */
+    @NotNull
+    public SyncMode syncMode() {
+        return syncMode;
+    }
+
+    // visible for testing
+    void syncHandler(@NotNull SyncHandler syncHandler) {
+        this.syncHandler = Objects.requireNonNull(syncHandler, "syncHandler");
+    }
+
+    void syncMappedBytesStore(@NotNull MappedBytesStore mbs, @Nullable MappedFile mappedFile,
+                              long position, long index) {
+        final SyncMode mode = this.syncMode;
+        if (mode == SyncMode.NONE)
+            return;
+
+        final long normalizedIndex = index >= 0L ? index : -1L;
+        final long normalizedPosition = Math.max(position, -1L);
+        advanceSyncWatermark(requestedSyncWatermark, normalizedIndex, normalizedPosition);
+
+        try {
+            syncHandler.sync(mbs, mappedFile, position, mode);
+        } catch (IOException e) {
+            throw new IORuntimeException("Failed to sync mapped store up to position " + position, e);
+        }
+
+        if (mode == SyncMode.SYNC) {
+            advanceSyncWatermark(confirmedSyncWatermark, normalizedIndex, normalizedPosition);
+            if (normalizedIndex >= 0L)
+                lastIndexMSynced(normalizedIndex);
+        }
+    }
+
+    private static void advanceSyncWatermark(@NotNull AtomicReference<SyncWatermark> ref, long index, long position) {
+        while (true) {
+            final SyncWatermark current = ref.get();
+            if (index > current.index || (index == current.index && position > current.position)) {
+                if (ref.compareAndSet(current, new SyncWatermark(index, position)))
+                    return;
+            } else {
+                return;
+            }
+        }
+    }
+
+    @FunctionalInterface
+    interface SyncHandler {
+        void sync(@NotNull MappedBytesStore mbs, @Nullable MappedFile mappedFile,
+                  long position, @NotNull SyncMode mode) throws IOException;
+    }
+
+    private static final class SyncWatermark {
+        static final SyncWatermark UNSET = new SyncWatermark(-1L, -1L);
+        final long index;
+        final long position;
+
+        SyncWatermark(long index, long position) {
+            this.index = index;
+            this.position = position;
+        }
     }
 
     /**

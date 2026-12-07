@@ -7,6 +7,7 @@ import net.openhft.chronicle.bytes.Bytes;
 import net.openhft.chronicle.bytes.BytesStore;
 import net.openhft.chronicle.bytes.MappedBytes;
 import net.openhft.chronicle.bytes.MappedBytesStore;
+import net.openhft.chronicle.bytes.MappedFile;
 import net.openhft.chronicle.bytes.util.DecoratedBufferUnderflowException;
 import net.openhft.chronicle.core.Jvm;
 import net.openhft.chronicle.core.annotation.PackageLocal;
@@ -2295,8 +2296,8 @@ class StoreTailer extends AbstractCloseable
         // If the byte store is memory-mapped, synchronize it
         if (store instanceof MappedBytesStore) {
             MappedBytesStore mbs = (MappedBytesStore) store;
-            mbs.syncUpTo(bytes.readPosition());
-            queue.lastIndexMSynced(lastReadIndex);
+            MappedFile mappedFile = bytes instanceof MappedBytes ? ((MappedBytes) bytes).mappedFile() : null;
+            queue.syncMappedBytesStore(mbs, mappedFile, bytes.readPosition(), lastReadIndex);
         }
     }
 
