@@ -38,6 +38,7 @@ import java.time.LocalTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Condition;
 import java.util.function.BiConsumer;
@@ -116,11 +117,13 @@ public class SingleChronicleQueueBuilder extends SelfDescribingMarshallable impl
     private Consumer<BytesRingBufferStats> onRingBufferStats;
     private TimeProvider timeProvider;
     private Supplier<TimingPauser> pauserSupplier;
+    private static final long DEFAULT_TIMEOUT_MS = 10_000L;
     private Long timeoutMS; // 10 seconds.
     private Integer sourceId;
     private StoreFileListener storeFileListener;
 
     private Boolean readOnly;
+    private Boolean allowFutureEpoch;
     private boolean checkInterrupts;
 
     private transient TableStore<SCQMeta> metaStore;
@@ -614,7 +617,13 @@ public class SingleChronicleQueueBuilder extends SelfDescribingMarshallable impl
      */
     protected void initializeMetadata() {
         File metapath = metapath();
+        boolean metapathExisted = metapath.exists();
         validateRollCycle(metapath);
+        if (!metapathExisted) {
+            RollCycle cycleSpec = rollCycle();
+            long candidateEpoch = resolveEffectiveEpoch(cycleSpec, epoch(), rollTime, rollTimeZone);
+            validateFutureEpoch(cycleSpec, candidateEpoch, false);
+        }
         SCQMeta metadata = new SCQMeta(new SCQRoll(rollCycle(), epoch(), rollTime, rollTimeZone),
                 sourceId());
         try {
@@ -636,6 +645,11 @@ public class SingleChronicleQueueBuilder extends SelfDescribingMarshallable impl
             rollTime = newMeta.roll().rollTime();
             rollTimeZone = newMeta.roll().rollTimeZone();
             epoch = newMeta.roll().epoch();
+            if (metapathExisted) {
+                RollCycle effectiveRollCycle = rollCycle();
+                long persistedEpoch = resolveEffectiveEpoch(effectiveRollCycle, epoch(), rollTime, rollTimeZone);
+                validateFutureEpoch(effectiveRollCycle, persistedEpoch, true);
+            }
         } catch (IORuntimeException ex) {
             // readonly=true and file doesn't exist
             if (OS.isWindows())
@@ -1052,6 +1066,12 @@ public class SingleChronicleQueueBuilder extends SelfDescribingMarshallable impl
 
     /**
      * sets epoch offset in milliseconds
+     * <p>
+     * For writable queues, an epoch that places the current cycle below zero relative to
+     * {@link #timeProvider()} is rejected by {@link #build()} with {@link IllegalStateException}
+     * unless {@link #allowFutureEpoch(boolean)} (or system property
+     * {@link QueueSystemProperties#ALLOW_FUTURE_EPOCH_PROPERTY}) is enabled.
+     * Read-only queues ({@link #readOnly(boolean)}) are always allowed to open for inspection.
      *
      * @param epoch sets an epoch offset as the number of number of milliseconds since January 1,
      *              1970,  00:00:00 GMT
@@ -1070,6 +1090,80 @@ public class SingleChronicleQueueBuilder extends SelfDescribingMarshallable impl
      */
     public long epoch() {
         return epoch == null ? Jvm.getLong(QueueSystemProperties.DEFAULT_EPOCH_PROPERTY, 0L) : epoch;
+    }
+
+    /**
+     * Controls whether a writable queue may be opened when its configured or persisted metadata
+     * epoch is in the future relative to {@link #timeProvider()}.
+     * <p>
+     * By default this is {@code false} (unless overridden via system property
+     * {@link QueueSystemProperties#ALLOW_FUTURE_EPOCH_PROPERTY}), so writable opens fail fast with
+     * {@link IllegalStateException} while {@link #readOnly(boolean)} inspection remains permitted.
+     *
+     * @param allowFutureEpoch {@code true} to allow opening a writable queue with a future epoch
+     * @return the current builder instance for method chaining
+     */
+    @NotNull
+    public SingleChronicleQueueBuilder allowFutureEpoch(boolean allowFutureEpoch) {
+        this.allowFutureEpoch = allowFutureEpoch;
+        return this;
+    }
+
+    /**
+     * Returns whether opening a writable queue with a future epoch is permitted.
+     *
+     * @return {@code true} if explicitly allowed via {@link #allowFutureEpoch(boolean)} or
+     * {@link QueueSystemProperties#ALLOW_FUTURE_EPOCH_PROPERTY}, {@code false} otherwise
+     */
+    public boolean allowFutureEpoch() {
+        if (allowFutureEpoch != null)
+            return allowFutureEpoch;
+        return parseBooleanProperty(QueueSystemProperties.ALLOW_FUTURE_EPOCH_PROPERTY, false);
+    }
+
+    private static boolean parseBooleanProperty(@NotNull String key, boolean defaultValue) {
+        final String raw = System.getProperty(key);
+        if (raw == null)
+            return defaultValue;
+        final String normalized = raw.trim().toLowerCase(Locale.ROOT);
+        if (normalized.isEmpty() || "true".equals(normalized) || "yes".equals(normalized)
+                || "1".equals(normalized) || "on".equals(normalized))
+            return true;
+        if ("false".equals(normalized) || "no".equals(normalized)
+                || "0".equals(normalized) || "off".equals(normalized))
+            return false;
+        Jvm.warn().on(SingleChronicleQueueBuilder.class,
+                "Invalid boolean system property " + key + "=" + raw + "; using default " + defaultValue);
+        return defaultValue;
+    }
+
+    private static long resolveEffectiveEpoch(@NotNull RollCycle cycleSpec, long rawEpoch,
+                                              @Nullable LocalTime rollTime, @Nullable ZoneId rollTimeZone) {
+        long effectiveEpoch = rawEpoch;
+        if (effectiveEpoch == 0L && rollTime != null && rollTimeZone != null)
+            effectiveEpoch = TimeUnit.SECONDS.toMillis(rollTime.toSecondOfDay());
+        return effectiveEpoch == 0L ? cycleSpec.defaultEpoch() : effectiveEpoch;
+    }
+
+    private void validateFutureEpoch(@NotNull RollCycle cycleSpec, long effectiveEpoch, boolean existingQueue) {
+        if (readOnly() || allowFutureEpoch())
+            return;
+        final TimeProvider tp = timeProvider();
+        final long now = tp.currentTimeMillis();
+        final long cycleLong = (now - effectiveEpoch) / cycleSpec.lengthInMillis();
+        final int cycle = cycleSpec.current(tp, effectiveEpoch);
+        if (cycleLong < 0L) {
+            throw new IllegalStateException((existingQueue ? "Existing queue metadata epoch " : "Configured epoch ")
+                    + effectiveEpoch + " is in the future relative to current time " + now
+                    + " (cycle " + cycle + " for rollCycle " + cycleSpec
+                    + "); open with readOnly(true) to inspect or configure allowFutureEpoch(true) / -D"
+                    + QueueSystemProperties.ALLOW_FUTURE_EPOCH_PROPERTY + "=true to override");
+        }
+        if (cycle < 0) {
+            throw new IllegalStateException("Current cycle is negative (" + cycle
+                    + ") due to int overflow for epoch " + effectiveEpoch
+                    + ", current time " + now + ", rollCycle " + cycleSpec);
+        }
     }
 
     /**
@@ -1370,10 +1464,13 @@ public class SingleChronicleQueueBuilder extends SelfDescribingMarshallable impl
     /**
      * Sets the timeout in milliseconds for the queue.
      *
-     * @param timeoutMS the timeout in milliseconds
+     * @param timeoutMS the timeout in milliseconds, must be zero or positive
      * @return the current builder instance for method chaining
+     * @throws IllegalArgumentException if {@code timeoutMS} is negative
      */
     public SingleChronicleQueueBuilder timeoutMS(long timeoutMS) {
+        if (timeoutMS < 0)
+            throw new IllegalArgumentException("timeoutMS must be >= 0: " + timeoutMS);
         this.timeoutMS = timeoutMS;
         return this;
     }
@@ -1384,7 +1481,7 @@ public class SingleChronicleQueueBuilder extends SelfDescribingMarshallable impl
      * @return the timeout in milliseconds
      */
     public long timeoutMS() {
-        return timeoutMS == null ? 10_000L : timeoutMS;
+        return timeoutMS == null || timeoutMS < 0 ? DEFAULT_TIMEOUT_MS : timeoutMS;
     }
 
     /**
@@ -1547,6 +1644,11 @@ public class SingleChronicleQueueBuilder extends SelfDescribingMarshallable impl
      * It also resets the roll time if both {@code rollTime} and {@code rollTimeZone} are provided and the epoch is unset.
      */
     protected void preBuild() {
+        if (timeoutMS != null && timeoutMS < 0) {
+            Jvm.warn().on(getClass(), "Invalid negative timeoutMS=" + timeoutMS
+                    + "; falling back to default " + DEFAULT_TIMEOUT_MS);
+            timeoutMS = null;
+        }
         try {
             initializeMetadata();
         } catch (Exception ex) {
