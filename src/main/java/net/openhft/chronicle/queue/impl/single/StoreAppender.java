@@ -730,7 +730,8 @@ class StoreAppender extends AbstractCloseable
      * Checks if the current header number matches the expected sequence in the queue.
      * Throws an {@link AssertionError} if there is a mismatch.
      *
-     * @return true if the header number is valid, false otherwise
+     * @return always {@code true} on normal completion, so this method can be used in an {@code assert} statement
+     * @throws AssertionError if the header sequence does not match the sequence at the current header position
      */
     boolean checkWritePositionHeaderNumber() {
         if (wire == null || wire.headerNumber() == Long.MIN_VALUE) return true;
