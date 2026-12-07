@@ -175,6 +175,9 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     private final AtomicReference<SyncWatermark> requestedSyncWatermark = new AtomicReference<>(SyncWatermark.UNSET);
     private final AtomicReference<SyncWatermark> confirmedSyncWatermark = new AtomicReference<>(SyncWatermark.UNSET);
     private volatile SyncHandler syncHandler = DEFAULT_SYNC_HANDLER;
+    private final long minFreeDiskSpaceBytes;
+    @NotNull
+    private final ToLongFunction<File> usableDiskSpaceProvider;
 
     static final SyncHandler DEFAULT_SYNC_HANDLER = (mbs, mappedFile, position, mode) -> {
         mbs.syncUpTo(position, mode);
@@ -228,6 +231,8 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
             metaStore = builder.metaStore();
             doubleBuffer = builder.doubleBuffer();
             syncMode = builder.syncMode();
+            minFreeDiskSpaceBytes = builder.minFreeDiskSpaceBytes();
+            usableDiskSpaceProvider = builder.usableDiskSpaceProvider();
             if (metaStore.readOnly() && !builder.readOnly()) {
                 Jvm.warn().on(getClass(), "Forcing queue to be readOnly file=" + path);
                 // need to set this on builder as it is used elsewhere
@@ -1775,7 +1780,31 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
         long chunkSize = OS.pageAlign(blockSize);
         final MappedFile mappedFile = MappedFile.of(file, chunkSize, overlapSize, readOnly);
         mappedFile.syncMode(syncMode);
+        if (minFreeDiskSpaceBytes > 0L && !readOnly) {
+            return new AdmissionMappedFile(mappedFile, this);
+        }
         return mappedFile;
+    }
+
+    /**
+     * Returns the configured opt-in minimum usable disk-space admission threshold in bytes,
+     * or {@code 0} when disabled.
+     *
+     * @return minimum usable disk space in bytes required before new roll or chunk allocation
+     */
+    public long minFreeDiskSpaceBytes() {
+        return minFreeDiskSpaceBytes;
+    }
+
+    void checkDiskSpaceAdmission(@NotNull File target, @NotNull String operation) {
+        if (minFreeDiskSpaceBytes <= 0L || readOnly)
+            return;
+        final long usable = usableDiskSpaceProvider.applyAsLong(target);
+        if (usable < minFreeDiskSpaceBytes) {
+            throw new IORuntimeException("Insufficient usable disk space for " + operation
+                    + " of " + target + ": usable=" + usable
+                    + " bytes, minFreeDiskSpaceBytes=" + minFreeDiskSpaceBytes + " bytes");
+        }
     }
 
     /**
@@ -2205,8 +2234,13 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                 }
 
                 throwExceptionIfClosed();
-                if (createStrategy == CreateStrategy.CREATE && !path.exists() && !dateValue.pathExists)
-                    PrecreatedFiles.renamePreCreatedFileToRequiredFile(path);
+                if (createStrategy == CreateStrategy.CREATE && !path.exists()) {
+                    if (minFreeDiskSpaceBytes > 0L && !readOnly) {
+                        checkDiskSpaceAdmission(path, "new roll file");
+                    }
+                    if (!dateValue.pathExists)
+                        PrecreatedFiles.renamePreCreatedFileToRequiredFile(path);
+                }
 
                 dateValue.pathExists = true;
 

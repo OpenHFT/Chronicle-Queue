@@ -47,6 +47,7 @@ import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.function.ToLongFunction;
 
 import static java.util.Objects.requireNonNull;
 import static net.openhft.chronicle.core.pool.ClassAliasPool.CLASS_ALIASES;
@@ -156,6 +157,8 @@ public class SingleChronicleQueueBuilder extends SelfDescribingMarshallable impl
     @Nullable
     private MarshallableOut.ContextListener<?> contextListener;
     private SyncMode syncMode;
+    private Long minFreeDiskSpaceBytes;
+    private transient ToLongFunction<File> usableDiskSpaceProvider;
 
     protected SingleChronicleQueueBuilder() {
     }
@@ -1656,6 +1659,11 @@ public class SingleChronicleQueueBuilder extends SelfDescribingMarshallable impl
                     + "; falling back to default " + DEFAULT_TIMEOUT_MS);
             timeoutMS = null;
         }
+        if (minFreeDiskSpaceBytes != null && minFreeDiskSpaceBytes < 0L) {
+            Jvm.warn().on(getClass(), "Invalid negative minFreeDiskSpaceBytes=" + minFreeDiskSpaceBytes
+                    + "; disabling disk-space admission threshold");
+            minFreeDiskSpaceBytes = 0L;
+        }
         try {
             initializeMetadata();
         } catch (Exception ex) {
@@ -1837,6 +1845,64 @@ public class SingleChronicleQueueBuilder extends SelfDescribingMarshallable impl
      */
     public SyncMode syncMode() {
         return syncMode == null ? MappedFile.DEFAULT_SYNC_MODE : syncMode;
+    }
+
+    /**
+     * Sets an opt-in minimum usable disk-space admission threshold in bytes checked before
+     * creating a new roll file ({@code .cq4}) or growing an existing roll file to a new chunk.
+     * <p>
+     * Defaults to {@code 0} (disabled), adding no overhead on roll or chunk allocation when
+     * disabled. When set to a positive value, writable allocations fail explicitly with an
+     * {@link IORuntimeException} if usable disk space on the target filesystem is below this
+     * threshold.
+     * <p>
+     * Callers should size this threshold to leave headroom for at least one chunk
+     * ({@link #blockSize()}) plus operating-system overhead. Because usable space is queried
+     * before file creation or chunk growth, concurrent writers, other processes on the same
+     * filesystem, sparse-file delayed allocation, or filesystem quotas can still race between
+     * the admission check and subsequent page faults or writeback.
+     *
+     * @param minFreeDiskSpaceBytes minimum usable disk space in bytes required before growth,
+     *                              or {@code 0} to disable admission checks
+     * @return the current builder instance for method chaining
+     * @throws IllegalArgumentException if {@code minFreeDiskSpaceBytes} is negative
+     */
+    @NotNull
+    public SingleChronicleQueueBuilder minFreeDiskSpaceBytes(long minFreeDiskSpaceBytes) {
+        if (minFreeDiskSpaceBytes < 0L)
+            throw new IllegalArgumentException("minFreeDiskSpaceBytes must be >= 0: " + minFreeDiskSpaceBytes);
+        this.minFreeDiskSpaceBytes = minFreeDiskSpaceBytes;
+        return this;
+    }
+
+    /**
+     * Returns the configured minimum usable disk-space admission threshold in bytes, or {@code 0}
+     * if disabled.
+     *
+     * @return minimum usable disk space in bytes, or {@code 0} when disabled
+     */
+    public long minFreeDiskSpaceBytes() {
+        return minFreeDiskSpaceBytes == null || minFreeDiskSpaceBytes < 0L ? 0L : minFreeDiskSpaceBytes;
+    }
+
+    // visible for testing
+    @NotNull
+    SingleChronicleQueueBuilder usableDiskSpaceProvider(@Nullable ToLongFunction<File> usableDiskSpaceProvider) {
+        this.usableDiskSpaceProvider = usableDiskSpaceProvider;
+        return this;
+    }
+
+    @NotNull
+    ToLongFunction<File> usableDiskSpaceProvider() {
+        return usableDiskSpaceProvider != null ? usableDiskSpaceProvider : SingleChronicleQueueBuilder::defaultUsableDiskSpace;
+    }
+
+    static long defaultUsableDiskSpace(@NotNull File target) {
+        File probe = target;
+        while (probe != null && !probe.exists()) {
+            probe = probe.getParentFile();
+        }
+        return probe == null ? 0L : probe.getUsableSpace();
     }
 
     /**
