@@ -39,6 +39,8 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Condition;
 import java.util.function.BiConsumer;
@@ -118,6 +120,7 @@ public class SingleChronicleQueueBuilder extends SelfDescribingMarshallable impl
     private TimeProvider timeProvider;
     private Supplier<TimingPauser> pauserSupplier;
     private static final long DEFAULT_TIMEOUT_MS = 10_000L;
+    private static final Set<String> WARNED_INVALID_BOOLEAN_PROPERTIES = ConcurrentHashMap.newKeySet();
     private Long timeoutMS; // 10 seconds.
     private Integer sourceId;
     private StoreFileListener storeFileListener;
@@ -1126,14 +1129,18 @@ public class SingleChronicleQueueBuilder extends SelfDescribingMarshallable impl
         if (raw == null)
             return defaultValue;
         final String normalized = raw.trim().toLowerCase(Locale.ROOT);
-        if (normalized.isEmpty() || "true".equals(normalized) || "yes".equals(normalized)
+        if (normalized.isEmpty() || "true".equals(normalized) || "t".equals(normalized)
+                || "yes".equals(normalized) || "y".equals(normalized)
                 || "1".equals(normalized) || "on".equals(normalized))
             return true;
-        if ("false".equals(normalized) || "no".equals(normalized)
+        if ("false".equals(normalized) || "f".equals(normalized)
+                || "no".equals(normalized) || "n".equals(normalized)
                 || "0".equals(normalized) || "off".equals(normalized))
             return false;
-        Jvm.warn().on(SingleChronicleQueueBuilder.class,
-                "Invalid boolean system property " + key + "=" + raw + "; using default " + defaultValue);
+        if (WARNED_INVALID_BOOLEAN_PROPERTIES.add(key + "=" + raw)) {
+            Jvm.warn().on(SingleChronicleQueueBuilder.class,
+                    "Invalid boolean system property " + key + "=" + raw + "; using default " + defaultValue);
+        }
         return defaultValue;
     }
 

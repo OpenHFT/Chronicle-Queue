@@ -3,6 +3,7 @@
  */
 package net.openhft.chronicle.queue.impl.single;
 
+import net.openhft.chronicle.core.onoes.ExceptionKey;
 import net.openhft.chronicle.core.time.SetTimeProvider;
 import net.openhft.chronicle.queue.ExcerptAppender;
 import net.openhft.chronicle.queue.ExcerptTailer;
@@ -20,6 +21,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.time.Instant;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.Assert.*;
@@ -141,7 +143,7 @@ public class SingleChronicleQueueFutureEpochGuardTest extends QueueTestCommon {
         long persistedEpoch = NOW + 3 * DAY;
         File dir = createPersistedQueueAtFutureEpoch(persistedEpoch);
 
-        for (String truthy : new String[]{"true", "yes", "1", "on"}) {
+        for (String truthy : new String[]{"true", "t", "T", "yes", "y", "Y", "1", "on", "  y  "}) {
             System.setProperty(ALLOW_FUTURE_EPOCH_PROP, truthy);
             try (SingleChronicleQueue queue = SingleChronicleQueueBuilder.binary(dir)
                     .rollCycle(RollCycles.FAST_DAILY)
@@ -153,7 +155,7 @@ public class SingleChronicleQueueFutureEpochGuardTest extends QueueTestCommon {
             }
         }
 
-        for (String falsy : new String[]{"false", "no", "0", "off"}) {
+        for (String falsy : new String[]{"false", "f", "F", "no", "n", "N", "0", "off", "  n  "}) {
             System.setProperty(ALLOW_FUTURE_EPOCH_PROP, falsy);
             SingleChronicleQueueBuilder builder = SingleChronicleQueueBuilder.binary(dir)
                     .rollCycle(RollCycles.FAST_DAILY)
@@ -167,6 +169,51 @@ public class SingleChronicleQueueFutureEpochGuardTest extends QueueTestCommon {
                 .rollCycle(RollCycles.FAST_DAILY)
                 .timeProvider(new SetTimeProvider(Instant.ofEpochMilli(NOW)));
         assertThrows(IllegalStateException.class, invalidPropBuilder::build);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void invalidBooleanSystemPropertyWarnsOncePerDistinctValue() throws Exception {
+        ignoreException("Invalid boolean system property");
+        long persistedEpoch = NOW + 3 * DAY;
+        File dir = createPersistedQueueAtFutureEpoch(persistedEpoch);
+        Field recField = QueueTestCommon.class.getDeclaredField("recordedExceptions");
+        recField.setAccessible(true);
+        Map<ExceptionKey, Integer> recorded = (Map<ExceptionKey, Integer>) recField.get(this);
+
+        System.setProperty(ALLOW_FUTURE_EPOCH_PROP, "invalid-once-alpha");
+        for (int i = 0; i < 3; i++) {
+            SingleChronicleQueueBuilder builder = SingleChronicleQueueBuilder.binary(dir)
+                    .rollCycle(RollCycles.FAST_DAILY)
+                    .timeProvider(new SetTimeProvider(Instant.ofEpochMilli(NOW)));
+            assertThrows(IllegalStateException.class, builder::build);
+        }
+        assertEquals("Expected exactly one warning for repeated invalid value",
+                1, countRecordedWarnings(recorded, "invalid-once-alpha"));
+
+        System.setProperty(ALLOW_FUTURE_EPOCH_PROP, "invalid-once-beta");
+        for (int i = 0; i < 2; i++) {
+            SingleChronicleQueueBuilder builder = SingleChronicleQueueBuilder.binary(dir)
+                    .rollCycle(RollCycles.FAST_DAILY)
+                    .timeProvider(new SetTimeProvider(Instant.ofEpochMilli(NOW)));
+            assertThrows(IllegalStateException.class, builder::build);
+        }
+        assertEquals("Expected no extra warning for alpha",
+                1, countRecordedWarnings(recorded, "invalid-once-alpha"));
+        assertEquals("Expected exactly one warning for second distinct invalid value",
+                1, countRecordedWarnings(recorded, "invalid-once-beta"));
+    }
+
+    private static int countRecordedWarnings(Map<ExceptionKey, Integer> recorded, String token) {
+        int total = 0;
+        for (Map.Entry<ExceptionKey, Integer> entry : recorded.entrySet()) {
+            if (entry.getKey().message != null
+                    && entry.getKey().message.contains("Invalid boolean system property")
+                    && entry.getKey().message.contains(token)) {
+                total += entry.getValue();
+            }
+        }
+        return total;
     }
 
     @Test

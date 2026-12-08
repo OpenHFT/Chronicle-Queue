@@ -63,7 +63,7 @@ public final class QueueSystemProperties {
      * <p>
      * System Property key: "chronicle.queue.allowFutureEpoch" <br>
      * Default unset value: false <br>
-     * Accepted values: true/false, yes/no, 1/0, on/off (case-insensitive)
+     * Accepted values: true/t/yes/y/on/1 and false/f/no/n/off/0 (case-insensitive, trimmed)
      */
     public static final String ALLOW_FUTURE_EPOCH_PROPERTY = "chronicle.queue.allowFutureEpoch";
 
