@@ -9,10 +9,14 @@ import net.openhft.chronicle.queue.ExcerptAppender;
 import net.openhft.chronicle.queue.ExcerptTailer;
 import net.openhft.chronicle.queue.QueueTestCommon;
 import net.openhft.chronicle.queue.RollCycles;
+import net.openhft.chronicle.wire.BinaryWire;
 import net.openhft.chronicle.wire.DocumentContext;
+import net.openhft.chronicle.wire.Wire;
+import net.openhft.chronicle.wire.WireIn;
 import org.junit.Test;
 
 import java.io.File;
+import java.lang.reflect.Field;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -22,7 +26,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -707,6 +714,47 @@ public class ActiveDocumentCloseOwnershipTest extends QueueTestCommon {
             }
         } finally {
             shutdownPool(pool);
+        }
+    }
+
+    @Test
+    public void fastPathRuntimeExceptionDuringClosePreservesOriginalAsSuppressed() throws Exception {
+        final File dir = getTmpDir();
+        try (SingleChronicleQueue setup = open(dir, 1_500L);
+             ExcerptAppender writer = setup.createAppender()) {
+            writer.writeText("seed");
+        }
+
+        final RuntimeException originalFailure = new IllegalStateException("simulated-concurrent-close-failure");
+        try (SingleChronicleQueue queue = open(dir, 1_500L)) {
+            final StoreTailer tailer = (StoreTailer) queue.createTailer();
+            assertEquals("seed", tailer.readText());
+
+            final Field contextField = StoreTailer.class.getDeclaredField("context");
+            contextField.setAccessible(true);
+            final StoreTailer.StoreTailerContext context = (StoreTailer.StoreTailerContext) contextField.get(tailer);
+            final Wire originalWire = context.wire();
+            assertNotNull(originalWire);
+
+            final Wire failingWire = new BinaryWire(originalWire.bytes()) {
+                @Override
+                public WireIn.HeaderType readDataHeader(boolean includeMetaData) {
+                    tailer.close();
+                    throw originalFailure;
+                }
+            };
+            context.wire(failingWire);
+
+            final ClosedIllegalStateException cise = assertThrows(ClosedIllegalStateException.class, () -> {
+                try (DocumentContext dc = tailer.readingDocument()) {
+                    fail("Expected ClosedIllegalStateException, got present=" + dc.isPresent());
+                }
+            });
+            assertTrue("Expected closing message, was: " + cise.getMessage(),
+                    cise.getMessage().contains("Tailer is closing"));
+            assertEquals("Original RuntimeException must be preserved via getSuppressed()",
+                    1, cise.getSuppressed().length);
+            assertSame(originalFailure, cise.getSuppressed()[0]);
         }
     }
 

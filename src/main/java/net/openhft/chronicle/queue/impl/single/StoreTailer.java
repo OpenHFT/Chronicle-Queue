@@ -429,7 +429,10 @@ class StoreTailer extends AbstractCloseable
                     throw e;
                 } catch (RuntimeException e) {
                     if (isClosing() || isClosed() || queue.isCloseInitiated()) {
-                        throw new ClosedIllegalStateException("Tailer is closing: " + queue.file(), closedHere);
+                        final ClosedIllegalStateException cise =
+                                new ClosedIllegalStateException("Tailer is closing: " + queue.file(), closedHere);
+                        cise.addSuppressed(e);
+                        throw cise;
                     }
                     throw e;
                 }
