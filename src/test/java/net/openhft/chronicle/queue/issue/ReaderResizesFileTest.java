@@ -5,8 +5,12 @@ package net.openhft.chronicle.queue.issue;
 
 import net.openhft.chronicle.bytes.Bytes;
 import net.openhft.chronicle.bytes.BytesStore;
+import net.openhft.chronicle.bytes.ref.BinaryLongArrayReference;
 import net.openhft.chronicle.core.OS;
 import net.openhft.chronicle.core.io.IOTools;
+import net.openhft.chronicle.core.io.ReferenceChangeListener;
+import net.openhft.chronicle.core.io.ReferenceCounted;
+import net.openhft.chronicle.core.io.ReferenceOwner;
 import net.openhft.chronicle.core.time.SetTimeProvider;
 import net.openhft.chronicle.queue.ChronicleQueue;
 import net.openhft.chronicle.queue.ExcerptAppender;
@@ -23,6 +27,8 @@ import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.channels.FileLock;
 import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -101,18 +107,35 @@ public class ReaderResizesFileTest {
                 BytesStore<?, ?> heldStore = tailerBytes.bytesStore();
                 long openRefCount = heldStore.refCount();
 
+                // Each reservation on this chunk adds to its refCount. If queue.check.index is on, the write reads
+                // the SCQIndexing index arrays. If a GC has cleared the weakly held arrays, SCQIndexing creates new
+                // arrays, and each new array reserves the chunk. The old arrays keep their reservations until the
+                // store closes. Thus the refCount can grow, but only by index array reservations, and it must not drop.
+                // https://github.com/OpenHFT/Chronicle-Queue/pull/1785 removes this growth. When that pull request
+                // merges, remove the listener and assert that the refCount does not change.
+                List<ReferenceOwner> addedOwners = new CopyOnWriteArrayList<>();
+                ReferenceChangeListener listener = new ReferenceChangeListener() {
+                    @Override
+                    public void onReferenceAdded(ReferenceCounted referenceCounted, ReferenceOwner referenceOwner) {
+                        addedOwners.add(referenceOwner);
+                    }
+                };
+                heldStore.addReferenceChangeListener(listener);
                 try (DocumentContext writing = appender.writingDocument()) {
                     Bytes<?> bytes = writing.wire().bytes();
                     for (int i = 0; i < entries; i++) {
                         bytes.writeLong(i);
                     }
+                } finally {
+                    heldStore.removeReferenceChangeListener(listener);
                 }
 
-                // The store's refCount is shared by every reservation on this chunk (appender, indexing, etc.),
-                // so it can occasionally grow, e.g. SCQIndexing re-creates its weakly held index array holders
-                // after a GC.  It should never decrease.
                 assertSame(heldStore, tailerBytes.bytesStore(),
                         "Tailer should still be using the same store while the document is held open");
+                for (ReferenceOwner owner : addedOwners) {
+                    assertTrue(owner instanceof BinaryLongArrayReference,
+                            "Only SCQIndexing index arrays should reserve the store during the write, not " + owner.referenceName());
+                }
                 assertTrue(heldStore.refCount() >= openRefCount,
                         "RefCount should not drop while the tailer document is held open");
             }
