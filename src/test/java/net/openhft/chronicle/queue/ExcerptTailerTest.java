@@ -54,7 +54,8 @@ public class ExcerptTailerTest extends QueueTestCommon {
     public void testLastReadIndex() {
         // The last read index may return -1 or 0 depending on the state
         long lastReadIndex = excerptTailer.lastReadIndex();
-        assertTrue(lastReadIndex == -1 || lastReadIndex == 0);
+        assertTrue("Expected lastReadIndex to be -1 or 0, but was " + lastReadIndex,
+                lastReadIndex == -1 || lastReadIndex == 0);
     }
 
     @Test
