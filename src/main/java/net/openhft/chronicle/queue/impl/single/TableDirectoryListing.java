@@ -267,6 +267,42 @@ class TableDirectoryListing extends AbstractCloseable implements DirectoryListin
     }
 
     /**
+     * QUEUE-205 (HIGH-5): rewrites the published cycle bounds after an offline fork repair has quarantined
+     * cycles above the fork cycle. {@link #refresh(boolean)} deliberately refuses to lower a published maximum
+     * whose file disappeared while metadata survives; an offline, quiesced repair is the one supported operation
+     * that lowers it, so it publishes the new bounds explicitly and increments {@code listing.modCount} so every
+     * cached reader re-reads the listing.
+     * <p>
+     * Must only be called while no writer, reader or mapped store is open on the queue directory.
+     *
+     * @param minCycle lowest retained cycle, or {@link DirectoryListing#UNSET_CYCLE} when no cycle remains
+     * @param maxCycle highest retained cycle, or {@link DirectoryListing#UNSET_CYCLE} when no cycle remains
+     */
+    void repairBoundsAfterOfflineFork(final int minCycle, final int maxCycle) {
+        throwExceptionIfClosedInSetter();
+        final boolean empty = maxCycle == UNSET_CYCLE;
+        if (empty != (minCycle == UNSET_CYCLE))
+            throw new IllegalArgumentException("Both bounds must be set or both unset: min=" + minCycle + ", max=" + maxCycle);
+        if (!empty) {
+            requireCycle(minCycle, LOWEST_CREATED_CYCLE);
+            requireCycle(maxCycle, HIGHEST_CREATED_CYCLE);
+            if (minCycle > maxCycle)
+                throw new IllegalArgumentException("minCycle " + minCycle + " > maxCycle " + maxCycle);
+        }
+        tableStore.doWithExclusiveLock(ts -> {
+            if (maxCycleValue == null)
+                initLongValues();
+            // Publish minimum before maximum, matching refresh(): a read-only tailer must never pair a new maximum
+            // with a stale minimum.
+            minCycleValue.setOrderedValue(empty ? INITIAL_MIN_CYCLE : minCycle);
+            maxCycleValue.setOrderedValue(empty ? LEGACY_UNSET_MAX_CYCLE : maxCycle);
+            modCount.addAtomicValue(1);
+            return this;
+        });
+        lastRefreshTimeMS = time.currentTimeMillis();
+    }
+
+    /**
      * Returns the highest cycle number created in the queue.
      *
      * @return The highest created cycle.
