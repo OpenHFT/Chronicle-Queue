@@ -1573,112 +1573,6 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     }
 
     /**
-     * Returns a detached snapshot of committed named-tailer indexes collected by a single metadata
-     * scan. The result is not live: subsequent registrations and index changes are not reflected.
-     * This method allocates and locks the metadata file for one scan: writable stores take an
-     * exclusive lock and read-only stores take a shared lock. It is intended for periodic,
-     * off-critical-path maintenance or diagnostics rather than application polling. A read-only
-     * queue with no metadata file has no persisted named tailers and returns an empty snapshot.
-     * <p>
-     * For retention, the cycle a tailer is indexed to is {@code rollCycle().toCycle(index)}. Internal
-     * lock and version metadata entries are excluded; replicated named tailers are returned under
-     * their exact raw persisted ids. This differs from public named-tailer lookup, whose historical
-     * table-store key comparison is case-insensitive. Case-variant raw keys are reported separately
-     * so retention considers every persisted position. An index of {@code 0} means the tailer has
-     * never read, or has been parked, and should not be interpreted as a real roll-cycle position.
-     * Tailer ids ending in a metadata-shaped variant of {@code .lock} or {@code .version} are
-     * retained in the result when they can be distinguished from internal metadata, and a warning
-     * identifies each id that should be considered for migration. This is deliberately conservative
-     * for retention.
-     *
-     * @return a name-ordered snapshot of named-tailer id to committed index (empty if none)
-     * @throws UnsupportedOperationException if the metadata store does not support locked key scans
-     */
-    public NavigableMap<String, Long> namedTailerIndexes() {
-        //! SingleChronicleQueueNamedTailerMetadataTest#namedTailerIndexesSupportsConcurrentRegistration,
-        //! #namedTailerRegistrationWaitsForExclusiveMetadataLock and
-        //! #namedTailerRegistrationWaitsForSharedMetadataLock require traversal to hold the same
-        //! structural lock as registration. The concurrent test establishes eventual visibility;
-        //! it does not claim independently observable atomicity between metadata keys.
-        if (!metaStore.readOnly())
-            return metaStore.doWithExclusiveLock(SingleChronicleQueue::scanNamedTailerIndexes);
-        //! ReadonlyNamedTailerIndexesTest#readOnlyQueueWithoutMetadataHasNoNamedTailers demonstrates
-        //! that a read-only Queue lacking a mapped metadata table reports an empty snapshot without
-        //! creating metadata merely to inspect it.
-        if (!(metaStore instanceof SingleTableStore))
-            return new TreeMap<>();
-        File metadataFile = new File(path, QUEUE_METADATA_FILE);
-        return SingleTableStore.doWithSharedLock(metadataFile,
-                SingleChronicleQueue::scanNamedTailerIndexes, () -> metaStore);
-    }
-
-    private static NavigableMap<String, Long> scanNamedTailerIndexes(TableStore<SCQMeta> tableStore) {
-        //! SingleChronicleQueueNamedTailerMetadataTest#namedTailerIndexesReturnsDetachedSnapshot
-        //! requires newly allocated point-in-time state rather than a view backed by mapped values.
-        final NavigableMap<String, Long> metadataIndexes = new TreeMap<>();
-        tableStore.forEachKey(metadataIndexes, (acc, key, value) -> {
-            final String k = key.toString();
-            //! SingleChronicleQueueNamedTailerMetadataTest#namedTailerIndexesReturnsCommittedTailerPositionsOnly
-            //! rejects Queue locks and replication bookkeeping from the retention-floor snapshot.
-            if (k.startsWith("index."))
-                acc.put(k.substring("index.".length()), value.int64());
-        });
-
-        return selectNamedTailerIndexes(metadataIndexes);
-    }
-
-    static NavigableMap<String, Long> selectNamedTailerIndexes(Map<String, Long> metadataIndexes) {
-        final NavigableMap<String, Long> result = new TreeMap<>();
-        metadataIndexes.forEach((namedTailer, index) -> {
-            //! namedTailerIndexesReturnsCommittedTailerPositionsOnly fails if replicated lock/version
-            //! records are exposed as independent consumers and pin unrelated roll files.
-            if (isInternalNamedTailerMetadata(metadataIndexes, namedTailer))
-                return;
-            //! SingleChronicleQueueNamedTailerMetadataTest#namedTailerIndexesKeepCaseVariantIdsSeparate
-            //! requires exact raw ids in the result because case-distinct persisted positions may
-            //! independently pin different rolls even though public lookup is case-insensitive.
-            result.put(namedTailer, index);
-            if (hasMetadataShapedSuffix(namedTailer))
-                Jvm.warn().on(SingleChronicleQueue.class,
-                        "Named tailer id '" + namedTailer + "' uses a metadata-shaped suffix "
-                                + "'.lock' or '.version'. It remains in this snapshot for safe retention; "
-                                + "consider migrating its committed position to an unambiguous id.");
-        });
-        return result;
-    }
-
-    private static boolean isInternalNamedTailerMetadata(Map<String, Long> metadataIndexes,
-                                                          String candidate) {
-        final String suffix;
-        if (candidate.endsWith(".lock"))
-            suffix = ".lock";
-        else if (candidate.endsWith(".version"))
-            suffix = ".version";
-        else
-            return false;
-
-        final String owner = candidate.substring(0, candidate.length() - suffix.length());
-        if (!owner.startsWith(REPLICATED_NAMED_TAILER_PREFIX)
-                || !containsKeyIgnoreCase(metadataIndexes, owner))
-            return false;
-
-        // Older releases allowed a replicated tailer whose primary id collided with this record.
-        // Its own lock and version records make that legacy registration distinguishable.
-        return !containsKeyIgnoreCase(metadataIndexes, candidate + ".lock")
-                || !containsKeyIgnoreCase(metadataIndexes, candidate + ".version");
-    }
-
-    private static boolean containsKeyIgnoreCase(Map<String, Long> metadataIndexes, String candidate) {
-        //! namedTailerIndexesRetainsDistinguishableLegacyReservedIds covers metadata written by
-        //! releases whose case-insensitive lookup allowed differently-cased persisted keys.
-        for (String persistedKey : metadataIndexes.keySet()) {
-            if (persistedKey.equalsIgnoreCase(candidate))
-                return true;
-        }
-        return false;
-    }
-
-    /**
      * Parks a named tailer for retention purposes by resetting its committed index to {@code 0} - the
      * same value a freshly created, never-read tailer has - so retention by named-tailer position
      * treats it as not pinning any roll. Use this to retire a dead or over-lagging reader when free
@@ -1741,16 +1635,6 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
 
     private static boolean isReservedNamedTailerId(String id) {
         return hasMetadataShapedSuffix(id);
-    }
-
-    private static boolean hasMetadataShapedSuffix(String value) {
-        return endsWithIgnoreCase(value, ".lock") || endsWithIgnoreCase(value, ".version");
-    }
-
-    private static boolean endsWithIgnoreCase(String value, String suffix) {
-        return value != null
-                && value.length() >= suffix.length()
-                && value.regionMatches(true, value.length() - suffix.length(), suffix, 0, suffix.length());
     }
 
     private static boolean startsWithIgnoreCase(String value, String prefix) {
