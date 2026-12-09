@@ -25,6 +25,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 public class SingleTableStoreForEachKeyGuardTest extends QueueTestCommon {
@@ -83,6 +85,33 @@ public class SingleTableStoreForEachKeyGuardTest extends QueueTestCommon {
                         value.int64();
                     });
                     assertTrue(keys.contains(latestKey));
+                    assertEquals(originalReadPosition, scannerBytes.readPosition());
+                    assertEquals(originalReadLimit, scannerBytes.readLimit());
+                    assertEquals(staleWriteLimit, scannerBytes.writePosition());
+                    assertEquals(staleWriteLimit, scannerBytes.writeLimit());
+                    assertEquals(1, boundInitial.getValue());
+                    RuntimeException failure = new IllegalStateException("callback failure");
+                    assertSame(failure, assertThrows(IllegalStateException.class,
+                            () -> scanner.forEachKey(null, (ignored, key, value) -> {
+                                throw failure;
+                            })));
+                    assertEquals(originalReadPosition, scannerBytes.readPosition());
+                    assertEquals(originalReadLimit, scannerBytes.readLimit());
+                    assertEquals(staleWriteLimit, scannerBytes.writePosition());
+                    assertEquals(staleWriteLimit, scannerBytes.writeLimit());
+                    assertEquals(1, boundInitial.getValue());
+
+                    for (int i = 0; i < 2000; i++) {
+                        try (LongValue value = writer.acquireValueFor("growth-key-" + i, i)) {
+                            assertEquals(i, value.getValue());
+                        }
+                    }
+                    keys.clear();
+                    scanner.forEachKey(keys, (result, key, value) -> {
+                        result.add(key.toString());
+                        value.int64();
+                    });
+                    assertEquals(2002, keys.size());
                     assertEquals(originalReadPosition, scannerBytes.readPosition());
                     assertEquals(originalReadLimit, scannerBytes.readLimit());
                     assertEquals(staleWriteLimit, scannerBytes.writePosition());

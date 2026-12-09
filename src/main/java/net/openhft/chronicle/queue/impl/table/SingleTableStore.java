@@ -192,6 +192,11 @@ public class SingleTableStore<T extends Metadata> extends AbstractCloseable impl
     }
 
     @Override
+    public boolean readOnly() {
+        return mappedBytes.isBackingFileReadOnly();
+    }
+
+    @Override
     public String dump(WireType wireType) {
         return dump(wireType, false);
     }
@@ -277,7 +282,7 @@ public class SingleTableStore<T extends Metadata> extends AbstractCloseable impl
         return acquireOrGetValueFor(key, 0, false);
     }
 
-    private LongValue acquireOrGetValueFor(CharSequence key, final long defaultValue, boolean createIfAbsent) {
+    private LongValue acquireOrGetValueFor(CharSequence key, long defaultValue, boolean createIfAbsent) {
 
         if (mappedBytes.isClosed())
             throw new ClosedIllegalStateException("Closed");
@@ -334,10 +339,13 @@ public class SingleTableStore<T extends Metadata> extends AbstractCloseable impl
             throw new IORuntimeException(e);
 
         } finally {
-            if (restoreScanState)
-                restoreAfterTableScan(previousReadPosition, previousReadLimit,
-                        previousWritePosition, previousWriteLimit);
-            mappedBytes.release(this);
+            try {
+                if (restoreScanState)
+                    restoreAfterTableScan(previousReadPosition, previousReadLimit,
+                            previousWritePosition, previousWriteLimit);
+            } finally {
+                mappedBytes.release(this);
+            }
         }
     }
 
@@ -370,11 +378,11 @@ public class SingleTableStore<T extends Metadata> extends AbstractCloseable impl
                 final int header = mappedBytes.readVolatileInt();
                 if (Wires.isNotComplete(header))
                     break;
-                final long readPosition = mappedBytes.readPosition();
+                final long recordPosition = mappedBytes.readPosition();
                 final int length = Wires.lengthOf(header);
                 final ValueIn valueIn = mappedWire.readEventName(sb);
                 tsIterator.accept(accumulator, sb, valueIn);
-                mappedBytes.readPosition(readPosition + length);
+                mappedBytes.readPosition(recordPosition + length);
             }
 
         } catch (EOFException e) {
@@ -383,9 +391,12 @@ public class SingleTableStore<T extends Metadata> extends AbstractCloseable impl
         } finally {
             //! laterScanSeesEntriesAppendedByAnotherStore fails if this scan leaks any cursor or
             //! limit into later binding operations; the concurrent test supplies stress coverage.
-            restoreAfterTableScan(previousReadPosition, previousReadLimit,
-                    previousWritePosition, previousWriteLimit);
-            mappedBytes.release(this);
+            try {
+                restoreAfterTableScan(previousReadPosition, previousReadLimit,
+                        previousWritePosition, previousWriteLimit);
+            } finally {
+                mappedBytes.release(this);
+            }
         }
     }
 
@@ -418,9 +429,12 @@ public class SingleTableStore<T extends Metadata> extends AbstractCloseable impl
     private void restoreAfterTableScan(long readPosition, long readLimit,
                                        long writePosition, long writeLimit) {
         mappedBytes.readPosition(0);
-        mappedBytes.readLimit(readLimit);
-        mappedBytes.writePosition(writePosition);
+        // Resetting an unchanged cursor at a mapping boundary can map/grow
+        // the next chunk while our caller still holds the structural lock.
+        if (mappedBytes.writePosition() != writePosition)
+            mappedBytes.writePosition(writePosition);
         mappedBytes.writeLimit(writeLimit);
+        mappedBytes.readLimit(readLimit);
         mappedBytes.readPosition(readPosition);
     }
 }

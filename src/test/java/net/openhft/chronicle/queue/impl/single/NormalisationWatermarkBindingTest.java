@@ -185,7 +185,6 @@ public class NormalisationWatermarkBindingTest extends QueueTestCommon {
         }
         assertTrue("queue owns the binding", cached.isClosed());
     }
-
     @Test
     public void subclassCanWriteBeforeSuperPerformClose() {
         File directory = getTmpDir();

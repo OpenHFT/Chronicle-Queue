@@ -52,16 +52,18 @@ public interface TableStore<T extends Metadata> extends CommonStore, ManagedClos
     LongValue acquireValueFor(CharSequence key, long defaultValue);
 
     /**
-     * Looks up an existing {@link LongValue} without creating a missing key.
+     * Looks up an existing key without creating metadata. The caller owns the returned binding.
+     * Use the structural file lock when another writer may register keys concurrently.
+     * Existing table-store key matching remains case-insensitive.
      *
-     * @param key the key to look up
-     * @return the existing value, or {@code null} if the key is missing
-     * @throws UnsupportedOperationException if this implementation does not support non-mutating lookup
+     * @param key key to look up
+     * @return a closeable mapped value, or null if absent
+     * @throws UnsupportedOperationException when this store does not support passive lookup
      */
     default LongValue getValueFor(CharSequence key) {
         //! A default preserves source compatibility for specialised TableStore implementations;
         //! maintenance callers fail explicitly rather than silently creating a missing key.
-        throw new UnsupportedOperationException("Non-mutating lookup is not supported");
+        throw new UnsupportedOperationException("Passive lookup is not supported");
     }
 
     /**
