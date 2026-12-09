@@ -209,6 +209,7 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                 builder.readOnly(metaStore.readOnly());
             }
             readOnly = builder.readOnly();
+            RamBackedQueueWarning.warn(path.toPath(), blockSize, readOnly);
             appenderListener = builder.appenderListener();
             //! ContextListenerCoreTest#writesContextBeforeDataAndAllowsRetainingWriter and
             //! #listenerRemainsCallerOwned require the Queue to retain configuration while each
