@@ -1826,12 +1826,21 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                     //! demonstrates that protected callers may close an acquired metadata handle;
                     //! reacquire it under the cache lock so later users never inherit that reference.
                     if (longValue == null || longValue.isClosed()) {
+                        // Readers bind complete records without opening the metadata file for writing.
+                        // Writers also serialise structural updates across queue instances.
                         //! SingleChronicleQueueNamedTailerMetadataTest#parkNamedTailerDoesNotCreateMissingTailer
                         //! distinguishes the lookup-only branch from historical acquisition: an
-                        //! absent consumer must return NOT_FOUND without adding metadata.
-                        longValue = createIfAbsent
-                                ? metaStore.acquireValueFor(key, defaultValue)
-                                : metaStore.getValueFor(key);
+                        //! absent consumer must return NOT_FOUND without adding metadata, while
+                        //! concurrent structural updates on writable stores still hold the metadata lock.
+                        if (createIfAbsent) {
+                            longValue = readOnly
+                                    ? metaStore.acquireValueFor(key, defaultValue)
+                                    : metaStore.doWithExclusiveLock(table -> table.acquireValueFor(key, defaultValue));
+                        } else {
+                            longValue = readOnly
+                                    ? metaStore.getValueFor(key)
+                                    : metaStore.doWithExclusiveLock(table -> table.getValueFor(key));
+                        }
                         if (longValue == null) {
                             return null;
                         }
