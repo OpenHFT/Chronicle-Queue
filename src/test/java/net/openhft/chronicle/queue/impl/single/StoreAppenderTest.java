@@ -71,6 +71,7 @@ import static net.openhft.chronicle.queue.rollcycles.TestRollCycles.TEST_HOURLY;
 import static net.openhft.chronicle.queue.impl.single.DirectoryListing.UNSET_CYCLE;
 import static net.openhft.chronicle.wire.Wires.*;
 
+
 public class StoreAppenderTest extends QueueTestCommon {
 
     private static final String TEST_TEXT = "Some text some text some text";
