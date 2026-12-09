@@ -2290,36 +2290,37 @@ public class SingleChronicleQueueTest extends QueueTestCommon {
         for (int i = 0; i < 5; i++) sb.append(UUID.randomUUID());
         String text = sb.toString();
 
-        try (ChronicleQueue q = builder(getTmpDir(), this.wireType)
+        ChronicleQueue q = builder(getTmpDir(), this.wireType)
                 .rollCycle(TEST_SECONDLY)
-                .build()) {
-
-            System.err.println(q.file());
+                .testBlockSize()
+                .build();
+        // The Enterprise subclass can interrupt this body. Join writers before closing their queue.
+        // TestWorkerScopeTest controls failure, interrupted cleanup and a worker surviving the shutdown deadline.
+        try (TestWorkerScope workers = new TestWorkerScope(q::close)) {
 
             int size = 50_000;
             int threadCount = 8;
             int sizePerThread = size / threadCount;
-            CountDownLatch latch = new CountDownLatch(threadCount);
-
             for (int j = 0; j < threadCount; j++) {
-                new Thread(() -> {
+                workers.start(() -> {
                     try (final ExcerptAppender appender = q.createAppender()) {
-                        for (int i = 0; i < sizePerThread; i++)
+                        for (int i = 0; i < sizePerThread && !workers.isStopping(); i++)
                             writeTestDocument(appender, text);
                     }
-                    latch.countDown();
-                }).start();
+                });
             }
 
-            latch.await();
+            workers.awaitCompletion();
 
-            ExcerptTailer tailer = q.createTailer(named ? "named" : null);
-            for (int i = 0; i < size; i++) {
-                try (DocumentContext dc = tailer.readingDocument(false)) {
-                    long index = dc.index();
-                    long actual = dc.wire().read("key").int64();
+            try (ExcerptTailer tailer = q.createTailer(named ? "named" : null)) {
+                for (int i = 0; i < size; i++) {
+                    try (DocumentContext dc = tailer.readingDocument(false)) {
+                        assertTrue("Missing appended record " + i, dc.isPresent());
+                        long index = dc.index();
+                        long actual = dc.wire().read("key").int64();
 
-                    assertEquals(toTextIndex(q, index), toTextIndex(q, actual));
+                        assertEquals(toTextIndex(q, index), toTextIndex(q, actual));
+                    }
                 }
             }
         }
