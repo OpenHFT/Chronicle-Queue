@@ -6,6 +6,7 @@ package net.openhft.chronicle.queue.impl.table;
 import net.openhft.chronicle.bytes.MappedBytes;
 import net.openhft.chronicle.core.Jvm;
 import net.openhft.chronicle.core.OS;
+import net.openhft.chronicle.core.io.Closeable;
 import net.openhft.chronicle.core.io.IORuntimeException;
 import net.openhft.chronicle.core.scoped.ScopedResource;
 import net.openhft.chronicle.core.util.Builder;
@@ -27,6 +28,7 @@ import java.nio.file.Path;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static net.openhft.chronicle.core.pool.ClassAliasPool.CLASS_ALIASES;
 
@@ -95,6 +97,8 @@ public class SingleTableBuilder<T extends Metadata> implements Builder<TableStor
         }
 
         MappedBytes bytes = null;
+        AtomicReference<TableStore<T>> openedStore = new AtomicReference<>();
+        boolean handedOver = false;
         try {
             if (!readOnly && file.createNewFile() && !file.canWrite()) {
                 throw new IllegalStateException("Cannot write to tablestore file " + file);
@@ -108,42 +112,66 @@ public class SingleTableBuilder<T extends Metadata> implements Builder<TableStor
             // to allocate the first byte store and that will cause lock overlap
             bytes.readVolatileInt(0);
             Wire wire = wireType.apply(bytes);
+            final TableStore<T> store;
             if (readOnly) {
-                return SingleTableStore.doWithSharedLock(file, v -> {
+                //! Allocation precedes first-header publication. Wait before taking the shared lock, otherwise a reader
+                //! can reject a healthy creator or prevent it acquiring its exclusive lock. Keep the existing one-second
+                //! initialization wait bounded; readOnlyWaitsForZeroHeaderPublication and
+                //! readOnlyWaitsForIncompleteHeaderPublication in SingleTableBuilderPublicationTest cover both states.
+                TimingPauser pauser = Pauser.balanced();
+                try {
+                    while (!Wires.isReady(bytes.readVolatileInt(0)))
+                        pauser.pause(1, TimeUnit.SECONDS);
+                } catch (TimeoutException e) {
+                    throw new IORuntimeException("Metadata file found in readOnly mode, but not initialized yet", e);
+                }
+                store = SingleTableStore.doWithSharedLock(file, v -> {
                     try {
-                        return readTableStore(wire);
+                        return readTableStore(wire, openedStore);
                     } catch (IOException ex) {
                         throw Jvm.rethrow(ex);
                     }
                 }, () -> null);
             } else {
                 MappedBytes finalBytes = bytes;
-                return SingleTableStore.doWithExclusiveLock(file, v -> {
+                store = SingleTableStore.doWithExclusiveLock(file, v -> {
                     try {
                         if (wire.writeFirstHeader()) {
-                            return writeTableStore(finalBytes, wire);
+                            return writeTableStore(finalBytes, wire, openedStore);
                         } else {
-                            return readTableStore(wire);
+                            return readTableStore(wire, openedStore);
                         }
                     } catch (IOException ex) {
                         throw Jvm.rethrow(ex);
                     }
                 }, () -> null);
             }
+            handedOver = true;
+            return store;
         } catch (IOException e) {
             throw new IORuntimeException("file=" + file.getAbsolutePath(), e);
         } finally {
-            if (bytes != null)
+            if (bytes != null) {
                 bytes.singleThreadedCheckReset();
+                //! Until the locked open returns, the builder owns the mapping and any provisional store, including
+                //! exits through Error. Close the store first, then idempotently close bytes if no store owned them.
+                //! SingleTableBuilderPublicationTest covers malformedHeaderReleasesMapping,
+                //! unpublishedHeaderTimesOutAndReleasesMapping, metadataOverrideFailureClosesStore and
+                //! metadataWriteFailureClosesStore; without this boundary a later test observes leaked mapped bytes.
+                if (!handedOver)
+                    Closeable.closeQuietly(openedStore.get(), bytes);
+            }
         }
     }
 
     @NotNull
-    private TableStore<T> readTableStore(Wire wire) throws StreamCorruptedException {
+    private TableStore<T> readTableStore(Wire wire, AtomicReference<TableStore<T>> openedStore) throws StreamCorruptedException {
         wire.readFirstHeader();
 
         final ValueIn valueIn = readTableStoreValue(wire);
         @NotNull TableStore<T> existing = Objects.requireNonNull(valueIn.typedMarshallable());
+        //! Retain ownership before caller metadata code can throw; metadataOverrideFailureClosesStore exercises an Error.
+        openedStore.set(existing);
         metadata.overrideFrom(existing.metadata());
         return existing;
     }
@@ -160,8 +188,10 @@ public class SingleTableBuilder<T extends Metadata> implements Builder<TableStor
     }
 
     @NotNull
-    private TableStore<T> writeTableStore(MappedBytes bytes, Wire wire) {
+    private TableStore<T> writeTableStore(MappedBytes bytes, Wire wire, AtomicReference<TableStore<T>> openedStore) {
         TableStore<T> store = new SingleTableStore<>(wireType, bytes, metadata);
+        //! Serialization can fail after construction; metadataWriteFailureClosesStore verifies provisional-store cleanup.
+        openedStore.set(store);
         wire.writeEventName("header").object(store);
         wire.updateFirstHeader();
         return store;
