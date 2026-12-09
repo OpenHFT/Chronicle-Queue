@@ -672,9 +672,12 @@ class StoreAppender extends AbstractCloseable
         // we allow the sink process to write metaData
         checkAppendLock(metaData);
         count++;
+        boolean failed = true;
         try {
-            return prepareAndReturnWriteContext(metaData);
-        } catch (Throwable e) {
+            DocumentContext writeContext = prepareAndReturnWriteContext(metaData);
+            failed = false;
+            return writeContext;
+        } finally {
             //! listenerErrorRollsBackHeldDocumentAndLeavesAppenderUsable and
             //! documentApplicationHeaderFailureDoesNotRepeatSuccessfulListener require Error as well as
             //! RuntimeException to restore count, including failure after successful listener output;
@@ -682,8 +685,8 @@ class StoreAppender extends AbstractCloseable
             //! DocumentAcquisitionFailureTest#acquisitionErrorReleasesLockAndRestoresCount also injects before
             //! Wire header entry without a listener. It retains the listener-free acquisition coverage inherited
             //! from Q1; neither that test nor the listener test simulates arbitrary partial Wire mutation.
-            count--;
-            throw Jvm.rethrow(e);
+            if (failed)
+                count--;
         }
     }
 
@@ -729,6 +732,7 @@ class StoreAppender extends AbstractCloseable
         } else {
             writeLock.lock();
 
+            boolean failed = true;
             try {
                 final long safeLength = queue.overlapSize();
                 if (listenerState.requiresDestinationPreflight(metaData)) {
@@ -762,15 +766,16 @@ class StoreAppender extends AbstractCloseable
 
                 // Move readPosition to the start of the context. i.e. readRemaining() == 0
                 wire.bytes().readPosition(wire.bytes().writePosition());
-            } catch (Throwable e) {
+                failed = false;
+            } finally {
                 //! ContextListenerCoreTest#listenerErrorRollsBackHeldDocumentAndLeavesAppenderUsable
                 //! covers failure inside the callback; #documentApplicationHeaderFailureDoesNotRepeatSuccessfulListener
                 //! covers the later application acquisition. Both require this lock to be released on Throwable,
-                //! while the outer catch restores count; only failed listener output is rolled back by its lifecycle.
+                //! while the outer cleanup restores count; only failed listener output is rolled back by its lifecycle.
                 //! DocumentAcquisitionFailureTest#acquisitionErrorReleasesLockAndRestoresCount retains the same
                 //! lock-release guarantee without a listener. Count cleanup alone would leave later writers blocked.
-                writeLock.unlock();
-                throw Jvm.rethrow(e);
+                if (failed)
+                    writeLock.unlock();
             }
         }
 
