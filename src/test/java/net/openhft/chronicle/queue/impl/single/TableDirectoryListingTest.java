@@ -21,10 +21,9 @@ import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
-import java.util.concurrent.atomic.AtomicBoolean;
-
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.easymock.EasyMock.*;
 import static org.junit.Assert.*;
@@ -562,6 +561,86 @@ public class TableDirectoryListingTest extends QueueTestCommon {
         }
     }
 
+    @Test
+    public void preservesCheckedExceptionWhenFirstAcquisitionFails() {
+        assertPartialBindingsClosedOnFailure(0, new IOException("Highest-cycle acquisition failed"));
+    }
+
+    @Test
+    public void closesPartialBindingsWhenLowestCycleThrowsCheckedException() {
+        assertPartialBindingsClosedOnFailure(1, new IOException("Lowest-cycle acquisition failed"));
+    }
+
+    @Test
+    public void closesPartialBindingsWhenModCountThrowsCheckedException() {
+        assertPartialBindingsClosedOnFailure(2, new IOException("Mod-count acquisition failed"));
+    }
+
+    @Test
+    public void closesPartialBindingsWhenModCountThrowsThrowable() {
+        assertPartialBindingsClosedOnFailure(2, new Throwable("Mod-count acquisition failed"));
+    }
+
+    private void assertPartialBindingsClosedOnFailure(int failedKey, Throwable failure) {
+        String[] keys = {"listing.highestCycle", "listing.lowestCycle", "listing.modCount"};
+        List<LongValue> partialBindings = new ArrayList<>();
+        AcquisitionFailureStore failingStore = new AcquisitionFailureStore(keys, partialBindings, failure);
+        TableDirectoryListingReadOnly readOnly =
+                new TableDirectoryListingReadOnly(failingStore, SystemTimeProvider.INSTANCE);
+        try {
+            for (int i = 0; i < failedKey; i++)
+                partialBindings.add(tablestoreReadOnly.acquireValueFor(keys[i]));
+
+            assertSame("Cleanup must preserve the original failure", failure,
+                    assertThrows(Throwable.class, readOnly::initLongValues));
+            for (LongValue value : partialBindings)
+                assertTrue("Failed acquisition must release every returned binding", value.isClosed());
+            assertEquals("acquisitions stop at the failing key", failedKey + 1, failingStore.calls);
+        } finally {
+            readOnly.close();
+            partialBindings.forEach(Closeable::closeQuietly);
+        }
+    }
+
+    // A concrete test store preserves checked throwables without a JDK proxy wrapping
+    // them or a bytecode-generated subclass depending on reflective module access.
+    private static final class AcquisitionFailureStore implements TableStore<Metadata.NoMeta> {
+        private final String[] keys;
+        private final List<LongValue> bindings;
+        private final Throwable failure;
+        private int calls;
+
+        private AcquisitionFailureStore(String[] keys, List<LongValue> bindings, Throwable failure) {
+            this.keys = keys;
+            this.bindings = bindings;
+            this.failure = failure;
+        }
+
+        @Override
+        public LongValue acquireValueFor(CharSequence key, long defaultValue) {
+            int index = calls++;
+            assertEquals("binding acquisition order", keys[index], key.toString());
+            if (index == bindings.size())
+                throw net.openhft.chronicle.core.Jvm.rethrow(failure);
+            return bindings.get(index);
+        }
+
+        @Override public File file() { throw new UnsupportedOperationException(); }
+        @Override public net.openhft.chronicle.bytes.MappedBytes bytes() { throw new UnsupportedOperationException(); }
+        @Override public String dump(net.openhft.chronicle.wire.WireType type) { throw new UnsupportedOperationException(); }
+        @Override public Metadata.NoMeta metadata() { throw new UnsupportedOperationException(); }
+        @Override public <A> void forEachKey(A value, net.openhft.chronicle.queue.impl.table.TableStoreIterator<A> iterator) {
+            throw new UnsupportedOperationException();
+        }
+        @Override public <R> R doWithExclusiveLock(java.util.function.Function<TableStore<Metadata.NoMeta>, ? extends R> action) {
+            throw new UnsupportedOperationException();
+        }
+        @Override public void writeMarshallable(net.openhft.chronicle.wire.WireOut wire) { throw new UnsupportedOperationException(); }
+        @Override public void close() { throw new UnsupportedOperationException(); }
+        @Override public boolean isClosed() { return false; }
+    }
+
+    @SuppressWarnings("unchecked")
     private void assertPartialBindingsClosedBeforeRetry(int missingKey) {
         String[] keys = {"listing.highestCycle", "listing.lowestCycle", "listing.modCount"};
         TableStore<Metadata.NoMeta> incompleteStore = createStrictMock(TableStore.class);
@@ -569,7 +648,8 @@ public class TableDirectoryListingTest extends QueueTestCommon {
         List<LongValue> successfulBindings = new ArrayList<>();
         listing.onFileCreated(tempFile, 7);
 
-        TableDirectoryListingReadOnly readOnly = new TableDirectoryListingReadOnly(incompleteStore, SystemTimeProvider.INSTANCE);
+        TableDirectoryListingReadOnly readOnly =
+                new TableDirectoryListingReadOnly(incompleteStore, SystemTimeProvider.INSTANCE);
         try {
             // Use real mapped bindings; the store only controls when a key becomes visible.
             for (int i = 0; i < missingKey; i++) {
