@@ -76,6 +76,11 @@ class StoreAppender extends AbstractCloseable
     private Wire wire;
     @Nullable
     private Wire wireForIndex;
+    //! steadyExactAppendsReuseTheOwnedCycleStore also counts mapped-view reservations. Reference tracing
+    //! retains released owners on the shared mapped file, so a view per frame exhausts a 512 MiB heap.
+    //! Keep one private cursor for the owned cycle; never reuse the live writer or indexing cursor.
+    private MappedBytes exactIndexPreflightBytes;
+
     private long positionOfHeader = 0;
     private long lastIndex = Long.MIN_VALUE;
     private SingleChronicleQueueStore lastExactStore;
@@ -197,6 +202,13 @@ class StoreAppender extends AbstractCloseable
         return false;
     }
 
+    private void releaseExactIndexPreflightBytes() {
+        if (exactIndexPreflightBytes != null) {
+            exactIndexPreflightBytes.releaseLast();
+            exactIndexPreflightBytes = null;
+        }
+    }
+
     /**
      * Releases the resources associated with the given wire, if any.
      *
@@ -274,6 +286,8 @@ class StoreAppender extends AbstractCloseable
      */
     @Override
     protected void performClose() {
+        //! The exact-append allocation regression's reference checks require this private view to close too.
+        releaseExactIndexPreflightBytes();
         releaseBytesFor(wireForIndex);
         releaseBytesFor(wire);
         releaseBytesFor(bufferWire);
@@ -465,6 +479,8 @@ class StoreAppender extends AbstractCloseable
      * FD are dropped; nothing on disk changes.
      */
     private void releaseParkedStore() {
+        //! Parking must release every cursor, including the private exact-append view, before dropping the store.
+        releaseExactIndexPreflightBytes();
         if (store == null)
             return;
 
@@ -485,6 +501,8 @@ class StoreAppender extends AbstractCloseable
      * @param queue The ChronicleQueue instance to reset wires for.
      */
     private void resetWires(@NotNull final ChronicleQueue queue) {
+        //! Existing historical exact-write/roll regressions require preflight to follow the replacement store.
+        releaseExactIndexPreflightBytes();
         WireType wireType = queue.wireType();
         {
             Wire oldw = this.wire;
@@ -1320,9 +1338,28 @@ class StoreAppender extends AbstractCloseable
         //! appender's current roll, to classify published and physical state through a read-only view first. Deferring
         //! this until after resetPosition() and crash-record adoption makes a rejected gap or old duplicate publish
         //! unrelated ready data.
-        final ExactIndexState exactIndexState = canWriteNextOpenIndex(cycle, index)
+        //! Preserve the recent-roll verified-prefix fast path and the target branch's interrupted-first-header recovery.
+        //! Choosing either side alone drops the other's restart guarantee; RecentRollBackfillTest and
+        //! ExactFirstHeaderRecoveryTest exercise these independent paths together.
+        ExactIndexState exactIndexState = canWriteNextOpenIndex(cycle, index)
                 ? new ExactIndexState(true, lastExactPosition, sequenceNumber - 1, sequenceNumber - 1, NOT_INITIALIZED)
                 : exactIndexStateWithoutMutation(cycle, sequenceNumber, bytes);
+        //! ExactFirstHeaderRecoveryTest#exactAppendRecoversInterruptedFirstHeaderAfterRestart reproduces a replicated
+        //! writer restart after the first store header was interrupted. The read-only probe returns null for both
+        //! an unfinished header and an absent file; treating both as deletion prevents replication from restarting.
+        //! Reinitialise only an existing file, preserving the interrupted segment as a diagnostic backup. Reject a
+        //! non-zero first sequence before mutation: exactGapDoesNotReinitialiseInterruptedFirstHeader verifies that
+        //! a rejected gap leaves the file intact. exactAppendDoesNotRecreateDeletedPublishedCycle retains the deletion guard.
+        if (!exactIndexState.targetExists && queue.cycleFileExists(cycle)) {
+            if (sequenceNumber != 0)
+                throw new IllegalIndexException(index, rollCycle.toIndex(cycle, 0) - 1);
+            try (SingleChronicleQueueStore recovered = storePool.acquire(
+                    cycle, WireStoreSupplier.CreateStrategy.REINITIALIZE_EXISTING, null)) {
+                if (recovered == null)
+                    throw missingPublishedCycle(cycle);
+            }
+            exactIndexState = exactIndexStateWithoutMutation(cycle, sequenceNumber, bytes);
+        }
         //! exactWriteDoesNotRecreateDeletedPublishedMaximum and
         //! exactWriteRejectsAbsentCycleWithinPublishedRange require absence to remain distinct from an existing
         //! empty store. The published maximum is authoritative, and an absent interior generation is ambiguous
@@ -1515,11 +1552,23 @@ class StoreAppender extends AbstractCloseable
                                                            final long requestedSequence,
                                                            @NotNull final BytesStore<?, ?> suppliedBytes) {
         final RollCycle rollCycle = queue.rollCycle();
-        try (SingleChronicleQueueStore target = queue.storeForCycle(cycle, queue.epoch(), false, null)) {
+        //! steadyExactAppendsReuseTheOwnedCycleStore fails with one acquisition per replicated message.
+        //! Borrow the appender's already-owned store for its current cycle, retaining a separate bytes/wire view
+        //! below so preflight cannot move the appender or publish metadata. Reopening the same store for every
+        //! frame needlessly allocates indexing owners and mapped views on a long-lived replication thread.
+        final SingleChronicleQueueStore target = store != null && store.cycle() == cycle && !store.isClosed()
+                ? store : queue.storeForCycle(cycle, queue.epoch(), false, null);
+        final boolean borrowed = target == store;
+        try {
             if (target == null)
                 return ExactIndexState.absent();
             requirePaddedExactStore(target, cycle);
-            try (MappedBytes bytes = target.bytes()) {
+            if (borrowed && exactIndexPreflightBytes == null)
+                exactIndexPreflightBytes = target.bytes();
+            final MappedBytes bytes = borrowed ? exactIndexPreflightBytes : target.bytes();
+            try {
+                //! Restore only this private cursor; no appender position or durable header is changed.
+                bytes.clear();
                 final long publishedPosition = target.writePosition();
                 final Wire preflightWire = queue.wireType().apply(bytes);
                 preflightWire.usePadding(target.dataVersion() > 0);
@@ -1571,7 +1620,16 @@ class StoreAppender extends AbstractCloseable
                     }
                     position += SPB_HEADER_SIZE + lengthOf(header);
                 }
+            } finally {
+                //! Historical probes own a temporary view; current-cycle views live until roll, park or close.
+                if (!borrowed)
+                    bytes.releaseLast();
             }
+        } finally {
+            //! Historical probes still own their temporary store. Closing a borrowed current store would invalidate
+            //! the live appender; the same regression reads every replicated record after the preflight loop.
+            if (!borrowed && target != null)
+                target.close();
         }
     }
 

@@ -136,6 +136,7 @@ public class StoreAppenderTest extends QueueTestCommon {
             time.set(2L * TEST_DAILY.lengthInMillis());
             appender.writeBytes(Bytes.from("cycle-2"));
 
+            BackgroundResourceReleaser.releasePendingResources();
             assertTrue("test precondition: oldest historical roll must be removable", oldestRoll.delete());
             queue.refreshDirectoryListing();
             time.set(0);
@@ -163,19 +164,20 @@ public class StoreAppenderTest extends QueueTestCommon {
                 .timeProvider(stalledClock::get)
                 .rollCycle(TEST_DAILY)
                 .build();
-             SingleChronicleQueue advancingQueue = SingleChronicleQueueBuilder.binary(directory)
-                     .timeProvider(advancingClock::get)
-                     .rollCycle(TEST_DAILY)
-                     .build();
              ExcerptAppender stalledWriter = stalledQueue.createAppender()) {
             stalledWriter.writeBytes(Bytes.from("cycle-0"));
 
             advancingClock.set(TEST_DAILY.lengthInMillis());
             final File publishedFile;
-            try (ExcerptAppender advancingWriter = advancingQueue.createAppender()) {
+            try (SingleChronicleQueue advancingQueue = SingleChronicleQueueBuilder.binary(directory)
+                    .timeProvider(advancingClock::get)
+                    .rollCycle(TEST_DAILY)
+                    .build();
+                 ExcerptAppender advancingWriter = advancingQueue.createAppender()) {
                 advancingWriter.writeBytes(Bytes.from("cycle-1"));
                 publishedFile = advancingWriter.currentFile();
             }
+            BackgroundResourceReleaser.releasePendingResources();
 
             assertTrue("test precondition: published maximum must be removed", publishedFile.delete());
             final long stalledWritePositionBefore = ((StoreAppender) stalledWriter).store.writePosition();
@@ -209,16 +211,19 @@ public class StoreAppenderTest extends QueueTestCommon {
                 .timeProvider(stalledClock::get)
                 .rollCycle(TEST_DAILY)
                 .build();
-             SingleChronicleQueue advancingQueue = SingleChronicleQueueBuilder.binary(directory)
-                     .timeProvider(advancingClock::get)
-                     .rollCycle(TEST_DAILY)
-                     .build();
              ExcerptAppender unusedAppender = stalledQueue.createAppender()) {
             final File publishedFile;
-            try (ExcerptAppender advancingWriter = advancingQueue.createAppender()) {
+            try (SingleChronicleQueue advancingQueue = SingleChronicleQueueBuilder.binary(directory)
+                    .timeProvider(advancingClock::get)
+                    .rollCycle(TEST_DAILY)
+                    .build();
+                 ExcerptAppender advancingWriter = advancingQueue.createAppender()) {
                 advancingWriter.writeBytes(Bytes.from("cycle-1"));
                 publishedFile = advancingWriter.currentFile();
             }
+            // The publishing queue owns the mapping after its appender closes. Release both
+            // before deleting the file, while keeping the unused appender alive for the regression.
+            BackgroundResourceReleaser.releasePendingResources();
 
             assertEquals(1, stalledQueue.lastPublishedCycle());
             assertTrue("test precondition: published maximum must be removed", publishedFile.delete());
@@ -295,6 +300,57 @@ public class StoreAppenderTest extends QueueTestCommon {
             expectException("Renamed un-acquirable segment file to");
             stalledAppender.writeText("recovered-cycle-1");
             assertEquals(1, stalledAppender.cycle());
+        }
+    }
+
+    @Test(timeout = 10_000)
+    public void steadyExactAppendsReuseTheOwnedCycleStore() throws IOException {
+        AtomicInteger acquisitions = new AtomicInteger();
+        StoreFileListener listener = new StoreFileListener() {
+            @Override
+            public void onAcquired(int cycle, File file) {
+                acquisitions.incrementAndGet();
+            }
+
+            @Override
+            public void onReleased(int cycle, File file) {
+                // Count acquisitions while the appender owns its live cycle.
+            }
+        };
+        Bytes<?> payload = Bytes.from("message");
+        try (SingleChronicleQueue queue = SingleChronicleQueueBuilder.binary(queueDirectory.newFolder())
+                .timeProvider(() -> 0).testBlockSize().storeFileListener(listener).build();
+             ExcerptAppender appender = queue.createAppender()) {
+            appender.writeBytes(payload);
+            BackgroundResourceReleaser.releasePendingResources();
+            acquisitions.set(0);
+            AtomicInteger mappedViews = new AtomicInteger();
+            ((MappedBytes) ((StoreAppender) appender).wire().bytes()).mappedFile().addReferenceChangeListener(
+                    new net.openhft.chronicle.core.io.ReferenceChangeListener() {
+                        @Override
+                        public void onReferenceAdded(net.openhft.chronicle.core.io.ReferenceCounted counted,
+                                                     net.openhft.chronicle.core.io.ReferenceOwner owner) {
+                            if (owner instanceof MappedBytes)
+                                mappedViews.incrementAndGet();
+                        }
+                    });
+            long firstIndex = appender.lastIndexAppended();
+            for (int i = 1; i <= 100; i++)
+                ((InternalAppender) appender).writeBytes(firstIndex + i, payload);
+            BackgroundResourceReleaser.releasePendingResources();
+            assertEquals("preflight must not reopen the owned cycle for every replicated message", 0, acquisitions.get());
+            assertEquals("preflight uses one private mapped view for the owned cycle", 1, mappedViews.get());
+            try (ExcerptTailer tailer = queue.createTailer()) {
+                for (int i = 0; i <= 100; i++) {
+                    try (DocumentContext dc = tailer.readingDocument()) {
+                        assertTrue("replicated record " + i, dc.isPresent());
+                        assertEquals(firstIndex + i, dc.index());
+                        assertEquals("message", dc.wire().bytes().toString());
+                    }
+                }
+            }
+        } finally {
+            payload.releaseLast();
         }
     }
 
@@ -1567,6 +1623,8 @@ public class StoreAppenderTest extends QueueTestCommon {
             final File cycleOneFile = appender.currentFile();
             time.set(2L * TEST_DAILY.lengthInMillis());
             appender.writeText("cycle-two");
+            // Windows requires the previous roll's mapping to be released before deleting its file.
+            BackgroundResourceReleaser.releasePendingResources();
             final LongValue cursor = queue.tableStoreAcquire("normalisedEOFsTo", 0);
             cursor.setValue(0);
 
