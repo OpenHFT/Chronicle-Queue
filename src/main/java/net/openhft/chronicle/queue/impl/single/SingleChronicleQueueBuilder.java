@@ -163,10 +163,8 @@ public class SingleChronicleQueueBuilder extends SelfDescribingMarshallable impl
     protected SingleChronicleQueueBuilder() {
     }
     /*
-     * ========================
-     * Builders
-     * ========================
-     */
+     * =================     * Builders
+     * =================     */
 
     public static void addAliases() {
         // static initialiser.
@@ -406,6 +404,11 @@ public class SingleChronicleQueueBuilder extends SelfDescribingMarshallable impl
     public SingleChronicleQueue build() {
         if (testBlockSizeCap > 0)
             blockSize(); // Reject invalid test geometry before opening metadata.
+        if (!OfflineQueueForkRepairer.isPendingRepairOpenAllowed()
+                && path != null
+                && OfflineQueueForkRepairer.hasPendingRepair(path))
+            throw new IllegalStateException("Offline fork repair is pending in " + path
+                    + "; call OfflineQueueForkRepairer.resumePending(...) before opening");
         preBuild();
         //! ContextListenerCoreTest#validatesModesLoadedDuringPreBuildAndClosesMetadata requires the
         //! compatibility decision after persisted/enterprise configuration has been loaded but

@@ -190,20 +190,19 @@ public class StoreAppenderTest extends QueueTestCommon {
                 .timeProvider(stalledClock::get)
                 .rollCycle(TEST_DAILY)
                 .build();
-             SingleChronicleQueue advancingQueue = SingleChronicleQueueBuilder.binary(directory)
-                     .timeProvider(advancingClock::get)
-                     .rollCycle(TEST_DAILY)
-                     .build();
              ExcerptAppender stalledWriter = stalledQueue.createAppender()) {
             stalledWriter.writeBytes(Bytes.from("cycle-0"));
 
             advancingClock.set(TEST_DAILY.lengthInMillis());
             final File publishedFile;
-            try (ExcerptAppender advancingWriter = advancingQueue.createAppender()) {
+            try (SingleChronicleQueue advancingQueue = SingleChronicleQueueBuilder.binary(directory)
+                    .timeProvider(advancingClock::get)
+                    .rollCycle(TEST_DAILY)
+                    .build();
+                 ExcerptAppender advancingWriter = advancingQueue.createAppender()) {
                 advancingWriter.writeBytes(Bytes.from("cycle-1"));
                 publishedFile = advancingWriter.currentFile();
             }
-
             // Windows can delete the roll only after its background unmapping has finished.
             BackgroundResourceReleaser.releasePendingResources();
             assertTrue("test precondition: published maximum must be removed", publishedFile.delete());
@@ -238,20 +237,21 @@ public class StoreAppenderTest extends QueueTestCommon {
                 .timeProvider(stalledClock::get)
                 .rollCycle(TEST_DAILY)
                 .build();
-             SingleChronicleQueue advancingQueue = SingleChronicleQueueBuilder.binary(directory)
-                     .timeProvider(advancingClock::get)
-                     .rollCycle(TEST_DAILY)
-                     .build();
              ExcerptAppender unusedAppender = stalledQueue.createAppender()) {
             final File publishedFile;
-            try (ExcerptAppender advancingWriter = advancingQueue.createAppender()) {
+            try (SingleChronicleQueue advancingQueue = SingleChronicleQueueBuilder.binary(directory)
+                    .timeProvider(advancingClock::get)
+                    .rollCycle(TEST_DAILY)
+                    .build();
+                 ExcerptAppender advancingWriter = advancingQueue.createAppender()) {
                 advancingWriter.writeBytes(Bytes.from("cycle-1"));
                 publishedFile = advancingWriter.currentFile();
             }
+            // The publishing queue owns the mapping after its appender closes. Release both
+            // before deleting the file, while keeping the unused appender alive for the regression.
+            BackgroundResourceReleaser.releasePendingResources();
 
             assertEquals(1, stalledQueue.lastPublishedCycle());
-            // Windows can delete the roll only after its background unmapping has finished.
-            BackgroundResourceReleaser.releasePendingResources();
             assertTrue("test precondition: published maximum must be removed", publishedFile.delete());
 
             // A first ordinary write follows the same existing-only rule as an already-live

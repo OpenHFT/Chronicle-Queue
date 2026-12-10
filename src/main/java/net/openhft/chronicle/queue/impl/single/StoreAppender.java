@@ -78,6 +78,9 @@ class StoreAppender extends AbstractCloseable
     //! retains released owners on the shared mapped file, so a view per frame exhausts a 512 MiB heap.
     //! Keep one private cursor for the owned cycle; never reuse the live writer or indexing cursor.
     private MappedBytes exactIndexPreflightBytes;
+    //! QUEUE-205: set only for the duration of writeBytesStrict/writeBytesInternalStrict on the appender's
+    //! single owning thread; makes occupied-index comparisons fail closed instead of warning and returning.
+    private boolean strictExactIndex;
 
     private long positionOfHeader = 0;
     private long lastIndex = Long.MIN_VALUE;
@@ -1708,6 +1711,44 @@ class StoreAppender extends AbstractCloseable
         }
     }
 
+    /**
+     * QUEUE-205: strict exact-index write. Identical to {@link #writeBytes(long, BytesStore)} except that an
+     * occupied index holding a different record (length or bytes) throws {@link DivergentQueueIndexException}
+     * before any mutation, while a byte-identical retry remains idempotent.
+     *
+     * @param index the exact queue index to append at
+     * @param bytes the data to be written
+     */
+    @Override
+    public void writeBytesStrict(final long index, @NotNull final BytesStore<?, ?> bytes) {
+        throwExceptionIfClosed();
+        checkAppendLock();
+        writeLock.lock();
+        try {
+            writeBytesInternalStrict(index, bytes);
+        } finally {
+            writeLock.unlock();
+        }
+    }
+
+    /**
+     * QUEUE-205: strict variant of {@link #writeBytesInternal(long, BytesStore)}; the write lock must already
+     * be held (used by Chronicle-Queue-Enterprise {@code BytesAppender} on the replication sink).
+     *
+     * @param index Index to append at
+     * @param bytes The excerpt bytes
+     * @throws DivergentQueueIndexException if the occupied index holds a different record
+     */
+    protected void writeBytesInternalStrict(final long index, @NotNull final BytesStore<?, ?> bytes) {
+        final boolean previous = strictExactIndex;
+        strictExactIndex = true;
+        try {
+            writeBytesInternal(index, bytes);
+        } finally {
+            strictExactIndex = previous;
+        }
+    }
+
     void ensureEndOfData(final String failureMessage) {
         //! eofRestorationFailureIsNotReportedAsSuccess fails if a false writeEOF result is accepted without proving
         //! that another writer installed EOF. Completion must either observe that seal or propagate failure.
@@ -2012,6 +2053,12 @@ class StoreAppender extends AbstractCloseable
             final ExcerptContext comparisonContext = new WireExcerptContext(comparisonWire, timeoutMS());
             final ScanResult scanResult = target.moveToIndexForRead(comparisonContext, sequenceNumber);
             if (scanResult != ScanResult.FOUND) {
+                //! QUEUE-205: an occupied index that cannot be read back cannot be certified identical, so a
+                //! strict replication write fails closed rather than letting the sink acknowledge it.
+                if (strictExactIndex)
+                    throw new DivergentQueueIndexException(String.valueOf(queue.fileAbsolutePath()),
+                            queue.rollCycle().toIndex(cycle, sequenceNumber), -1, suppliedBytes.readRemaining(),
+                            "unverifiable(" + scanResult + ")");
                 warnUnableToComparePublishedEntry(cycle, sequenceNumber, suppliedBytes, scanResult);
                 return;
             }
@@ -2050,6 +2097,12 @@ class StoreAppender extends AbstractCloseable
                         + ", length=" + existingLength);
             return;
         }
+
+        //! QUEUE-205 (CRITICAL-1): strict mode must not log-and-return, otherwise the replication sink would
+        //! acknowledge an index whose bytes diverge from the source. Fail before any mutation; omit payload bytes.
+        if (strictExactIndex)
+            throw new DivergentQueueIndexException(String.valueOf(queue.fileAbsolutePath()), index,
+                    existingLength, suppliedLength, recordState);
 
         Jvm.warn().on(getClass(), "Exact-index duplicate differs from " + recordState + " content and was ignored: queue="
                 + queue.fileAbsolutePath() + ", cycle=" + cycle + ", index=0x" + Long.toHexString(index)

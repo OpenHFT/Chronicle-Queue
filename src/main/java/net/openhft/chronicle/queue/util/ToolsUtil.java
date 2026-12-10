@@ -11,6 +11,8 @@ import net.openhft.chronicle.core.Jvm;
  */
 public final class ToolsUtil {
 
+    private static boolean warmupAttempted;
+
     private ToolsUtil() {
     }
 
@@ -23,19 +25,16 @@ public final class ToolsUtil {
      * <p>This encourages compilation of shared code; it does not guarantee a compilation tier or
      * zero allocation. Application threads and stores still need their own warm-up, including after
      * garbage collection or rolling. No explicit GC or global logging changes are performed.
-     *
-     * @throws IllegalStateException if warm-up or cleanup fails; subsequent calls report the same
-     *                               underlying failure without retrying
+     * <p>This experimental operation drains JVM-wide deferred resource releases on the calling thread.
+     * An ordinary setup or cleanup failure produces one warning. Later calls return without retrying.
      */
-    public static void warmup() {
-        if (IndexWarmupHolder.FAILURE != null)
-            throw new IllegalStateException("Queue indexing warm-up failed; it will not be retried",
-                    IndexWarmupHolder.FAILURE);
-    }
-
-    private static final class IndexWarmupHolder {
-        // A non-constant field triggers JVM class-initialization synchronization, including cleanup.
-        static final RuntimeException FAILURE = IndexWarmup.run();
+    public static synchronized void warmup() {
+        if (warmupAttempted)
+            return;
+        warmupAttempted = true;
+        RuntimeException failure = IndexWarmup.run();
+        if (failure != null)
+            Jvm.warn().on(ToolsUtil.class, "Queue indexing warm-up failed", failure);
     }
 
     /**
