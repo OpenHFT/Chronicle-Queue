@@ -39,7 +39,7 @@ public class ToolsUtilWarmupTest {
     }
 
     @Test
-    public void initializationFailureIsStableWithoutRetry() throws Exception {
+    public void initializationFailureWarnsOnceWithoutRetry() throws Exception {
         runChild("failure");
     }
 
@@ -77,10 +77,16 @@ public class ToolsUtilWarmupTest {
         public static void main(String[] args) throws Exception {
             Path scratch = Paths.get(System.getProperty("java.io.tmpdir"));
             if ("failure".equals(args[0])) {
-                IllegalStateException first = assertThrows(IllegalStateException.class, ToolsUtil::warmup);
+                AtomicInteger warnings = new AtomicInteger();
+                Jvm.setWarnExceptionHandler((logger, message, failure) -> {
+                    if (ToolsUtil.class.getName().equals(logger.getName()) && failure != null)
+                        warnings.incrementAndGet();
+                });
+                ToolsUtil.warmup();
+                assertEquals(1, warnings.get());
+                ToolsUtil.warmup();
+                assertEquals(1, warnings.get());
                 Files.createDirectories(scratch);
-                IllegalStateException second = assertThrows(IllegalStateException.class, ToolsUtil::warmup);
-                assertSame(first.getCause(), second.getCause());
                 assertNoWarmupFiles(scratch);
             } else {
                 Files.createDirectories(scratch);
