@@ -33,6 +33,57 @@ At startup, replication locks the `source` queue, and waits for the `sink`(s) to
 If the `sink` has more records, they are replayed back to `source` (this is also known as "back filling") before it is unlocked and made usable again.
 This is done to provide automatic data re-synchronisation after a failover to the `sink`.
 
+//! InternalAppenderWriteBytesTest#exactWritePreservesHistoricalSeal and #exactWritePreservesIncompleteHeaderAfterQueueRestart
+//! cover both boundaries across restart. A failed exact write must leave the original record and its indexes intact.
+An exact-index back-fill stops if the requested slot contains EOF or an incomplete record header.
+Queue throws `ExactWriteBoundaryException` before changing the roll or its indexes. Restarting and replaying the same index
+encounters the same boundary. Ordinary appends that encounter EOF roll forward to a writable cycle.
+
+A peer can hold data beyond a locally sealed roll after a failover. Replication must handle that disagreement before
+acknowledging the back-fill as complete. An EOF marker records the local end of data. It does not establish that every peer has finished.
+After replay into an unsealed earlier roll, call `normaliseEOFs()` to seal completed rolls. Coordinate archiving or deletion with replication until replay and normalisation have finished.
+
+Queue skips user and sparse-index metadata when locating the requested index because metadata does not consume an index.
+//! InternalAppenderWriteBytesTest#publishedDuplicatePayloadsAreComparedWithoutMutation covers published duplicates.
+
+A published
+index is authoritative. An exact write for that index compares the supplied
+payload with the stored record without overwriting it or throwing: equal
+content is reported at debug level, while different content produces a warning
+with hex dumps of both versions and the supplied message is ignored. A ready
+first-writer record left beyond write-position publication is compared using
+the same diagnostic policy and adopted without overwriting its payload.
+Equal retries are silent when debug logging is disabled, whether the existing
+record was already published or is being adopted after a crash.
+Otherwise a new index must be exactly next; a
+gap is rejected.
+
+//! StoreAppenderTest#exactWriteDoesNotRecreateDeletedPublishedMaximum and
+//! StoreAppenderTest#exactWriteRejectsAbsentCycleWithinPublishedRange require missing physical state within the
+//! retained published bounds to fail closed. Treating it as a new empty roll can recreate unsupported deletion.
+An exact write may create an absent roll outside Queue's retained published
+bounds. It rejects an absent highest roll, and an absent interior roll within
+those bounds, because the persisted state cannot distinguish unsupported
+deletion from a never-created sparse generation.
+
+Current queue files are padded, keeping every header—including end-of-data—
+four-byte aligned for atomic replacement. Legacy `dataVersion == 0` stores are
+unpadded and remain readable, but exact-index mutation rejects them before
+changing the recovery cursor, EOF, write position or payload.
+
+//! exactRecoveryRejectsUnsupportedSequenceBeforeCreatingRoll fixes the present declared-capacity
+//! boundary; non-indexed continuation is deliberately outside this change.
+Exact replication currently supports only indices within the roll cycle's
+declared `maxMessagesPerCycle()` range. Extending physical sequences beyond the
+sparse-index capacity, including non-indexed continuation and linear lookup,
+is separate future work.
+
+//! exactRecoveryFailsIfTheEofMarkerChangesBeforeCas requires the validated aligned header to be
+//! replaced once while Queue owns its write lock; no transport or Wire recovery contract is implied.
+EOF recovery is implemented in Queue by validating the exact index and then
+performing the aligned header compare-and-swap while holding Queue's write
+lock. It does not depend on a Wire EOF-recovery operation.
+
 The set of hosts onto which the queue is replicated, is defined as a `cluster`.
 The configuration for a cluster is as follows:
 

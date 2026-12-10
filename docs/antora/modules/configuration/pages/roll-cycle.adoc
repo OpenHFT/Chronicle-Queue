@@ -24,8 +24,13 @@ The following sections describe how rolling is performed, how the roll cycle int
 
 == How Rolling Works
 
-When the queue reaches the point in time when it should roll, the appender will atomically write an end-of-file (EOF) mark at the end of the current file, to indicate that no other appender should write to it.
+When the queue reaches the point in time when it should roll, the appender will atomically write an end-of-file (EOF) mark at the end
+of the current file, to indicate that no ordinary appender should write to it.
 Likewise, no tailer should read further than this mark.
+
+//! InternalAppenderWriteBytesTest#exactWritePreservesHistoricalSeal verifies the exact-write boundary.
+Both ordinary appends and exact-index back-fill preserve an existing EOF marker. For the replication and maintenance implications,
+see xref:replication:replication.adoc[Replication].
 
 If the process was shut down and later restarted after rolling should have occurred, the appender will try to locate the old file(s) and write the EOF marker.
 However, after a certain timeout, the tailers will act as if there is an EOF mark in the file(s) regardless.
@@ -198,7 +203,9 @@ SingleChronicleQueue queue = ChronicleQueue.singleBuilder("/timezone")
 == Archiving Old Queue Files ★
 
 Over time, it may become necessary to automatically delete or archive old queue files.
-An automated process needs to ensure that there are no active file-handles open on a queue file before attempting to delete. facilitate housekeeping of older roll files, Chronicle Queue Enterprise provides the xref:command-line:command_line_tools.adoc#_archiverollfiles[ArchiveRollFiles utility].
+Check for active handles and coordinate with replication before archiving or deleting a roll.
+An EOF marker establishes the end of data in the local file. Other processes or peers can still need that file.
+Chronicle Queue Enterprise provides the xref:command-line:command_line_tools.adoc#_archiverollfiles[ArchiveRollFiles utility].
 
 == General Advice on Rolling
 
