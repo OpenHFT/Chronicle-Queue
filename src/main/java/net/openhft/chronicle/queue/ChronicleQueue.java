@@ -138,8 +138,8 @@ public interface ChronicleQueue extends Closeable {
      * Sharing a Tailer across threads is unsafe and will inevitably lead to errors and unspecified behaviour.
      * </b>
      * <p>
-     * The tailor is created at the start, so unless you are using named tailors,
-     * this method is the same as calling `net.openhft.chronicle.queue.ChronicleQueue#createTailer(java.lang.String).toStart()`
+     * The tailer is created at the start, so unless you are using named tailers,
+     * this method is the same as calling {@link #createTailer(String)}{@code .toStart()}
      *
      * @return a new ExcerptTailer to read sequentially.
      * @see #createTailer(String)
@@ -385,12 +385,13 @@ public interface ChronicleQueue extends Closeable {
     }
 
     /**
-     * Returns the last index that was replicated and acknowledged by all remote hosts. If no
-     * such index exists, returns -1.
+     * Returns the highest index that at least one remote host has acknowledged. With more than
+     * one remote host, other hosts can be behind this index. Returns -1 if no remote host has
+     * acknowledged an index.
      * <p>
      * This method is only applicable for replicating queues.
      *
-     * @return the last index that was replicated and acknowledged by all remote hosts
+     * @return the highest index that at least one remote host has acknowledged, or -1
      */
     default long lastAcknowledgedIndexReplicated() {
         return -1;
@@ -415,9 +416,10 @@ public interface ChronicleQueue extends Closeable {
     void lastIndexReplicated(long lastIndex);
 
     /**
-     * Sets the last index that has been sent to a remote host.
+     * Records an index that a remote host has acknowledged. The stored value only increases, so a
+     * value lower than the current value is ignored.
      *
-     * @param lastAcknowledgedIndexReplicated last acknowledged index that has been sent to the remote host(s).
+     * @param lastAcknowledgedIndexReplicated an index that a remote host has acknowledged
      * @see #lastAcknowledgedIndexReplicated()
      */
     void lastAcknowledgedIndexReplicated(long lastAcknowledgedIndexReplicated);

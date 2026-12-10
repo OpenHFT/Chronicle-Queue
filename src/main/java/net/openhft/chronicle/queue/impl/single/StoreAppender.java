@@ -652,7 +652,7 @@ class StoreAppender extends AbstractCloseable
         if (first == Integer.MAX_VALUE)
             return;
 
-        final LongValue normalisedEOFsTo = queue.tableStoreAcquire(NORMALISED_EOFS_TO_TABLESTORE_KEY, first);
+        final LongValue normalisedEOFsTo = queue.tableStoreAcquireWithExclusiveLock(NORMALISED_EOFS_TO_TABLESTORE_KEY, first);
         int eofCycle = Math.max(first, (int) normalisedEOFsTo.getVolatileValue());
         if (Jvm.isDebugEnabled(StoreAppender.class)) {
             Jvm.debug().on(StoreAppender.class, "Normalising from cycle " + eofCycle);
@@ -730,7 +730,8 @@ class StoreAppender extends AbstractCloseable
      * Checks if the current header number matches the expected sequence in the queue.
      * Throws an {@link AssertionError} if there is a mismatch.
      *
-     * @return true if the header number is valid, false otherwise
+     * @return always {@code true} on normal completion, so this method can be used in an {@code assert} statement
+     * @throws AssertionError if the header sequence does not match the sequence at the current header position
      */
     boolean checkWritePositionHeaderNumber() {
         if (wire == null || wire.headerNumber() == Long.MIN_VALUE) return true;
@@ -751,7 +752,8 @@ class StoreAppender extends AbstractCloseable
                 throw new AssertionError(message);
             }
         } catch (Exception e) {
-            // TODO FIX
+            // TODO: Verify caller cleanup on AssertionError or rethrown checked exceptions;
+            //  current handlers may leave writeLock held and count incremented.
             Jvm.warn().on(getClass(), e);
             throw Jvm.rethrow(e);
         }
