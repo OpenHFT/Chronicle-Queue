@@ -1312,7 +1312,9 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
         return name -> dateCache.parseCount(name.substring(0, name.length() - SUFFIX.length()));
     }
 
-    int cycleForFile(@NotNull final File file) {
+    //! Offline repair also composes with #1822's public cycleForFile API. Keep this private-to-package
+    //! helper distinct so either PR builds independently; OfflineQueueForkRepairTest covers its roll selection.
+    int cycleForRepairFile(@NotNull final File file) {
         return fileNameToCycleFunction().applyAsInt(file.getName());
     }
 

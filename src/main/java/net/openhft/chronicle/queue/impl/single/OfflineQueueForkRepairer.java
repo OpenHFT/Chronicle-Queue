@@ -507,7 +507,7 @@ public final class OfflineQueueForkRepairer {
             final File[] files = staging.listFiles((d, n) -> n.endsWith(SingleChronicleQueue.SUFFIX));
             if (files != null)
                 for (File f : files)
-                    if (staged.cycleForFile(f) == intent.forkCycle)
+                    if (staged.cycleForRepairFile(f) == intent.forkCycle)
                         stagedName = f.getName();
             if (stagedName == null)
                 throw new IllegalStateException("Staging produced no file for cycle " + intent.forkCycle);
@@ -734,7 +734,7 @@ public final class OfflineQueueForkRepairer {
                 final TreeMap<Integer, String> quarantine = new TreeMap<>();
                 if (files != null) {
                     for (File f : files) {
-                        final int cycle = queue.cycleForFile(f);
+                        final int cycle = queue.cycleForRepairFile(f);
                         if (intent.forkCycle != UNSET_CYCLE && cycle <= intent.forkCycle) {
                             min = min == UNSET_CYCLE ? cycle : Math.min(min, cycle);
                             max = Math.max(max, cycle);
