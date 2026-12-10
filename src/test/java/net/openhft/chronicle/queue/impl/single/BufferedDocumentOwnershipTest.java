@@ -3,6 +3,7 @@
  */
 package net.openhft.chronicle.queue.impl.single;
 
+import net.openhft.chronicle.core.threads.InterruptedRuntimeException;
 import net.openhft.chronicle.queue.ExcerptAppender;
 import net.openhft.chronicle.queue.ExcerptTailer;
 import net.openhft.chronicle.queue.QueueTestCommon;
@@ -43,6 +44,37 @@ public class BufferedDocumentOwnershipTest extends QueueTestCommon {
             }
         }
         assertReopened(path, "owner");
+    }
+
+    @Test
+    public void interruptedBufferedClosePreservesOwnerLockAndNextPayload() throws Exception {
+        File path = getTmpDir();
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try (BufferedDocumentTestResources resources = new BufferedDocumentTestResources(worker)) {
+            SingleChronicleQueue queue = resources.own(builder(path).checkInterrupts(true).build());
+            ExcerptAppender owner = resources.own(queue.createAppender());
+            ExcerptAppender buffered = worker.submit(() -> resources.own(queue.createAppender())).get(5, TimeUnit.SECONDS);
+            DocumentContext fresh;
+            try (DocumentContext held = owner.writingDocument()) {
+                held.wire().getValueOut().text("owner");
+                fresh = worker.submit(() -> {
+                    DocumentContext rejected = buffered.writingDocument();
+                    rejected.wire().getValueOut().text("failed payload");
+                    Thread.currentThread().interrupt();
+                    try {
+                        assertThrows(InterruptedRuntimeException.class, rejected::close);
+                    } finally {
+                        Thread.interrupted();
+                    }
+                    assertTrue("interrupted close released the owner's lock", queue.writeLock().locked());
+                    DocumentContext next = buffered.writingDocument();
+                    next.wire().getValueOut().text("fresh payload");
+                    return next;
+                }).get(5, TimeUnit.SECONDS);
+            }
+            worker.submit(fresh::close).get(5, TimeUnit.SECONDS);
+        }
+        assertReopened(path, "owner", "fresh payload");
     }
 
     @Test
