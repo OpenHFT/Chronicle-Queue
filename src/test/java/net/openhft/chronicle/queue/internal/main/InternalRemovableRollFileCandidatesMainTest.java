@@ -60,6 +60,8 @@ public class InternalRemovableRollFileCandidatesMainTest extends QueueTestCommon
             time.addAndGet(1_000);
             appender.writeText("second");
         }
+        // The Linux scanner correctly excludes open files. Finish deferred queue closes before
+        // asserting that this offline fixture has removable rolls, even without a release thread.
         BackgroundResourceReleaser.releasePendingResources();
         return dir;
     }
