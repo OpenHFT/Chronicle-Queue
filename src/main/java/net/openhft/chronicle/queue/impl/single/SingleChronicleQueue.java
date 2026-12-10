@@ -94,6 +94,9 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     // Cache misses and close synchronize on the map; cache hits are lock-free.
     @SuppressWarnings("rawtypes")
     private final Map<BytesStore, LongValue> metaStoreMap = new ConcurrentHashMap<>();
+    // Guarded by metaStoreMap. Set when performClose() closes the cache, not when close() starts,
+    // so that a subclass can still write before it calls super.performClose().
+    private boolean metaStoreMapClosed;
     private final StoreSupplier storeSupplier;
     private final long epoch;
     private final boolean isBuffered;
@@ -321,10 +324,11 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     }
 
     /**
-     * Returns the highest last index that has been confirmed to be read by all remote hosts during replication.
-     * If replication is not enabled, returns -1.
+     * Returns the highest index that at least one remote host has acknowledged. With more than
+     * one remote host, other hosts can be behind this index. Returns -1 if no remote host has
+     * acknowledged an index, or if replication is not enabled.
      *
-     * @return the last acknowledged replicated index or -1 if not available
+     * @return the highest index that at least one remote host has acknowledged, or -1
      */
     @Override
     public long lastAcknowledgedIndexReplicated() {
@@ -332,9 +336,10 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     }
 
     /**
-     * Updates the last acknowledged index that has been replicated to all remote hosts.
+     * Records an index that a remote host has acknowledged. The stored value only increases, so a
+     * value lower than the current value is ignored.
      *
-     * @param newValue the new last acknowledged index value
+     * @param newValue an index that a remote host has acknowledged
      */
     @Override
     public void lastAcknowledgedIndexReplicated(long newValue) {
@@ -1058,6 +1063,7 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     @Override
     protected void performClose() {
         synchronized (metaStoreMap) {
+            metaStoreMapClosed = true;
             metaStoreMap.values().forEach(Closeable::closeQuietly);
             metaStoreMap.clear();
         }
@@ -1395,7 +1401,7 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
             LongValue longValue = metaStoreMap.get(keyBytes);
             if (longValue == null) {
                 synchronized (metaStoreMap) {
-                    if (isClosing())
+                    if (metaStoreMapClosed)
                         throw new ClosedIllegalStateException("Queue is closing: " + path);
                     longValue = metaStoreMap.get(keyBytes);
                     if (longValue == null) {
