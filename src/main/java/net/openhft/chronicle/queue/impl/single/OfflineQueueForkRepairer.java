@@ -1,10 +1,11 @@
 /*
- * Copyright 2016-2025 chronicle.software; SPDX-License-Identifier: Apache-2.0
+ * Copyright 2013-2025 chronicle.software; SPDX-License-Identifier: Apache-2.0
  */
 package net.openhft.chronicle.queue.impl.single;
 
 import net.openhft.chronicle.bytes.Bytes;
 import net.openhft.chronicle.core.Jvm;
+import net.openhft.chronicle.core.io.BackgroundResourceReleaser;
 import net.openhft.chronicle.core.io.Closeable;
 import net.openhft.chronicle.core.time.SystemTimeProvider;
 import net.openhft.chronicle.core.values.LongValue;
@@ -337,6 +338,10 @@ public final class OfflineQueueForkRepairer {
                 return action.run();
             } finally {
                 ALLOW_PENDING_REPAIR_OPEN.set(prev);
+                //! A failed or interrupted repair also closes queues asynchronously. Finish those releases before returning
+                //! control to callers that may relocate the offline directory; success-only cleanup misses crash recovery.
+                //! pendingIntentBlocksNormalQueueOpenAndResumesOnRelocatedDirectory covers the exceptional exit.
+                BackgroundResourceReleaser.releasePendingResources();
             }
         } catch (IOException e) {
             throw new UncheckedIOException(e);
@@ -344,6 +349,10 @@ public final class OfflineQueueForkRepairer {
     }
 
     private RepairResult run() {
+        //! Planning closes its queue, but Windows cannot quarantine a file until its deferred unmap completes.
+        //! Waiting for GC or retrying the move leaves repair dependent on background-thread scheduling.
+        //! OfflineQueueForkRepairTest.repeatedRepairUnderDefaultTermZeroAvoidsQuarantineCollisions exercises this boundary.
+        BackgroundResourceReleaser.releasePendingResources();
         final File queueDir = intent.queueDir;
         final File quarantine = resolveQuarantineDir(queueDir, intent.termEpoch, intent.quarantineSubdir);
         final File intentFile = new File(queueDir, INTENT_FILE);
@@ -417,6 +426,9 @@ public final class OfflineQueueForkRepairer {
         }
 
         // COMPLETE: discard staging, keep quarantine for audit, then remove the marker last.
+        //! Closed staging/metadata stores must finish releasing before recursive cleanup or a caller relocates the directory.
+        //! Closing only the Java owners leaves Windows mappings live; the crash/resume and relocated-directory tests cover this.
+        BackgroundResourceReleaser.releasePendingResources();
         deleteRecursively(staging);
         advance(intentFile, Phase.COMPLETE);
         try {
@@ -478,6 +490,9 @@ public final class OfflineQueueForkRepairer {
         }
         // Verify staged content byte-for-byte against the source prefix before the swap is allowed.
         final String stagedName = verifyStaged(queueDir, staging, firstIndex, forkIndex);
+        //! Verification opens both files that the next phase swaps. Close alone schedules their unmaps asynchronously.
+        //! Drain those releases before renaming; repeatedRepairUnderDefaultTermZeroAvoidsQuarantineCollisions fails without it.
+        BackgroundResourceReleaser.releasePendingResources();
         Jvm.startup().on(OfflineQueueForkRepairer.class, "Staged fork cycle " + forkCycle + " with " + copied
                 + " records up to 0x" + Long.toHexString(forkIndex) + " as " + stagedName);
         return stagedName;
