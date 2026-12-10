@@ -136,6 +136,7 @@ public class StoreAppenderTest extends QueueTestCommon {
             time.set(2L * TEST_DAILY.lengthInMillis());
             appender.writeBytes(Bytes.from("cycle-2"));
 
+            // Windows can delete the roll only after its background unmapping has finished.
             BackgroundResourceReleaser.releasePendingResources();
             assertTrue("test precondition: oldest historical roll must be removable", oldestRoll.delete());
             queue.refreshDirectoryListing();
@@ -177,8 +178,8 @@ public class StoreAppenderTest extends QueueTestCommon {
                 advancingWriter.writeBytes(Bytes.from("cycle-1"));
                 publishedFile = advancingWriter.currentFile();
             }
+            // Windows can delete the roll only after its background unmapping has finished.
             BackgroundResourceReleaser.releasePendingResources();
-
             assertTrue("test precondition: published maximum must be removed", publishedFile.delete());
             final long stalledWritePositionBefore = ((StoreAppender) stalledWriter).store.writePosition();
             final Bytes<?> stalledBytes = ((StoreAppender) stalledWriter).wire().bytes();
@@ -427,6 +428,8 @@ public class StoreAppenderTest extends QueueTestCommon {
             assertEquals(1, queue.lastPublishedCycle());
         }
 
+        // This deletion control must await the background unmap before testing missing-roll recovery on Windows.
+        BackgroundResourceReleaser.releasePendingResources();
         assertTrue("test precondition: highest roll must be removed after every handle is closed",
                 highestRoll.delete());
         time.set(0);
