@@ -1,14 +1,16 @@
 /*
- * Copyright 2016-2025 chronicle.software; SPDX-License-Identifier: Apache-2.0
+ * Copyright 2013-2025 chronicle.software; SPDX-License-Identifier: Apache-2.0
  */
 package net.openhft.chronicle.queue.impl.single;
 
 import net.openhft.chronicle.bytes.Bytes;
+import net.openhft.chronicle.core.io.BackgroundResourceReleaser;
 import net.openhft.chronicle.core.time.SetTimeProvider;
 import net.openhft.chronicle.queue.ExcerptAppender;
 import net.openhft.chronicle.queue.ExcerptTailer;
 import net.openhft.chronicle.queue.RollCycles;
 import net.openhft.chronicle.wire.DocumentContext;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -32,6 +34,12 @@ class StrictExactIndexWriteTest {
 
     @TempDir
     Path tmp;
+
+    @AfterEach
+    void releaseMappingsBeforeTemporaryDirectoryCleanup() {
+        // JUnit deletes @TempDir after this callback; closed queues can still have deferred unmaps.
+        BackgroundResourceReleaser.releasePendingResources();
+    }
 
     private static SingleChronicleQueue open(File dir, SetTimeProvider time) {
         return SingleChronicleQueueBuilder.binary(dir).rollCycle(RollCycles.FAST_DAILY).timeProvider(time).build();
