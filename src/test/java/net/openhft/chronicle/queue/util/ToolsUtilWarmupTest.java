@@ -82,11 +82,21 @@ public class ToolsUtilWarmupTest {
                     if (ToolsUtil.class.getName().equals(logger.getName()) && failure != null)
                         warnings.incrementAndGet();
                 });
-                ToolsUtil.warmup();
-                assertEquals(1, warnings.get());
-                ToolsUtil.warmup();
-                assertEquals(1, warnings.get());
+                // Native bootstrap can create the scratch directory on Windows. An existing file
+                // is an unusable parent on every platform and makes the warm-up failure deterministic.
                 Files.createDirectories(scratch);
+                Path blockedParent = scratch.resolve("not-a-directory");
+                Files.write(blockedParent, new byte[]{1});
+                String originalTemp = System.setProperty("java.io.tmpdir", blockedParent.toString());
+                try {
+                    ToolsUtil.warmup();
+                    assertEquals(1, warnings.get());
+                    ToolsUtil.warmup();
+                    assertEquals(1, warnings.get());
+                    assertArrayEquals(new byte[]{1}, Files.readAllBytes(blockedParent));
+                } finally {
+                    System.setProperty("java.io.tmpdir", originalTemp);
+                }
                 assertNoWarmupFiles(scratch);
             } else {
                 Files.createDirectories(scratch);
