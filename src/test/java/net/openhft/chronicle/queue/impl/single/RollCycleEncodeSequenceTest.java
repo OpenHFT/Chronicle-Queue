@@ -5,6 +5,7 @@ package net.openhft.chronicle.queue.impl.single;
 
 import net.openhft.chronicle.bytes.Bytes;
 import net.openhft.chronicle.bytes.ref.BinaryTwoLongReference;
+import net.openhft.chronicle.core.Jvm;
 import net.openhft.chronicle.queue.QueueTestCommon;
 import net.openhft.chronicle.queue.RollCycle;
 import net.openhft.chronicle.wire.Sequence;
@@ -59,6 +60,31 @@ public class RollCycleEncodeSequenceTest extends QueueTestCommon {
         long forWritePosition = 0x8001cc54L;
         long sequence = rollCycleEncodeSequence.getSequence(forWritePosition);
         assertEquals(Sequence.NOT_FOUND_RETRY, sequence);
+    }
+
+    @Test
+    public void wrappedPositionIsRejectedOnlyWithVerificationEnabled() {
+        long captured = 128;
+        longValue.setOrderedValue(captured);
+        rollCycleEncodeSequence.setSequence(1, captured);
+        assertEquals(1, rollCycleEncodeSequence.getSequenceAt(captured));
+
+        long advanced = captured + (1L << 32);
+        longValue.setOrderedValue(advanced);
+        rollCycleEncodeSequence.setSequence(2, advanced);
+        assertEquals(2, rollCycleEncodeSequence.getSequence(captured));
+        long expected = Jvm.getBoolean(RollCycleEncodeSequence.VERIFY_WRITE_POSITION) ? Sequence.NOT_FOUND_RETRY : 2;
+        assertEquals(expected, rollCycleEncodeSequence.getSequenceAt(captured));
+    }
+
+    @Test
+    public void trackerBeforeTheIndexedRecordCannotIdentifyTheTail() {
+        long stale = 128;
+        long tail = stale + (1L << 32);
+        longValue.setOrderedValue(tail);
+        rollCycleEncodeSequence.setSequence(1, stale);
+        assertEquals(1, rollCycleEncodeSequence.getSequence(tail));
+        assertEquals(Sequence.NOT_FOUND, rollCycleEncodeSequence.getSequenceAt(tail, tail - 32, 2));
     }
 
     @Test
