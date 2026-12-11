@@ -40,7 +40,10 @@ import java.io.*;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
+import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.security.SecureRandom;
 import java.text.ParseException;
@@ -2409,7 +2412,7 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
         private CreateStrategy backupCycleFile(int cycle, File cycleFile) {
             File cycleFileDiscard = new File(cycleFile.getParentFile(),
                     String.format("%s-%d%s", cycleFile.getName(), System.currentTimeMillis(), DISCARD_FILE_SUFFIX));
-            boolean success = cycleFile.renameTo(cycleFileDiscard);
+            boolean success = replaceWithEmptyFile(cycleFile, cycleFileDiscard) || cycleFile.renameTo(cycleFileDiscard);
 
             // Back-pressure against renaming same cycle multiple times from single queue
             if (success)
@@ -2419,6 +2422,44 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                     cycleFileDiscard.getAbsolutePath() + ": " + success);
 
             return success ? CreateStrategy.CREATE : CreateStrategy.READ_ONLY;
+        }
+
+        /**
+         * Keeps the old content under {@code cycleFileDiscard} and puts an empty file at {@code cycleFile} in one
+         * atomic move. A rename leaves no file at {@code cycleFile} until the segment is created again, and a
+         * concurrent {@link TableDirectoryListing#refresh} rejects a highest cycle that disappears.
+         *
+         * @return false if the file system does not support a hard link or an atomic replace, for example
+         * Windows while the file is mapped
+         */
+        private boolean replaceWithEmptyFile(File cycleFile, File cycleFileDiscard) {
+            Path discard = cycleFileDiscard.toPath();
+            Path empty = new File(cycleFileDiscard.getPath() + ".tmp").toPath();
+            try {
+                Files.createLink(discard, cycleFile.toPath());
+            } catch (IOException | UnsupportedOperationException e) {
+                Jvm.debug().on(SingleChronicleQueue.class, "Hard link to " + cycleFile + " failed, renaming instead", e);
+                return false;
+            }
+            // The link succeeded, so both names belong to this call and the cleanup deletes no other file.
+            try {
+                Files.createFile(empty);
+                Files.move(empty, cycleFile.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                return true;
+            } catch (IOException e) {
+                Jvm.debug().on(SingleChronicleQueue.class, "Atomic replace of " + cycleFile + " failed, renaming instead", e);
+                deleteIfExists(empty);
+                deleteIfExists(discard);
+                return false;
+            }
+        }
+
+        private void deleteIfExists(Path path) {
+            try {
+                Files.deleteIfExists(path);
+            } catch (IOException e) {
+                Jvm.warn().on(SingleChronicleQueue.class, "Unable to delete " + path, e);
+            }
         }
 
         /**

@@ -24,6 +24,7 @@ import java.io.File;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
@@ -168,6 +169,56 @@ public class StoreTailerTest extends QueueTestCommon {
                 assertEquals("six", tailer.readText());
             } finally {
                 ExecutorServiceUtil.shutdownAndWaitForTermination(ex);
+            }
+        }
+    }
+
+    @Test
+    public void shouldKeepCycleFilePresentWhileReplacingUnacquirableSegment() throws Exception {
+        assumeFalse(OS.isWindows());
+        expectException("Renamed un-acquirable segment file to");
+        File dir = getTmpDir();
+        SetTimeProvider tp = new SetTimeProvider();
+        try (final SingleChronicleQueue queue = createQueue(dir, tp, 500)) {
+            try (final ExcerptAppender appender = queue.createAppender()) {
+                appender.writeText("one");
+                tp.advanceMillis(TimeUnit.DAYS.toMillis(1));
+                appender.writeText("two");
+            }
+
+            final SingleChronicleQueueStore secondCycle = queue.storeForCycle(1, 0, false, null);
+            final File cycleFile = secondCycle.file();
+            final MappedBytes bytes = secondCycle.bytes();
+            bytes.writeInt(0, Wires.NOT_COMPLETE);
+            bytes.releaseLast();
+            queue.closeStore(secondCycle);
+
+            // A directory scan during the replacement must always find the highest cycle file.
+            AtomicBoolean replaced = new AtomicBoolean();
+            ExecutorService ex = Executors.newSingleThreadExecutor();
+            try {
+                Future<Boolean> sawGap = ex.submit(() -> {
+                    while (!replaced.get())
+                        if (!cycleFile.exists())
+                            return true;
+                    return false;
+                });
+                try (final ExcerptAppender appender = queue.createAppender()) {
+                    appender.writeText("three");
+                } finally {
+                    replaced.set(true);
+                }
+                assertFalse("cycle file was absent during the replacement", sawGap.get());
+            } finally {
+                ExecutorServiceUtil.shutdownAndWaitForTermination(ex);
+            }
+
+            String[] discarded = dir.list((d, name) -> name.startsWith(cycleFile.getName())
+                    && name.endsWith(SingleChronicleQueue.DISCARD_FILE_SUFFIX));
+            assertEquals(1, discarded.length);
+            try (final ExcerptTailer tailer = queue.createTailer()) {
+                assertEquals("one", tailer.readText());
+                assertEquals("three", tailer.readText());
             }
         }
     }
