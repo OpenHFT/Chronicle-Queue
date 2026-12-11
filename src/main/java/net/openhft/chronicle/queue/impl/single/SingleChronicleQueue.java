@@ -2437,10 +2437,16 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
             Path empty = new File(cycleFileDiscard.getPath() + ".tmp").toPath();
             try {
                 Files.createLink(discard, cycleFile.toPath());
+            } catch (IOException | UnsupportedOperationException e) {
+                Jvm.debug().on(SingleChronicleQueue.class, "Hard link to " + cycleFile + " failed, renaming instead", e);
+                return false;
+            }
+            // The link succeeded, so both names belong to this call and the cleanup deletes no other file.
+            try {
                 Files.createFile(empty);
                 Files.move(empty, cycleFile.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
                 return true;
-            } catch (IOException | UnsupportedOperationException e) {
+            } catch (IOException e) {
                 Jvm.debug().on(SingleChronicleQueue.class, "Atomic replace of " + cycleFile + " failed, renaming instead", e);
                 deleteIfExists(empty);
                 deleteIfExists(discard);

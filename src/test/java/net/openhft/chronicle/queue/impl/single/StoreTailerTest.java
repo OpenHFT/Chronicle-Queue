@@ -205,8 +205,9 @@ public class StoreTailerTest extends QueueTestCommon {
                 });
                 try (final ExcerptAppender appender = queue.createAppender()) {
                     appender.writeText("three");
+                } finally {
+                    replaced.set(true);
                 }
-                replaced.set(true);
                 assertFalse("cycle file was absent during the replacement", sawGap.get());
             } finally {
                 ExecutorServiceUtil.shutdownAndWaitForTermination(ex);
