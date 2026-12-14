@@ -373,6 +373,9 @@ public class TestDeleteQueueFile extends QueueTestCommon {
     public void deletingRandomRollCyclesChaosTest() throws InterruptedException {
         assumeFalse(OS.isWindows());
         ignoreException("The current cycle seems to have been deleted from under the queue, scanning to find the next remaining cycle");
+        // The deleter deliberately removes interior rolls. HistoricalGapContinuityTest
+        // checks the warning count and index range with a deterministic gap.
+        ignoreException("Skipped historical gap index range [0x");
         final int numberOfCycles = 300;
         final AtomicBoolean running = new AtomicBoolean(true);
         try (QueueWithCycleDetails queueWithCycleDetails = createQueueWithNRollCycles(numberOfCycles, null)) {
