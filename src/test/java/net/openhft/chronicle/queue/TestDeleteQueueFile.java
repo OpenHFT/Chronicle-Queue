@@ -246,6 +246,9 @@ public class TestDeleteQueueFile extends QueueTestCommon {
         // This exercises unlinking actively mapped historical files, which Windows does not support.
         assumeFalse(OS.isWindows());
         ignoreException("The current cycle seems to have been deleted from under the queue, scanning to find the next remaining cycle");
+        // Deleting rolls while a reader catches up can leave a historical gap.
+        // HistoricalGapContinuityTest verifies the warning and its exact range.
+        ignoreException("Skipped historical gap index range [0x");
         final int numberOfCycles = 300;
         final AtomicBoolean running = new AtomicBoolean(true);
         ExecutorService workers = Executors.newFixedThreadPool(3);
