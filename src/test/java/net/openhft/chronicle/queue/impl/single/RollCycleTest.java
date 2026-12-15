@@ -361,11 +361,8 @@ public class RollCycleTest extends QueueTestCommon {
         }
 
         @Override
-        public void onAcquired(int cycle, File file) {
-        }
-
-        @Override
         public void onReleased(int cycle, File file) {
+            // The observer measures progress from documents read, independently of asynchronous release callbacks.
         }
     }
 }

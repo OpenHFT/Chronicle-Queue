@@ -321,10 +321,11 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     }
 
     /**
-     * Returns the highest last index that has been confirmed to be read by all remote hosts during replication.
-     * If replication is not enabled, returns -1.
+     * Returns the highest index that at least one remote host has acknowledged. With more than
+     * one remote host, other hosts can be behind this index. Returns -1 if no remote host has
+     * acknowledged an index, or if replication is not enabled.
      *
-     * @return the last acknowledged replicated index or -1 if not available
+     * @return the highest index that at least one remote host has acknowledged, or -1
      */
     @Override
     public long lastAcknowledgedIndexReplicated() {
@@ -332,9 +333,10 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     }
 
     /**
-     * Updates the last acknowledged index that has been replicated to all remote hosts.
+     * Records an index that a remote host has acknowledged. The stored value only increases, so a
+     * value lower than the current value is ignored.
      *
-     * @param newValue the new last acknowledged index value
+     * @param newValue an index that a remote host has acknowledged
      */
     @Override
     public void lastAcknowledgedIndexReplicated(long newValue) {
@@ -457,8 +459,7 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                 if (commonStore != null)
                     sb.append(commonStore.dump(wireType));
             }
-            //! CycleOverflowTest#maximumUInt31CycleIsNotTreatedAsEmpty requires termination before incrementing the
-            //! highest UInt31 cycle, because int overflow would otherwise restart this loop at Integer.MIN_VALUE.
+            // Incrementing past Integer.MAX_VALUE would wrap back to Integer.MIN_VALUE.
             if (i == max)
                 break;
         }
@@ -1045,8 +1046,6 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
      */
     @Override
     public long firstIndex() {
-        //! CycleOverflowTest#maximumUInt31CycleIsNotTreatedAsEmpty requires internal emptiness to use UNSET_CYCLE
-        //! rather than the public firstCycle() sentinel, because Integer.MAX_VALUE is itself a valid UInt31 cycle.
         final int cycle = firstPublishedCycle();
         if (cycle == UNSET_CYCLE)
             return Long.MAX_VALUE;
@@ -1126,11 +1125,11 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     @Override
     public int firstCycle() {
         final int firstCycle = firstPublishedCycle();
-        //! SingleCQFormatTest#testEmptyDirectory preserves the established public empty-Queue sentinel while the
-        //! internal representation uses UNSET_CYCLE and can distinguish a real Integer.MAX_VALUE cycle.
         return firstCycle == UNSET_CYCLE ? Integer.MAX_VALUE : firstCycle;
     }
 
+    // firstCycle() returns Integer.MAX_VALUE for both an empty queue and a real roll at that cycle.
+    // Use UNSET_CYCLE internally so we can tell the two cases apart.
     int firstPublishedCycle() {
         setFirstAndLastCycle();
         return directoryListing.getMinCreatedCycle();
@@ -1157,8 +1156,6 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     public int lastCycle() {
         setFirstAndLastCycle();
         final int lastCycle = directoryListing.getMaxCreatedCycle();
-        //! SingleCQFormatTest#testEmptyDirectory preserves the established public lastCycle() sentinel even though
-        //! internal consumers and contextCount() use Wire's canonical UNSET_CYCLE value.
         return lastCycle == UNSET_CYCLE ? Integer.MIN_VALUE : lastCycle;
     }
 
@@ -1170,9 +1167,6 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
      * @return the latest UInt31 cycle, or {@link MarshallableOut#UNSET_CYCLE} if none is published
      */
     int lastPublishedCycle() {
-        //! ordinaryAppendUsesPublishedCycleWithoutRefreshingDirectoryListing and
-        //! stalledWriterSeesCyclePublishedByAnotherJvmWithoutRefreshingDirectoryListing fail if
-        //! this delegates to lastCycle(): both require the mapped maximum without a directory refresh.
         return directoryListing.getMaxCreatedCycle();
     }
 

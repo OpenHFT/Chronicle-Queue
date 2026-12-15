@@ -11,6 +11,7 @@ import org.jetbrains.annotations.NotNull;
 import org.junit.Test;
 
 import java.io.File;
+import java.util.Arrays;
 
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
@@ -41,6 +42,7 @@ public class Queue36Test extends QueueTestCommon {
 
     private void checkNoFiles(@NotNull File basePath) {
         String[] fileNames = basePath.list((d, n) -> n.endsWith(SingleChronicleQueue.SUFFIX));
-        assertTrue(fileNames == null || fileNames.length == 0);
+        assertTrue("Expected no queue files, but found " + Arrays.toString(fileNames),
+                fileNames == null || fileNames.length == 0);
     }
 }

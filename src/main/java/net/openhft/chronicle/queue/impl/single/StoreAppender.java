@@ -99,10 +99,6 @@ class StoreAppender extends AbstractCloseable
 
         try {
             int lastExistingCycle = queue.lastCycle();
-            //! CycleOverflowTest#maximumUInt31CycleIsNotTreatedAsEmpty supplies maximum-cycle integration evidence;
-            //! it does not discriminate this constructor's scan alone, since a sole maximum roll has no older roll
-            //! to seal. Retain semantic emptiness here so that valid roll still receives the constructor's normal
-            //! store inspection/reset lifecycle rather than silently bypassing it as an empty Queue.
             int firstCycle = queue.firstPublishedCycle();
             long start = System.nanoTime();
             int scannedCycle = Integer.MIN_VALUE;
@@ -538,14 +534,15 @@ class StoreAppender extends AbstractCloseable
         // we allow the sink process to write metaData
         checkAppendLock(metaData);
         count++;
+        boolean prepared = false;
         try {
-            return prepareAndReturnWriteContext(metaData);
-        //! DocumentAcquisitionFailureTest#acquisitionErrorReleasesLockAndRestoresCount injects before Wire header
-        //! entry without a listener. Error must restore nesting just like RuntimeException or later writes reuse
-        //! a context that never opened; the test does not simulate arbitrary partial Wire mutation.
-        } catch (RuntimeException | Error e) {
-            count--;
-            throw e;
+            StoreAppenderContext writeContext = prepareAndReturnWriteContext(metaData);
+            prepared = true;
+            return writeContext;
+        } finally {
+            // Without a returned context, close() cannot balance the nesting count.
+            if (!prepared)
+                count--;
         }
     }
 
@@ -568,30 +565,24 @@ class StoreAppender extends AbstractCloseable
         if (shouldPrepareDoubleBuffer) {
             prepareDoubleBuffer();
         } else {
+            boolean prepared = false;
             writeLock.lock();
-
             try {
-                //! writingDocumentIgnoresClockRollback and stalledWriterFollowsAnotherWriterToLaterCycle require
-                //! documents to use the same no-backward destination selector as sequential byte writes; retaining
-                //! the former local-clock selection lets the two public append paths choose different generations.
                 moveToCycleForAppend();
 
                 long safeLength = queue.overlapSize();
                 resetPosition();
                 assert !QueueSystemProperties.CHECK_INDEX || checkWritePositionHeaderNumber();
 
-                //! ordinaryWritingDocumentRollsForwardPastSealedCurrentCycle fails if document acquisition bypasses
-                //! the bounded EOF-aware header path. stalledWriterAdvancesOnceFromPublishedSealedCycle additionally
-                //! requires moveToCycleForAppend above to select the published destination before EOF advances once.
+                // If another writer sealed the published cycle, start this document in the next one.
                 openContext(metaData, safeLength, true);
 
                 // Move readPosition to the start of the context. i.e. readRemaining() == 0
                 wire.bytes().readPosition(wire.bytes().writePosition());
-            //! DocumentAcquisitionFailureTest#acquisitionErrorReleasesLockAndRestoresCount also requires the shared
-            //! write lock to be released on Error. Counting cleanup alone leaves every subsequent appender blocked.
-            } catch (RuntimeException | Error e) {
-                writeLock.unlock();
-                throw e;
+                prepared = true;
+            } finally {
+                if (!prepared)
+                    writeLock.unlock();
             }
         }
 
@@ -689,8 +680,6 @@ class StoreAppender extends AbstractCloseable
     }
 
     private void setWireIfNull(final int cycle, WireStoreSupplier.CreateStrategy createStrategy) {
-        //! unusedAppenderDoesNotCreateDeletedPublishedMaximum requires a caller-selected acquisition strategy: the
-        //! unconditional CREATE here would recreate an absent generation already published in Queue metadata.
         normaliseEOFs0(cycle);
 
         setCycle2(cycle, createStrategy);
@@ -703,31 +692,20 @@ class StoreAppender extends AbstractCloseable
      * writer. Time-provider rollback must not move an appender back into a historical roll.
      */
     private void moveToCycleForAppend() {
-        //! deletingOldestHistoricalRollPreservesPublishedMaximum and
-        //! deletingWholeQueueOfflineAllowsClockSelectedInitialCycle distinguish a retained Queue with a published
-        //! high-water mark from a genuinely new Queue. The shared maximum therefore remains the ordinary-write floor
-        //! while metadata exists; only a newer target may be created.
         final int publishedCycle = queue.lastPublishedCycle();
         final boolean hasPublishedCycle = publishedCycle != UNSET_CYCLE;
-        // Supported retention keeps the published maximum; taking it with time prevents clock
-        // rollback while still allowing a writer to advance normally.
+        // Another writer may have rolled to a later cycle while this appender was idle.
         final int targetCycle = hasPublishedCycle ? Math.max(queue.cycle(), publishedCycle) : queue.cycle();
         final boolean publishedCycleMustExist = hasPublishedCycle && targetCycle == publishedCycle;
         if (wire == null) {
-            //! incompletePublishedCycleIsReinitialised, stalledAppenderReinitialisesIncompletePublishedCycle and StoreTailerTest's
-            //! shouldHaltAtPartiallyInitialisedRollCycle require REINITIALIZE_EXISTING rather than READ_ONLY:
-            //! it still refuses an absent pathname, but preserves Queue's established recovery of an existing
-            //! generation whose first header never completed.
+            // We can repair an incomplete header, but recreating a missing roll would hide data loss.
             setWireIfNull(targetCycle, publishedCycleMustExist
                     ? WireStoreSupplier.CreateStrategy.REINITIALIZE_EXISTING
                     : WireStoreSupplier.CreateStrategy.CREATE);
             return;
         }
 
-        //! steadyStateAppenderAndTailerReusePublishedCycleStore requires the strict-forward guard: same-cycle writes
-        //! must reuse the acquired store rather than repeat store-pool and filesystem work for every document. A
-        //! missing published destination is therefore checked when an appender opens or transitions, not by adding
-        //! a pathname check to each append on an already-current mapped store.
+        // Staying in the same cycle needs no filesystem lookup.
         if (cycle < targetCycle) {
             if (publishedCycleMustExist)
                 requirePublishedCycle(publishedCycle);
@@ -736,20 +714,14 @@ class StoreAppender extends AbstractCloseable
     }
 
     private void requirePublishedCycle(int publishedCycle) {
-        //! stalledAppenderDoesNotRecreateDeletedPublishedMaximum requires a known-missing destination to fail before
-        //! rollCycleTo seals the appender's current store, so the transition needs this separate preflight.
-        //! stalledAppenderReinitialisesIncompletePublishedCycle mutation-fails if that probe merely reads the
-        //! published generation: an interrupted first header is recoverable, while REINITIALIZE_EXISTING still
-        //! returns null instead of creating a genuinely absent pathname.
+        // Check that the destination can be opened before sealing the current roll.
         final SingleChronicleQueueStore ignored = queue.pool.acquire(
                 publishedCycle, WireStoreSupplier.CreateStrategy.REINITIALIZE_EXISTING, null);
         try {
             if (ignored == null)
                 throw missingPublishedCycle(publishedCycle);
         } finally {
-            //! AppenderInspectionLifecycleTest#publishedCycleProbePairsStoreFileEvents counts a real stalled-writer
-            //! transition. Direct close releases the mapping but omits the pool's matching onReleased event, so
-            //! retention listeners would permanently count this temporary inspection as an acquired store.
+            // Closing through the pool also notifies the file listener that we released the store.
             if (ignored != null)
                 queue.pool.closeStore(ignored);
         }
@@ -789,11 +761,7 @@ class StoreAppender extends AbstractCloseable
     }
 
     private void advanceOrdinaryAppendCycle() {
-        //! eofAdvanceRejectsCycleOverflowBeforeMutation requires overflow rejection before roll creation or
-        //! publication. The source already reported END_OF_DATA, so rollCycleTo suppresses its ordinary reseal;
-        //! the flag is a defensive format invariant rather than an independently discriminated branch.
-        // Reject overflow before creating or publishing a roll. The triggering EOF already seals
-        // the source generation, so this transition must not write a second seal there.
+        // Check for overflow before creating a roll. The EOF already seals the current cycle.
         if (cycle == Integer.MAX_VALUE)
             throw new IllegalStateException("Cannot advance ordinary append beyond cycle " + cycle);
         rollCycleTo(cycle + 1, true);
@@ -804,24 +772,16 @@ class StoreAppender extends AbstractCloseable
      * indicates inconsistent state and is propagated. Exact-index writes do not use this path.
      */
     private long writeHeaderForOrdinaryAppend(final long safeLength) {
-        //! ordinaryWritingDocumentRollsForwardPastSealedCurrentCycle and
-        //! sequentialWriteBytesRollsForwardPastSealedCurrentCycle require the same single retry for both ordinary
-        //! entry points. They establish an observed END_OF_DATA boundary, not crash durability.
         try {
             return writeHeader(safeLength);
         } catch (WriteAfterEOFException ignored) {
-            //! Current Wire clears insideHeader before throwing, so tests against that dependency cannot discriminate
-            //! this compatibility call. Older binary-compatible Wire versions leave the transient state set; clearing
-            //! it before cycle selection prevents a subsequent rollover failure from stranding this appender. Remove
-            //! the fallback when the minimum Wire version guarantees its own cleanup.
-            // Clear transient acquisition state without altering the durable EOF before selecting the next roll.
+            // Older Wire versions can leave the header open on EOF. Clear that state before rollover can fail.
             ((InternalWire) wire).forceNotInsideHeader();
             advanceOrdinaryAppendCycle();
             try {
                 return writeHeader(safeLength);
             } catch (WriteAfterEOFException secondEOF) {
-                //! secondConsecutiveEofIsPropagated fails if the retry becomes a loop and verifies that cleanup
-                //! leaves the appender reusable after the second observed seal is propagated.
+                // Leave the appender reusable, but let the caller handle a second sealed cycle.
                 ((InternalWire) wire).forceNotInsideHeader();
                 throw secondEOF;
             }
@@ -839,9 +799,6 @@ class StoreAppender extends AbstractCloseable
      */
     private void openContext(final boolean metaData, final long safeLength, final boolean rollAtEndOfData) {
         assert wire != null;
-        //! Exact-index recovery must remain strict while ordinary documents may cross one EOF. Keeping the policy as
-        //! an explicit argument prevents writeBytesInternal() from accidentally inheriting the ordinary retry when
-        //! the two paths share context construction.
         this.positionOfHeader = rollAtEndOfData
                 ? writeHeaderForOrdinaryAppend(safeLength)
                 : writeHeader(safeLength);
@@ -856,7 +813,8 @@ class StoreAppender extends AbstractCloseable
      * Checks if the current header number matches the expected sequence in the queue.
      * Throws an {@link AssertionError} if there is a mismatch.
      *
-     * @return true if the header number is valid, false otherwise
+     * @return always {@code true} on normal completion, so this method can be used in an {@code assert} statement
+     * @throws AssertionError if the header sequence does not match the sequence at the current header position
      */
     boolean checkWritePositionHeaderNumber() {
         if (wire == null || wire.headerNumber() == Long.MIN_VALUE) return true;
@@ -877,7 +835,8 @@ class StoreAppender extends AbstractCloseable
                 throw new AssertionError(message);
             }
         } catch (Exception e) {
-            // TODO FIX
+            // TODO: Verify caller cleanup on AssertionError or rethrown checked exceptions;
+            //  current handlers may leave writeLock held and count incremented.
             Jvm.warn().on(getClass(), e);
             throw Jvm.rethrow(e);
         }
@@ -906,12 +865,8 @@ class StoreAppender extends AbstractCloseable
         checkAppendLock();
         writeLock.lock();
         try {
-            //! sequentialWriteBytesIgnoresClockRollback fails if this entry point retains the former clock-only
-            //! selection: bytes would move backwards while writingDocument() follows the shared published maximum.
             moveToCycleForAppend();
-            //! sequentialWriteBytesRollsForwardPastSealedCurrentCycle proves sequential byte appends need the same
-            //! bounded EOF transition as ordinary document writes; calling writeHeader() directly leaves this path
-            //! behind the seal.
+            // Sequential byte writes follow the same one-roll limit as ordinary documents.
             this.positionOfHeader = writeHeaderForOrdinaryAppend((int) queue.overlapSize());
 
             assert isInsideHeader(wire);
@@ -1012,9 +967,7 @@ class StoreAppender extends AbstractCloseable
         try {
             int safeLength = (int) queue.overlapSize();
             assert count == 0 : "count=" + count;
-            //! InternalAppenderWriteBytesTest#cannotAppendToPreviousCycle requires an exact-index write to surface
-            //! EOF from its named physical destination. Passing false keeps the ordinary one-roll retry out of this
-            //! strict path; rolling forward would report success at an index the caller did not request.
+            // Rolling forward would write at a different index from the one the caller requested.
             openContext(metadata, safeLength, false);
 
             try {
@@ -1131,11 +1084,7 @@ class StoreAppender extends AbstractCloseable
             store.writeEOF(wire, timeoutMS());
         }
 
-        //! stalledWriterSeesCyclePublishedByAnotherJvmWithoutRefreshingDirectoryListing fails if rollover calls
-        //! lastCycle(): a directory refresh can replace the cooperating writer's destination with an unrelated
-        //! unreported filename and adds filesystem I/O to the append path. testCountExcerptsWhenTheCycleIsRolled,
-        //! testRollCycle and testRead2 pin the corresponding publication and modification-count effects of using the
-        //! mapped maximum here.
+        // A directory scan here could pick up a roll that another writer has yet to publish.
         int lastPublishedCycle = queue.lastPublishedCycle();
 
         // If we're behind the target cycle, roll forward to the last existing cycle first
@@ -1147,9 +1096,7 @@ class StoreAppender extends AbstractCloseable
                 throw missingPublishedCycle(lastPublishedCycle);
             rollCycleTo(cycle);
         } else {
-            //! stalledAppenderDoesNotRecreateDeletedPublishedMaximum requires an equality transition to open the
-            //! published target without CREATE; otherwise a removed generation is silently replaced after the
-            //! source store has been sealed.
+            // The published roll could have disappeared since we checked it.
             setCycle2(cycle, existingOnly
                     ? WireStoreSupplier.CreateStrategy.READ_ONLY
                     : WireStoreSupplier.CreateStrategy.CREATE);
@@ -1409,9 +1356,7 @@ class StoreAppender extends AbstractCloseable
         public void close(boolean unlock) {
             if (!closePreconditionsAreSatisfied()) return;
 
-            //! BufferedDocumentOwnershipTest#bufferedRollbackDoesNotUnlockAnotherAppender fails if private-buffer
-            //! rollback releases the PID-owned lock held by another appender. A buffered context owns no mapped
-            //! write lock; its eventual writeBytes call acquires/releases its own lock, including on failure.
+            // A private buffer owns no mapped lock; writeBytes acquires its own when flushing.
             unlock &= !buffered;
             try {
                 handleInterrupts();
@@ -1433,10 +1378,8 @@ class StoreAppender extends AbstractCloseable
             } catch (StreamCorruptedException | UnrecoverableTimeoutException e) {
                 throw new IllegalStateException(e);
             } finally {
-                //! BufferedDocumentOwnershipTest#failedBufferedFlushDoesNotLeakPayloadIntoNextDocument rejects a
-                //! flush before copying, then reuses the buffer. Clear even on failure: success-only clearing makes
-                //! the next document publish payload from the rejected operation. Cleanup still runs if clear fails.
                 try {
+                    // A failed flush must not leave rejected payload in the next document.
                     if (buffered && wire != null)
                         wire.clear();
                 } finally {
