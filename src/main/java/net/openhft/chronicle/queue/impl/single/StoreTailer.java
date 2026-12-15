@@ -29,8 +29,9 @@ import java.io.EOFException;
 import java.io.File;
 import java.io.IOException;
 import java.io.StreamCorruptedException;
-import java.nio.file.Files;
-import java.nio.file.LinkOption;
+import java.io.IOException;
+import java.nio.file.AccessMode;
+import java.nio.file.Path;
 import java.text.ParseException;
 import java.util.concurrent.TimeUnit;
 
@@ -50,15 +51,24 @@ import static net.openhft.chronicle.wire.Wires.isEndOfFile;
  */
 class StoreTailer extends AbstractCloseable
         implements ExcerptTailer, SourceContext, ExcerptContext {
-    private static final LinkOption[] FOLLOW_LINKS = new LinkOption[0];
+    private static final AccessMode[] EXISTENCE_ONLY = new AccessMode[0];
     static final int INDEXING_LINEAR_SCAN_THRESHOLD = 70;
     static final ScopedResourcePool<StringBuilder> SBP = StringBuilderPool.createThreadLocal(1);
     static final EOFException EOF_EXCEPTION = new EOFException();
 
     private static boolean rollFileExists(File file) {
-        // Unix File.exists() extracts a new filename on every rewind on JDK 11.
-        // Reuse the cached Path and empty options while still checking for deletion.
-        return OS.isWindows() ? file.exists() : Files.exists(file.toPath(), FOLLOW_LINKS);
+        if (OS.isWindows())
+            return file.exists();
+
+        // Files.exists creates an empty AccessMode array per call on Unix JDK 8.
+        // Reuse the default follow-links check without caching the result across rewinds.
+        Path path = file.toPath();
+        try {
+            path.getFileSystem().provider().checkAccess(path, EXISTENCE_ONLY);
+            return true;
+        } catch (IOException missingOrInaccessible) {
+            return false;
+        }
     }
 
     @NotNull
