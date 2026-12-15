@@ -9,6 +9,7 @@ import net.openhft.chronicle.bytes.MappedBytes;
 import net.openhft.chronicle.bytes.MappedBytesStore;
 import net.openhft.chronicle.bytes.util.DecoratedBufferUnderflowException;
 import net.openhft.chronicle.core.Jvm;
+import net.openhft.chronicle.core.OS;
 import net.openhft.chronicle.core.annotation.PackageLocal;
 import net.openhft.chronicle.core.io.AbstractCloseable;
 import net.openhft.chronicle.core.io.Closeable;
@@ -25,11 +26,14 @@ import org.jetbrains.annotations.Nullable;
 import java.io.EOFException;
 import java.io.File;
 import java.io.StreamCorruptedException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.text.ParseException;
 
 import static net.openhft.chronicle.queue.TailerDirection.*;
 import static net.openhft.chronicle.queue.TailerState.*;
 import static net.openhft.chronicle.queue.impl.single.ScanResult.*;
+import static net.openhft.chronicle.queue.impl.single.DirectoryListing.UNSET_CYCLE;
 import static net.openhft.chronicle.wire.NoDocumentContext.INSTANCE;
 import static net.openhft.chronicle.wire.Wires.isEndOfFile;
 
@@ -42,9 +46,17 @@ import static net.openhft.chronicle.wire.Wires.isEndOfFile;
  */
 class StoreTailer extends AbstractCloseable
         implements ExcerptTailer, SourceContext, ExcerptContext {
+    private static final LinkOption[] FOLLOW_LINKS = new LinkOption[0];
     static final int INDEXING_LINEAR_SCAN_THRESHOLD = 70;
     static final ScopedResourcePool<StringBuilder> SBP = StringBuilderPool.createThreadLocal(1);
     static final EOFException EOF_EXCEPTION = new EOFException();
+
+    private static boolean rollFileExists(File file) {
+        // Unix File.exists() extracts a new filename on every rewind on JDK 11.
+        // Reuse the cached Path and empty options while still checking for deletion.
+        return OS.isWindows() ? file.exists() : Files.exists(file.toPath(), FOLLOW_LINKS);
+    }
+
     @NotNull
     private final SingleChronicleQueue queue;
     private final WireStorePool storePool;
@@ -938,10 +950,15 @@ class StoreTailer extends AbstractCloseable
      * @return The current tailer instance.
      */
     private ExcerptTailer doToStart() {
+        return doToStart(queue.firstPublishedCycle());
+    }
+
+    private ExcerptTailer doToStart(final int firstCycle) {
         assert direction != BACKWARD;
-        final int firstCycle = queue.firstCycle();
-        if (firstCycle == Integer.MAX_VALUE) {
-            state = UNINITIALISED;
+        //! CycleOverflowTest#maximumUInt31CycleIsNotTreatedAsEmpty requires the semantic first-cycle value here: the
+        //! public Integer.MAX_VALUE empty sentinel collides with the highest valid UInt31 cycle.
+        if (firstCycle == UNSET_CYCLE) {
+            resetToEmptyQueue();
             return this;
         }
         if (firstCycle != this.cycle) {
@@ -949,8 +966,14 @@ class StoreTailer extends AbstractCloseable
             final boolean found = cycle(firstCycle);
             if (found)
                 state = FOUND_IN_CYCLE;
-            else if (store != null)
+            else if (store != null || !queueHasRollFiles())
                 throw new MissingStoreFileException("Missing first store file cycle=" + firstCycle);
+        } else if (store != null && !rollFileExists(store.file())) {
+            // The tailer is already positioned on this cycle, so the block above short-circuits,
+            // but the store file backing it has been deleted from under us and the cached directory
+            // listing still reports it as the first cycle. Signal the caller (toStart) to refresh the
+            // directory listing and re-resolve the target. See https://github.com/OpenHFT/Chronicle-Queue/issues/1151
+            throw new MissingStoreFileException("First store file deleted cycle=" + firstCycle);
         }
         index(queue.rollCycle().toIndex(cycle, 0));
 
@@ -976,7 +999,16 @@ class StoreTailer extends AbstractCloseable
         try {
             return doToStart();
         } catch (MissingStoreFileException e) {
+            //! A read-only table listing cannot publish a refreshed minimum after historical deletion.
+            //! Resolve one filesystem snapshot and attempt that boundary once, without writing metadata.
+            //! ReadOnlyToStartAfterDeletionTest covers missing historical rolls, lookup bounds and byte preservation.
+            if (queue.isReadOnly())
+                return doToStart(queue.firstCycleInDirectory());
             queue.refreshDirectoryListing();
+            if (!queueHasRollFiles()) {
+                resetToEmptyQueue();
+                return this;
+            }
             return doToStart();
         }
     }
@@ -1175,6 +1207,10 @@ class StoreTailer extends AbstractCloseable
             return optimizedToEnd();
         } catch (MissingStoreFileException e) {
             queue.refreshDirectoryListing();
+            if (!queueHasRollFiles()) {
+                resetToEmptyQueue();
+                return this;
+            }
             return originalToEnd();
         }
     }
@@ -1238,8 +1274,7 @@ class StoreTailer extends AbstractCloseable
         final int lastCycle = queue.lastCycle();
         try {
             if (lastCycle == Integer.MIN_VALUE) {
-                if (state() == TailerState.CYCLE_NOT_FOUND)
-                    state = UNINITIALISED;
+                resetToEmptyQueue();
                 return this;
             }
 
@@ -1247,6 +1282,15 @@ class StoreTailer extends AbstractCloseable
                     lastCycle, queue.epoch(), false, this.store);
             if (wireStore == null)
                 throw new MissingStoreFileException("Store not found for cycle " + Long.toHexString(lastCycle) + ". Probably the files were removed? queue=" + queue.fileAbsolutePath());
+            if (!rollFileExists(wireStore.file())) {
+                // The directory listing still reports this as the last cycle, but its backing file has
+                // been deleted from under us (the store may still be memory-mapped). Signal the caller
+                // (callOptimizedToEnd) to refresh the directory listing and re-resolve via originalToEnd.
+                // See https://github.com/OpenHFT/Chronicle-Queue/issues/1151
+                if (wireStore != this.store)
+                    storePool.closeStore(wireStore);
+                throw new MissingStoreFileException("Last store file deleted cycle=" + Long.toHexString(lastCycle) + " queue=" + queue.fileAbsolutePath());
+            }
             this.setCycle(lastCycle);
 
             if (this.store != wireStore) {
@@ -1295,8 +1339,7 @@ class StoreTailer extends AbstractCloseable
         long index = approximateLastIndex;
 
         if (index == Long.MIN_VALUE) {
-            if (state() == TailerState.CYCLE_NOT_FOUND)
-                state = UNINITIALISED;
+            resetToEmptyQueue();
             return this;
         }
         ScanResult scanResult = moveToIndexResult(index);
@@ -1560,6 +1603,29 @@ class StoreTailer extends AbstractCloseable
         state = UNINITIALISED;
     }
 
+    private void resetToEmptyQueue() {
+        context.wire(null);
+        final Wire indexWire = wireForIndex;
+        if (indexWire != null)
+            indexWire.bytes().release(INIT);
+        wireForIndex = null;
+        releaseStore();
+        setCycle(Integer.MIN_VALUE);
+        // Match the public empty-queue index; Long.MIN_VALUE is an internal lookup sentinel.
+        index0(0);
+        lastReadIndex = 0;
+        indexAtCreation = Long.MIN_VALUE;
+        readingDocumentFound = false;
+        moveToState.reset();
+        state = UNINITIALISED;
+    }
+
+    private boolean queueHasRollFiles() {
+        final String[] rollFiles = queue.file().list(
+                (directory, name) -> name.endsWith(SingleChronicleQueue.SUFFIX));
+        return rollFiles == null || rollFiles.length > 0;
+    }
+
     /**
      * Enables or disables reading after replica acknowledgment.
      *
@@ -1812,6 +1878,13 @@ class StoreTailer extends AbstractCloseable
         @Override
         public int sourceId() {
             return StoreTailer.this.sourceId();
+        }
+
+        @Override
+        public int contextCount() {
+            //! ContextListenerCoreTest#tailerDocumentsExposeTheirActualCycle distinguishes an
+            //! unavailable context from the cycle of the document currently exposed to the reader.
+            return isPresent() ? queue.rollCycle().toCycle(index()) : -1;
         }
 
         /**
