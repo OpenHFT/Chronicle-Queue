@@ -401,6 +401,39 @@
 
     <profiles>
         <profile>
+            <id>pr-compatibility-checker</id>
+            <activation>
+                <property>
+                    <name>chronicle.pr.compatibility</name>
+                </property>
+            </activation>
+            <!-- //! Released plugin 1.0.13 can lose javap to SIGPIPE when inherited JVM heap options
+                 print a startup banner. Select the qualified repair for this run, retaining the
+                 existing check execution and thresholds. Real-checker compatible/incompatible controls
+                 and a Queue verify run discriminate delivery; the inactive effective model is unchanged. -->
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>net.openhft</groupId>
+                        <artifactId>binary-compatibility-enforcer-plugin</artifactId>
+                        <version>${chronicle.pr.compatibility}</version>
+                    </plugin>
+                </plugins>
+            </build>
+            <pluginRepositories>
+                <pluginRepository>
+                    <id>chronicle-enterprise-snapshots</id>
+                    <url>https://nexus.chronicle.software/content/repositories/snapshots</url>
+                    <releases>
+                        <enabled>false</enabled>
+                    </releases>
+                    <snapshots>
+                        <enabled>true</enabled>
+                    </snapshots>
+                </pluginRepository>
+            </pluginRepositories>
+        </profile>
+        <profile>
             <id>sonar</id>
             <build>
                 <plugins>
