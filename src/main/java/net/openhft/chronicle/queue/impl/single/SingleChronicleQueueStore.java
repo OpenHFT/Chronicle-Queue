@@ -391,8 +391,8 @@ public class SingleChronicleQueueStore extends AbstractCloseable implements Wire
         throwExceptionIfClosedInSetter();
         //! A positioned appender already has an index view. Asking its public accessor here bypasses
         //! the internal path used by #1746 and rejects writes through a context listener's supplied writer.
-        //! ContextListenerCoreTest#writesContextBeforeDataAndAllowsRetainingWriter fails in that combination;
-        //! WrappedSequenceLookupTest still covers the separate unpositioned-tailer fallback below.
+        //! The writesContextBeforeDataAndAllowsRetainingWriter case in ContextListenerCoreTest fails in that combination.
+        //! WrappedSequenceLookupTest covers the separate unpositioned-tailer fallback below.
         if (!sequence.verifyWritePosition || ec instanceof StoreAppender || ec.wireForIndex() != null)
             return indexing.lastSequenceNumber(ec);
 

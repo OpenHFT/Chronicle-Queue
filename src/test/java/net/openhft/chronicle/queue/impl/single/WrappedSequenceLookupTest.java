@@ -35,7 +35,7 @@ class WrappedSequenceLookupTest extends QueueTestCommon {
     private SingleChronicleQueue queue;
     private StoreAppender appender;
     private StoreTailer tailer;
-    private final String previous = System.getProperty(RollCycleEncodeSequence.VERIFY_WRITE_POSITION);
+    private final String previousSetting = System.getProperty(RollCycleEncodeSequence.VERIFY_WRITE_POSITION);
 
     @AfterEach
     void closeQueue() {
@@ -44,7 +44,7 @@ class WrappedSequenceLookupTest extends QueueTestCommon {
             // JUnit deletes the owned directory next; finish deferred unmapping first on Windows.
             BackgroundResourceReleaser.releasePendingResources();
         } finally {
-            setVerification(previous);
+            setVerification(previousSetting);
         }
     }
 
