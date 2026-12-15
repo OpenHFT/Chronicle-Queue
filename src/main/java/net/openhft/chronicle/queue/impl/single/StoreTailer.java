@@ -65,6 +65,7 @@ class StoreTailer extends AbstractCloseable
     private long indexAtCreation = Long.MIN_VALUE;
     private boolean readingDocumentFound = false;
     private boolean striding = false;
+    final DocumentOwnership ownership;
 
     /**
      * Constructs a StoreTailer to read from the provided queue with the given store pool.
@@ -87,6 +88,7 @@ class StoreTailer extends AbstractCloseable
         boolean error = true;
         try {
             this.queue = queue;
+            this.ownership = new DocumentOwnership(queue, this);
             this.storePool = storePool;
             this.indexUpdater = indexUpdater;
             this.setCycle(Integer.MIN_VALUE);
@@ -162,11 +164,12 @@ class StoreTailer extends AbstractCloseable
         return readingDocument(false);
     }
 
-    /**
-     * Closes the tailer and releases resources like the index updater and wire.
-     */
     @Override
     protected void performClose() {
+        ownership.close(this::releaseResources);
+    }
+
+    private void releaseResources() {
         Closeable.closeQuietly(indexUpdater);
         // the wire ref count will be released here by setting it to null
         context.wire(null);
@@ -255,6 +258,9 @@ class StoreTailer extends AbstractCloseable
      */
     DocumentContext readingDocument0(final boolean includeMetaData) {
         throwExceptionIfClosed();
+        // Claim the document before touching the wire, including on empty polls.
+        ownership.begin();
+        boolean keepOperationOpen = false;
 
         try {
             boolean next = false;
@@ -278,6 +284,7 @@ class StoreTailer extends AbstractCloseable
                 context.setStart(bytes.readPosition() - 4);
                 readingDocumentFound = true;
                 this.lastReadIndex = this.index();
+                keepOperationOpen = true;
                 return context;
             }
 
@@ -291,6 +298,10 @@ class StoreTailer extends AbstractCloseable
             // read-only tailer view is fixed, a writer could continue past the end of the view
             // at the point this tailer was created. Log a warning and return no document.
             readingDocumentDBUE(e);
+        } finally {
+            if (!keepOperationOpen) {
+                ownership.end();
+            }
         }
         return INSTANCE;
     }
@@ -1819,13 +1830,17 @@ class StoreTailer extends AbstractCloseable
          */
         @Override
         public void close() {
-            if (rollbackIfNeeded())
-                return;
+            try {
+                if (rollbackIfNeeded())
+                    return;
 
-            if (isPresent() && !isMetaData())
-                incrementIndex();
+                if (isPresent() && !isMetaData())
+                    incrementIndex();
 
-            super.close();
+                super.close();
+            } finally {
+                ownership.end();
+            }
         }
 
         /**

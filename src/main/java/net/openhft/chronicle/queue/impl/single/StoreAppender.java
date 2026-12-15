@@ -76,6 +76,7 @@ class StoreAppender extends AbstractCloseable
     private MicroToucher microtoucher = null;
     private Wire bufferWire = null;
     private int count = 0;
+    final DocumentOwnership ownership;
 
     /**
      * Constructor for StoreAppender. Initializes the appender by finding the first open cycle
@@ -89,6 +90,7 @@ class StoreAppender extends AbstractCloseable
                   @NotNull final WireStorePool storePool,
                   final boolean checkInterrupts) {
         this.queue = queue;
+        this.ownership = new DocumentOwnership(queue, this);
         this.storePool = storePool;
         this.checkInterrupts = checkInterrupts;
         this.writeLock = queue.writeLock();
@@ -238,11 +240,12 @@ class StoreAppender extends AbstractCloseable
         }
     }
 
-    /**
-     * Handles the cleanup when the appender is closed, releasing resources and closing the store.
-     */
     @Override
     protected void performClose() {
+        ownership.close(this::releaseResources);
+    }
+
+    private void releaseResources() {
         releaseBytesFor(wireForIndex);
         releaseBytesFor(wire);
         releaseBytesFor(bufferWire);
@@ -529,15 +532,29 @@ class StoreAppender extends AbstractCloseable
     @Override
     // throws UnrecoverableTimeoutException
     public DocumentContext writingDocument(final boolean metaData) {
-        throwExceptionIfClosed();
+        final Thread current = Thread.currentThread();
+        final boolean nestedByActiveOwner = count > 0 && ownership.ownedBy(current);
+        if (!nestedByActiveOwner) {
+            throwExceptionIfClosed();
+            if (isClosing() || queue.isCloseInitiated()) {
+                throw new ClosedIllegalStateException(getClass().getName() + " closing for " + current.getName(), closedHere);
+            }
+        }
         // we allow the sink process to write metaData
         checkAppendLock(metaData);
+        final boolean outer = !nestedByActiveOwner && count == 0;
+        if (outer) {
+            ownership.begin();
+        }
         count++;
         try {
             return prepareAndReturnWriteContext(metaData);
-        } catch (RuntimeException e) {
+        } catch (Throwable t) {
             count--;
-            throw e;
+            if (outer) {
+                ownership.end();
+            }
+            throw Jvm.rethrow(t);
         }
     }
 
@@ -779,6 +796,18 @@ class StoreAppender extends AbstractCloseable
     @Override
     public void writeBytes(@NotNull final BytesStore<?, ?> bytes) {
         throwExceptionIfClosed();
+        if (isClosing() || queue.isCloseInitiated()) {
+            throw new ClosedIllegalStateException(getClass().getName() + " closing for " + Thread.currentThread().getName(), closedHere);
+        }
+        ownership.begin();
+        try {
+            writeBytesWithLock(bytes);
+        } finally {
+            ownership.end();
+        }
+    }
+
+    private void writeBytesWithLock(@NotNull final BytesStore<?, ?> bytes) {
         checkAppendLock();
         writeLock.lock();
         try {
@@ -828,12 +857,20 @@ class StoreAppender extends AbstractCloseable
     @Override
     public void writeBytes(final long index, @NotNull final BytesStore<?, ?> bytes) {
         throwExceptionIfClosed();
+        if (isClosing() || queue.isCloseInitiated()) {
+            throw new ClosedIllegalStateException(getClass().getName() + " closing for " + Thread.currentThread().getName(), closedHere);
+        }
         checkAppendLock();
-        writeLock.lock();
+        ownership.begin();
         try {
-            writeBytesInternal(index, bytes);
+            writeLock.lock();
+            try {
+                writeBytesInternal(index, bytes);
+            } finally {
+                writeLock.unlock();
+            }
         } finally {
-            writeLock.unlock();
+            ownership.end();
         }
     }
 
@@ -1263,7 +1300,8 @@ class StoreAppender extends AbstractCloseable
         public void close(boolean unlock) {
             if (!closePreconditionsAreSatisfied()) return;
 
-            // A private buffer owns no mapped lock; writeBytes acquires its own when flushing.
+            // A private buffer acquires the mapped lock only for the flush.
+            final boolean outerDocument = unlock;
             unlock &= !buffered;
             try {
                 handleInterrupts();
@@ -1273,7 +1311,7 @@ class StoreAppender extends AbstractCloseable
                     updateHeaderAndIndex();
                 } else if (wire != null) {
                     if (buffered) {
-                        writeBytes(wire.bytes());
+                        writeBytesWithLock(wire.bytes());
                     } else {
                         writeBytesInternal(wire.bytes(), metaData);
                         wire = StoreAppender.this.wire;
@@ -1290,7 +1328,13 @@ class StoreAppender extends AbstractCloseable
                     if (buffered && wire != null)
                         wire.clear();
                 } finally {
-                    closeCleanup(unlock);
+                    try {
+                        closeCleanup(unlock);
+                    } finally {
+                        // An indexed write releases ownership only after dropping its outer write lock.
+                        if (outerDocument)
+                            ownership.end();
+                    }
                 }
             }
         }

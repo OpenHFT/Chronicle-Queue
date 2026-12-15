@@ -110,6 +110,11 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     @NotNull
     private final BiFunction<RollingChronicleQueue, Wire, SingleChronicleQueueStore> storeFactory;
     private final Set<Closeable> closers = Collections.newSetFromMap(new IdentityHashMap<>());
+    private final Object closeDrainLock = new Object();
+    private volatile boolean closeInitiated;
+    private volatile boolean queueTeardownStarted;
+    // Guarded by closeDrainLock until the last outstanding document closes.
+    private Thread deferredCloser;
     private final boolean readOnly;
     @NotNull
     private final CycleCalculator cycleCalculator;
@@ -953,41 +958,114 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
      * @param key the Closeable to add to the close listeners
      */
     public <T> void addCloseListener(Closeable key) {
+        boolean closeImmediately = false;
         synchronized (closers) {
-            if (!closers.isEmpty())
-                closers.removeIf(Closeable::isClosed);
-            closers.add(key);
+            if (queueTeardownStarted) {
+                closeImmediately = true;
+            } else {
+                if (!closers.isEmpty())
+                    closers.removeIf(SingleChronicleQueue::canPruneCloser);
+                closers.add(key);
+            }
         }
+        if (closeImmediately)
+            closeQuietly(key);
     }
 
-    /**
-     * Performs the closing operations for this queue. All resources are closed in a synchronized
-     * block, and special care is taken to close the event loop and other important components.
-     */
+    private static boolean canPruneCloser(final Closeable c) {
+        if (!c.isClosed())
+            return false;
+        if (c instanceof StoreAppender)
+            return !((StoreAppender) c).ownership.activeForQueueClose(null);
+        if (c instanceof StoreTailer)
+            return !((StoreTailer) c).ownership.activeForQueueClose(null);
+        return true;
+    }
+
+    boolean isCloseInitiated() {
+        // Subclasses can still append during their own cleanup before calling super.performClose().
+        return closeInitiated || (getClass() == SingleChronicleQueue.class && isClosing());
+    }
+
+    void onHandleOperationEnded() {
+        synchronized (closeDrainLock) {
+            closeDrainLock.notifyAll();
+            if (deferredCloser == null || hasActiveDocuments(deferredCloser))
+                return;
+            deferredCloser = null;
+            queueTeardownStarted = true;
+        }
+        finishQueueClose();
+    }
+
+    private boolean hasActiveDocuments(Thread caller) {
+        synchronized (closers) {
+            for (Closeable c : closers) {
+                if (c instanceof StoreAppender && ((StoreAppender) c).ownership.activeForQueueClose(caller))
+                    return true;
+                if (c instanceof StoreTailer && ((StoreTailer) c).ownership.activeForQueueClose(caller))
+                    return true;
+            }
+        }
+        return false;
+    }
+
     @Override
     protected void performClose() {
+        closeInitiated = true;
+        final Thread caller = Thread.currentThread();
+        final long timeout = Math.max(100L, timeoutMS);
+        final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout);
+        synchronized (closeDrainLock) {
+            while (hasActiveDocuments(caller)) {
+                final long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) {
+                    deferredCloser = caller;
+                    Jvm.warn().on(getClass(), "Timed out after " + timeout + " ms waiting for active documents. Deferring close of " + path);
+                    return;
+                }
+                try {
+                    TimeUnit.NANOSECONDS.timedWait(closeDrainLock, remaining);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    // The final owner may have signalled while wait was reacquiring the monitor.
+                    if (!hasActiveDocuments(caller))
+                        break;
+                    deferredCloser = caller;
+                    Jvm.warn().on(getClass(), "Interrupted while waiting for active documents. Deferring close of " + path);
+                    return;
+                }
+            }
+            queueTeardownStarted = true;
+        }
+        finishQueueClose();
+    }
+
+    private void finishQueueClose() {
         synchronized (metaStoreMap) {
             metaStoreMapClosed = true;
             metaStoreMap.values().forEach(Closeable::closeQuietly);
             metaStoreMap.clear();
         }
+        final List<Closeable> toClose;
         synchronized (closers) {
-            closers.forEach(Closeable::closeQuietly);
+            toClose = new ArrayList<>(closers);
             closers.clear();
-
-            // must be closed after closers.
-            closeQuietly(
-                    createAppenderCondition,
-                    directoryListing,
-                    lastAcknowledgedIndexReplicated,
-                    lastIndexReplicated,
-                    lastIndexMSynced,
-                    writeLock,
-                    appendLock,
-                    pool,
-                    metaStore);
-            closeQuietly(storeSupplier);
         }
+        toClose.forEach(Closeable::closeQuietly);
+
+        // must be closed after closers.
+        closeQuietly(
+                createAppenderCondition,
+                directoryListing,
+                lastAcknowledgedIndexReplicated,
+                lastIndexReplicated,
+                lastIndexMSynced,
+                writeLock,
+                appendLock,
+                pool,
+                metaStore);
+        closeQuietly(storeSupplier);
 
         // close it if we created it.
         if (eventLoop instanceof OnDemandEventLoop)
