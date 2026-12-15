@@ -409,73 +409,20 @@ class StoreTailer extends AbstractCloseable
         if (isClosing() || queue.isCloseInitiated()) {
             throw new ClosedIllegalStateException("Tailer is closing: " + queue.file(), closedHere);
         }
-        if (state == FOUND_IN_CYCLE && direction == FORWARD
-                && !readAfterReplicaAcknowledged && !includeMetaData
-                && activeDocumentOwner == null) {
-            final Wire wire = context.wire();
-            if (wire != null) {
-                final Bytes<?> bytes = wire.bytes();
-                final long savedPos = bytes.readPosition();
-                bytes.readLimitToCapacity();
-                try {
-                    final WireIn.HeaderType headerType = wire.readDataHeader(false);
-                    if (headerType == WireIn.HeaderType.NONE) {
-                        if (this.cycle < queue.lastCycle()) {
-                            bytes.readPosition(savedPos);
-                        } else {
-                            if (isClosing() || queue.isCloseInitiated()) {
-                                throw new ClosedIllegalStateException("Tailer is closing: " + queue.file(), closedHere);
-                            }
-                            return INSTANCE;
-                        }
-                    } else if (headerType == WireIn.HeaderType.DATA) {
-                        beginReadOperation();
-                        boolean keepOperationOpen = false;
-                        try {
-                            context.metaData(false);
-                            inACycleFound(bytes);
-                            if (context.present(true)) {
-                                context.setStart(bytes.readPosition() - 4);
-                                readingDocumentFound = true;
-                                this.lastReadIndex = this.index();
-                                keepOperationOpen = true;
-                                return context;
-                            }
-                            return INSTANCE;
-                        } finally {
-                            if (!keepOperationOpen) {
-                                endReadOperation();
-                            }
-                        }
-                    } else if (headerType == WireIn.HeaderType.EOF) {
-                        state = TailerState.END_OF_CYCLE;
-                    } else {
-                        bytes.readPosition(savedPos);
-                    }
-                } catch (EOFException eof) {
-                    state = TailerState.END_OF_CYCLE;
-                } catch (UnrecoverableTimeoutException notComplete) {
-                    return INSTANCE;
-                } catch (DecoratedBufferUnderflowException e) {
-                    readingDocumentDBUE(e);
-                    return INSTANCE;
-                } catch (ClosedIllegalStateException e) {
-                    throw e;
-                } catch (RuntimeException e) {
-                    if (isClosing() || isClosed() || queue.isCloseInitiated()) {
-                        final ClosedIllegalStateException cise =
-                                new ClosedIllegalStateException("Tailer is closing: " + queue.file(), closedHere);
-                        cise.addSuppressed(e);
-                        throw cise;
-                    }
-                    throw e;
-                }
-            }
-        }
+        final boolean tryFastPath = state == FOUND_IN_CYCLE && direction == FORWARD
+                && !readAfterReplicaAcknowledged && !includeMetaData && activeDocumentOwner == null;
+        // Even an empty poll reads mapped memory. Publish ownership before inspecting
+        // the header so a concurrent close cannot unmap it during that read.
         beginReadOperation();
         boolean keepOperationOpen = false;
-
         try {
+            if (tryFastPath) {
+                DocumentContext fast = readFastPath();
+                if (fast != null) {
+                    keepOperationOpen = fast == context;
+                    return fast;
+                }
+            }
             boolean next = false;
             boolean tryAgain = true;
             if (state == FOUND_IN_CYCLE) {
@@ -517,6 +464,62 @@ class StoreTailer extends AbstractCloseable
             }
         }
         return INSTANCE;
+    }
+
+    /** Returns null when the normal cycle search must continue. The caller owns the read. */
+    @Nullable
+    private DocumentContext readFastPath() {
+        final Wire wire = context.wire();
+        if (wire != null) {
+            final Bytes<?> bytes = wire.bytes();
+            final long savedPos = bytes.readPosition();
+            bytes.readLimitToCapacity();
+            try {
+                final WireIn.HeaderType headerType = wire.readDataHeader(false);
+                if (headerType == WireIn.HeaderType.NONE) {
+                    if (this.cycle < queue.lastCycle()) {
+                        bytes.readPosition(savedPos);
+                    } else {
+                        if (isClosing() || queue.isCloseInitiated()) {
+                            throw new ClosedIllegalStateException("Tailer is closing: " + queue.file(), closedHere);
+                        }
+                        return INSTANCE;
+                    }
+                } else if (headerType == WireIn.HeaderType.DATA) {
+                    context.metaData(false);
+                    inACycleFound(bytes);
+                    if (context.present(true)) {
+                        context.setStart(bytes.readPosition() - 4);
+                        readingDocumentFound = true;
+                        this.lastReadIndex = this.index();
+                        return context;
+                    }
+                    return INSTANCE;
+                } else if (headerType == WireIn.HeaderType.EOF) {
+                    state = TailerState.END_OF_CYCLE;
+                } else {
+                    bytes.readPosition(savedPos);
+                }
+            } catch (EOFException eof) {
+                state = TailerState.END_OF_CYCLE;
+            } catch (UnrecoverableTimeoutException notComplete) {
+                return INSTANCE;
+            } catch (DecoratedBufferUnderflowException e) {
+                readingDocumentDBUE(e);
+                return INSTANCE;
+            } catch (ClosedIllegalStateException e) {
+                throw e;
+            } catch (RuntimeException e) {
+                if (isClosing() || isClosed() || queue.isCloseInitiated()) {
+                    final ClosedIllegalStateException cise =
+                            new ClosedIllegalStateException("Tailer is closing: " + queue.file(), closedHere);
+                    cise.addSuppressed(e);
+                    throw cise;
+                }
+                throw e;
+            }
+        }
+        return null;
     }
 
     /**

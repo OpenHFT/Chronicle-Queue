@@ -739,6 +739,8 @@ public class ActiveDocumentCloseOwnershipTest extends QueueTestCommon {
             final Wire failingWire = new BinaryWire(originalWire.bytes()) {
                 @Override
                 public WireIn.HeaderType readDataHeader(boolean includeMetaData) {
+                    assertTrue("The fast path must own the mapping before it reads the header",
+                            tailer.isActiveForQueueClose(null));
                     tailer.close();
                     throw originalFailure;
                 }
