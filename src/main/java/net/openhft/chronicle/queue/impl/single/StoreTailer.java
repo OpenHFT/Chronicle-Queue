@@ -366,6 +366,14 @@ class StoreTailer extends AbstractCloseable
         for (int i = 0; i < 1000; i++) {
             switch (state) {
                 case UNINITIALISED:
+                    if (indexUpdater != null && direction == FORWARD) {
+                        final long checkpoint = index();
+                        if (checkpoint > 0) {
+                            if (!resumeNamedTailer(checkpoint))
+                                return false;
+                            break;
+                        }
+                    }
                     final long firstIndex = queue.firstIndex();
                     if (firstIndex == Long.MAX_VALUE)
                         return false;
@@ -420,6 +428,20 @@ class StoreTailer extends AbstractCloseable
         }
 
         throw new IllegalStateException("Unable to progress to the next cycle, state=" + state);
+    }
+
+    private boolean resumeNamedTailer(final long checkpoint) {
+        // Never fall back to the first retained roll when a named reader has a saved position.
+        if (moveToIndexInternal(checkpoint))
+            return true;
+        final int from = queue.rollCycle().toCycle(checkpoint);
+        final int successor = queue.successorOfDeletedCycle(from);
+        if (successor < 0 || !moveToCycle(successor))
+            return false;
+        Jvm.warn().on(getClass(), "Skipped historical gap index range [0x"
+                + Long.toHexString(checkpoint) + ", 0x" + Long.toHexString(index())
+                + ") from cycle " + from + " to retained cycle " + successor + " (missing historical cycle)");
+        return true;
     }
 
     /**

@@ -36,6 +36,7 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.io.*;
+import java.nio.file.Files;
 import java.security.SecureRandom;
 import java.text.ParseException;
 import java.time.DateTimeException;
@@ -1035,6 +1036,15 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
         return this.pool.acquire(cycle,
                 createIfAbsent ? WireStoreSupplier.CreateStrategy.CREATE : WireStoreSupplier.CreateStrategy.READ_ONLY,
                 oldStore);
+    }
+
+    // Only skip a confirmed deletion. Access failures and pending writes must preserve the checkpoint.
+    int successorOfDeletedCycle(final int cycle) {
+        final File file = dateCache.resourceFor(cycle).path;
+        if (!Files.notExists(file.toPath()))
+            return -1;
+        final int successor = storeSupplier.toCycle(storeSupplier.cycleTree(true).higherEntry(dateCache.toLong(file)));
+        return Files.notExists(file.toPath()) ? successor : -1;
     }
 
     /**
