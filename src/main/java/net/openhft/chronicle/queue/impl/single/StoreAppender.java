@@ -782,7 +782,8 @@ class StoreAppender extends AbstractCloseable
      * Checks if the current header number matches the expected sequence in the queue.
      * Throws an {@link AssertionError} if there is a mismatch.
      *
-     * @return true if the header number is valid, false otherwise
+     * @return always {@code true} on normal completion, so this method can be used in an {@code assert} statement
+     * @throws AssertionError if the header sequence does not match the sequence at the current header position
      */
     boolean checkWritePositionHeaderNumber() {
         if (wire == null || wire.headerNumber() == Long.MIN_VALUE) return true;
@@ -803,7 +804,8 @@ class StoreAppender extends AbstractCloseable
                 throw new AssertionError(message);
             }
         } catch (Exception e) {
-            // TODO FIX
+            // TODO: Verify caller cleanup on AssertionError or rethrown checked exceptions;
+            //  current handlers may leave writeLock held and count incremented.
             Jvm.warn().on(getClass(), e);
             throw Jvm.rethrow(e);
         }
@@ -1322,7 +1324,7 @@ class StoreAppender extends AbstractCloseable
         public void close(boolean unlock) {
             if (!closePreconditionsAreSatisfied()) return;
 
-            // Another appender may own the lock. Buffered writes acquire it only when writeBytes() flushes them.
+            // A private buffer owns no mapped lock; writeBytes acquires its own when flushing.
             unlock &= !buffered;
             try {
                 handleInterrupts();
@@ -1344,8 +1346,8 @@ class StoreAppender extends AbstractCloseable
             } catch (StreamCorruptedException | UnrecoverableTimeoutException e) {
                 throw new IllegalStateException(e);
             } finally {
-                // The next document reuses this buffer, even if the flush failed.
                 try {
+                    // A failed flush must not leave rejected payload in the next document.
                     if (buffered && wire != null)
                         wire.clear();
                 } finally {
