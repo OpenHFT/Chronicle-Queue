@@ -3516,7 +3516,7 @@ public class SingleChronicleQueueTest extends QueueTestCommon {
     }
 
     @Test
-    public void mappedSegmentsShouldBeUnmappedAsCycleRolls() throws IOException, InterruptedException {
+    public void mappedSegmentsShouldBeUnmappedAsCycleRolls() throws IOException {
 
         Assume.assumeTrue("this test is slow and does not depend on wire type", wireType == WireType.BINARY);
 

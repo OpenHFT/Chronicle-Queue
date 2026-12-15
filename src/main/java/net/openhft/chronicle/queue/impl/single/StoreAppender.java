@@ -534,12 +534,15 @@ class StoreAppender extends AbstractCloseable
         // we allow the sink process to write metaData
         checkAppendLock(metaData);
         count++;
+        boolean prepared = false;
         try {
-            return prepareAndReturnWriteContext(metaData);
-        } catch (RuntimeException | Error e) {
-            // No context was returned, so close() won't balance the nesting count.
-            count--;
-            throw e;
+            StoreAppenderContext writeContext = prepareAndReturnWriteContext(metaData);
+            prepared = true;
+            return writeContext;
+        } finally {
+            // Without a returned context, close() cannot balance the nesting count.
+            if (!prepared)
+                count--;
         }
     }
 
@@ -562,8 +565,8 @@ class StoreAppender extends AbstractCloseable
         if (shouldPrepareDoubleBuffer) {
             prepareDoubleBuffer();
         } else {
+            boolean prepared = false;
             writeLock.lock();
-
             try {
                 moveToCycleForAppend();
 
@@ -576,9 +579,10 @@ class StoreAppender extends AbstractCloseable
 
                 // Move readPosition to the start of the context. i.e. readRemaining() == 0
                 wire.bytes().readPosition(wire.bytes().writePosition());
-            } catch (RuntimeException | Error e) {
-                writeLock.unlock();
-                throw e;
+                prepared = true;
+            } finally {
+                if (!prepared)
+                    writeLock.unlock();
             }
         }
 

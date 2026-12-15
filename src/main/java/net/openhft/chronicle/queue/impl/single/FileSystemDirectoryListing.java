@@ -10,7 +10,6 @@ import java.io.File;
 import java.util.function.ToIntFunction;
 
 import static net.openhft.chronicle.queue.impl.single.TableDirectoryListing.*;
-import static net.openhft.chronicle.queue.impl.single.DirectoryListing.UNSET_CYCLE;
 
 /**
  * The {@code FileSystemDirectoryListing} class is responsible for managing the listing of files

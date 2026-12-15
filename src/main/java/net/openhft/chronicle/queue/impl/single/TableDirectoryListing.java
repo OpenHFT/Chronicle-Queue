@@ -17,8 +17,6 @@ import java.io.File;
 import java.nio.file.Path;
 import java.util.function.ToIntFunction;
 
-import static net.openhft.chronicle.queue.impl.single.DirectoryListing.UNSET_CYCLE;
-
 /**
  * TableDirectoryListing manages the cycle metadata for a Chronicle Queue stored in a table.
  * This class is responsible for keeping track of the minimum and maximum cycle numbers created in the queue.
@@ -99,14 +97,16 @@ class TableDirectoryListing extends AbstractCloseable implements DirectoryListin
         // A retry must release partial bindings and replace the previous bindings only on success.
         LongValue maximum = null;
         LongValue minimum = null;
-        LongValue modifications = null;
+        LongValue modifications;
+        boolean acquired = false;
         try {
             maximum = tableStore.acquireValueFor(HIGHEST_CREATED_CYCLE);
             minimum = tableStore.acquireValueFor(LOWEST_CREATED_CYCLE);
             modifications = tableStore.acquireValueFor(MOD_COUNT);
-        } catch (RuntimeException | Error failure) {
-            Closeable.closeQuietly(maximum, minimum, modifications);
-            throw failure;
+            acquired = true;
+        } finally {
+            if (!acquired)
+                Closeable.closeQuietly(maximum, minimum);
         }
         Closeable.closeQuietly(maxCycleValue, minCycleValue, modCount);
         maxCycleValue = maximum;
@@ -168,20 +168,15 @@ class TableDirectoryListing extends AbstractCloseable implements DirectoryListin
 
             // Readers use the maximum to decide whether the queue is empty.
             // Publish the minimum first so they know where to start reading.
-            if (!minCycleValue.compareAndSwapValue(observedStoredMin, min)) {
-                Jvm.nanoPause();
-                continue;
-            }
             final long storedMax = max == UNSET_CYCLE ? LEGACY_UNSET_MAX_CYCLE : max;
-            if (!maxCycleValue.compareAndSwapValue(observedStoredMax, storedMax)) {
-                Jvm.nanoPause();
-                continue;
+            if (minCycleValue.compareAndSwapValue(observedStoredMin, min)
+                    && maxCycleValue.compareAndSwapValue(observedStoredMax, storedMax)) {
+                modCount.addAtomicValue(1);
+                lastRefreshTimeMS = time.currentTimeMillis();
+                return;
             }
-
-            modCount.addAtomicValue(1);
-            break;
+            Jvm.nanoPause();
         }
-        lastRefreshTimeMS = time.currentTimeMillis();
     }
 
     /**
