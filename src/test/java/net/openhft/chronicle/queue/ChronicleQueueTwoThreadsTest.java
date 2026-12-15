@@ -91,10 +91,8 @@ public class ChronicleQueueTwoThreadsTest extends QueueTestCommon {
 
                 while (running.get()) {
                     bytes.clear();
-                    if (tailer.readBytes(bytes)) {
-                        if (counter.incrementAndGet() == runs)
-                            readerComplete.countDown();
-                    }
+                    if (tailer.readBytes(bytes) && counter.incrementAndGet() == runs)
+                        readerComplete.countDown();
                 }
             } finally {
                 bytes.releaseLast();
