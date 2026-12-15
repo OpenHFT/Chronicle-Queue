@@ -118,13 +118,7 @@ public class SingleTableBuilder<T extends Metadata> implements Builder<TableStor
                 //! can reject a healthy creator or prevent it acquiring its exclusive lock. Keep the existing one-second
                 //! initialization wait bounded; readOnlyWaitsForZeroHeaderPublication and
                 //! readOnlyWaitsForIncompleteHeaderPublication in SingleTableBuilderPublicationTest cover both states.
-                TimingPauser pauser = Pauser.balanced();
-                try {
-                    while (!Wires.isReady(bytes.readVolatileInt(0)))
-                        pauser.pause(1, TimeUnit.SECONDS);
-                } catch (TimeoutException e) {
-                    throw new IORuntimeException("Metadata file found in readOnly mode, but not initialized yet", e);
-                }
+                awaitHeaderPublication(bytes);
                 store = SingleTableStore.doWithSharedLock(file, v -> {
                     try {
                         return readTableStore(wire, openedStore);
@@ -161,6 +155,16 @@ public class SingleTableBuilder<T extends Metadata> implements Builder<TableStor
                 if (!handedOver)
                     Closeable.closeQuietly(openedStore.get(), bytes);
             }
+        }
+    }
+
+    private static void awaitHeaderPublication(MappedBytes bytes) {
+        TimingPauser pauser = Pauser.balanced();
+        try {
+            while (!Wires.isReady(bytes.readVolatileInt(0)))
+                pauser.pause(1, TimeUnit.SECONDS);
+        } catch (TimeoutException e) {
+            throw new IORuntimeException("Metadata file found in readOnly mode, but not initialized yet", e);
         }
     }
 

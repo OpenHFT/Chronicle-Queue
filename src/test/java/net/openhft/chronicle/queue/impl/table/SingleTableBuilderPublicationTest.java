@@ -84,12 +84,9 @@ public class SingleTableBuilderPublicationTest extends QueueTestCommon {
         try (RandomAccessFile raf = new RandomAccessFile(file, "rw")) {
             raf.setLength(OS.SAFE_PAGE_SIZE * 2L);
         }
-        try {
-            SingleTableBuilder.binary(file, Metadata.NoMeta.INSTANCE).readOnly(true).build();
-            fail("An unpublished header must not open");
-        } catch (IORuntimeException expected) {
-            assertTrue(expected.toString(), expected.getMessage().contains("not initialized yet"));
-        }
+        SingleTableBuilder<Metadata.NoMeta> builder = SingleTableBuilder.binary(file, Metadata.NoMeta.INSTANCE).readOnly(true);
+        IORuntimeException failure = assertThrows(IORuntimeException.class, builder::build);
+        assertTrue(failure.toString(), failure.getMessage().contains("not initialized yet"));
         assertNoMappingsRemain();
     }
 
@@ -101,8 +98,8 @@ public class SingleTableBuilderPublicationTest extends QueueTestCommon {
             raf.writeInt(Integer.reverseBytes(1));
         }
         // Lock implementations differ in error wrapping; this regression checks failed-open ownership.
-        assertThrows(RuntimeException.class,
-                () -> SingleTableBuilder.binary(file, Metadata.NoMeta.INSTANCE).readOnly(true).build());
+        SingleTableBuilder<Metadata.NoMeta> builder = SingleTableBuilder.binary(file, Metadata.NoMeta.INSTANCE).readOnly(true);
+        assertThrows(RuntimeException.class, builder::build);
         assertNoMappingsRemain();
     }
 
@@ -124,12 +121,8 @@ public class SingleTableBuilderPublicationTest extends QueueTestCommon {
                 fail("Existing metadata must not be rewritten");
             }
         };
-        try {
-            SingleTableBuilder.binary(file, metadata).build();
-            fail("Metadata override should fail");
-        } catch (AssertionError expected) {
-            assertSame(failure, expected);
-        }
+        SingleTableBuilder<Metadata> builder = SingleTableBuilder.binary(file, metadata);
+        assertSame(failure, assertThrows(AssertionError.class, builder::build));
         assertNoMappingsRemain();
     }
 
@@ -137,12 +130,8 @@ public class SingleTableBuilderPublicationTest extends QueueTestCommon {
     public void metadataWriteFailureClosesStore() {
         File file = tableFile("write.cq4t");
         FailingMetadata metadata = new FailingMetadata();
-        try {
-            SingleTableBuilder.binary(file, metadata).build();
-            fail("Metadata write should fail");
-        } catch (IllegalStateException expected) {
-            assertSame(metadata.failure, expected);
-        }
+        SingleTableBuilder<FailingMetadata> builder = SingleTableBuilder.binary(file, metadata);
+        assertSame(metadata.failure, assertThrows(IllegalStateException.class, builder::build));
         assertNoMappingsRemain();
     }
 
