@@ -4,6 +4,7 @@
 package net.openhft.chronicle.queue.impl.single;
 
 import net.openhft.chronicle.core.Jvm;
+import net.openhft.chronicle.core.Maths;
 import net.openhft.chronicle.core.io.AbstractCloseable;
 import net.openhft.chronicle.core.io.Closeable;
 import net.openhft.chronicle.core.time.TimeProvider;
@@ -27,10 +28,8 @@ class TableDirectoryListing extends AbstractCloseable implements DirectoryListin
     private static final String HIGHEST_CREATED_CYCLE = "listing.highestCycle";
     private static final String LOWEST_CREATED_CYCLE = "listing.lowestCycle";
     private static final String MOD_COUNT = "listing.modCount";
-    static final int UNSET_MAX_CYCLE = Integer.MIN_VALUE;
-    static final int UNSET_MIN_CYCLE = Integer.MAX_VALUE;
-    static final String INITIAL_MIN_FILENAME = Character.toString(Character.MAX_VALUE);
-    static final String INITIAL_MAX_FILENAME = Character.toString(Character.MIN_VALUE);
+    private static final int LEGACY_UNSET_MAX_CYCLE = Integer.MIN_VALUE;
+    static final int INITIAL_MIN_CYCLE = Integer.MAX_VALUE;
     private final TableStore<?> tableStore;
     private final Path queuePath;
     private final ToIntFunction<String> fileNameToCycleFunction;
@@ -81,7 +80,9 @@ class TableDirectoryListing extends AbstractCloseable implements DirectoryListin
 
         tableStore.doWithExclusiveLock(ts -> {
             initLongValues();
-            minCycleValue.compareAndSwapValue(Long.MIN_VALUE, UNSET_MIN_CYCLE);
+            // Older readers recognise an empty queue by Integer.MIN_VALUE in the highest cycle field.
+            maxCycleValue.compareAndSwapValue(Long.MIN_VALUE, LEGACY_UNSET_MAX_CYCLE);
+            minCycleValue.compareAndSwapValue(Long.MIN_VALUE, INITIAL_MIN_CYCLE);
             if (modCount.getVolatileValue() == Long.MIN_VALUE) {
                 modCount.compareAndSwapValue(Long.MIN_VALUE, 0);
             }
@@ -93,20 +94,24 @@ class TableDirectoryListing extends AbstractCloseable implements DirectoryListin
      * Acquires the necessary LongValues (maxCycle, minCycle, modCount) from the table store.
      */
     protected void initLongValues() {
-        // Acquire all values before assigning any, to avoid leak if acquire fails
-        LongValue max = null;
-        LongValue min = null;
+        // A retry must release partial bindings and replace the previous bindings only on success.
+        LongValue maximum = null;
+        LongValue minimum = null;
+        LongValue modifications;
+        boolean acquired = false;
         try {
-            max = tableStore.acquireValueFor(HIGHEST_CREATED_CYCLE);
-            min = tableStore.acquireValueFor(LOWEST_CREATED_CYCLE);
-            final LongValue mod = tableStore.acquireValueFor(MOD_COUNT);
-            maxCycleValue = max;
-            minCycleValue = min;
-            modCount = mod;
-        } catch (RuntimeException e) {
-            Closeable.closeQuietly(max, min);
-            throw e;
+            maximum = tableStore.acquireValueFor(HIGHEST_CREATED_CYCLE);
+            minimum = tableStore.acquireValueFor(LOWEST_CREATED_CYCLE);
+            modifications = tableStore.acquireValueFor(MOD_COUNT);
+            acquired = true;
+        } finally {
+            if (!acquired)
+                Closeable.closeQuietly(maximum, minimum);
         }
+        Closeable.closeQuietly(maxCycleValue, minCycleValue, modCount);
+        maxCycleValue = maximum;
+        minCycleValue = minimum;
+        modCount = modifications;
     }
 
     /**
@@ -121,49 +126,54 @@ class TableDirectoryListing extends AbstractCloseable implements DirectoryListin
             return;
         }
 
-        lastRefreshTimeMS = time.currentTimeMillis();
-
-        final long currentMin0 = minCycleValue.getVolatileValue();
-        final long currentMax0 = maxCycleValue.getVolatileValue();
-
         while (true) {
             throwExceptionIfClosed();
             tableStore.throwExceptionIfClosed();
             Jvm.safepoint();
-            final long currentMax = maxCycleValue.getVolatileValue();
+            // Older writers update the bounds before the modification count. Check all three around the scan.
+            final long observedModCount = modCount.getVolatileValue();
+            final long observedStoredMin = minCycleValue.getVolatileValue();
+            final long observedStoredMax = maxCycleValue.getVolatileValue();
+            // Validate both stored bounds before a refresh can overwrite corrupt metadata.
+            final int observedMax = decodeMaxCycle(observedStoredMax);
+            decodeMinCycle(observedStoredMin, observedMax);
 
             final String[] fileNamesList = queuePath.toFile().list();
-            String minFilename = INITIAL_MIN_FILENAME;
-            String maxFilename = INITIAL_MAX_FILENAME;
-            if (fileNamesList != null) {
-                for (String fileName : fileNamesList) {
-                    if (fileName.endsWith(SingleChronicleQueue.SUFFIX)) {
-                        if (minFilename.compareTo(fileName) > 0)
-                            minFilename = fileName;
+            // If the scan failed, keep the published bounds and leave the refresh due for retry.
+            if (fileNamesList == null)
+                return;
 
-                        if (maxFilename.compareTo(fileName) < 0)
-                            maxFilename = fileName;
-                    }
+            // Compare cycle numbers because years starting with '+' sort before four-digit years.
+            int min = INITIAL_MIN_CYCLE;
+            int max = UNSET_CYCLE;
+            for (String fileName : fileNamesList) {
+                if (fileName.endsWith(SingleChronicleQueue.SUFFIX)) {
+                    int cycle = requireCycle(fileNameToCycleFunction.applyAsInt(fileName), "physical cycle");
+                    min = Math.min(min, cycle);
+                    max = Math.max(max, cycle);
                 }
             }
 
-            int min = UNSET_MIN_CYCLE;
-            if (!INITIAL_MIN_FILENAME.equals(minFilename))
-                min = fileNameToCycleFunction.applyAsInt(minFilename);
-
-            int max = UNSET_MAX_CYCLE;
-            if (!INITIAL_MAX_FILENAME.equals(maxFilename))
-                max = fileNameToCycleFunction.applyAsInt(maxFilename);
-
-            if (currentMin0 == min && currentMax0 == max) {
-                modCount.addAtomicValue(1);
-                return;
+            if (observedModCount != modCount.getVolatileValue()
+                    || observedStoredMin != minCycleValue.getVolatileValue()
+                    || observedStoredMax != maxCycleValue.getVolatileValue()) {
+                Jvm.nanoPause();
+                continue;
             }
 
-            minCycleValue.setOrderedValue(min);
-            if (maxCycleValue.compareAndSwapValue(currentMax, max)) {
+            // Retention can remove older rolls. Lowering the maximum would let writers append to a past cycle.
+            if (observedMax != UNSET_CYCLE && max < observedMax)
+                throw new IllegalStateException("Highest/current roll " + observedMax
+                        + " disappeared while Queue metadata remains");
+
+            // Readers use the maximum to decide whether the queue is empty.
+            // Publish the minimum first so they know where to start reading.
+            final long storedMax = max == UNSET_CYCLE ? LEGACY_UNSET_MAX_CYCLE : max;
+            if (minCycleValue.compareAndSwapValue(observedStoredMin, min)
+                    && maxCycleValue.compareAndSwapValue(observedStoredMax, storedMax)) {
                 modCount.addAtomicValue(1);
-                break;
+                lastRefreshTimeMS = time.currentTimeMillis();
+                return;
             }
             Jvm.nanoPause();
         }
@@ -187,8 +197,9 @@ class TableDirectoryListing extends AbstractCloseable implements DirectoryListin
      */
     @Override
     public void onRoll(int cycle) {
-        minCycleValue.setMinValue(cycle);
-        maxCycleValue.setMaxValue(cycle);
+        final int validCycle = requireCycle(cycle, "roll cycle");
+        minCycleValue.setMinValue(validCycle);
+        maxCycleValue.setMaxValue(validCycle);
         modCount.addAtomicValue(1);
     }
 
@@ -255,7 +266,8 @@ class TableDirectoryListing extends AbstractCloseable implements DirectoryListin
      * @return The maximum cycle value.
      */
     private int getMaxCycleValue() {
-        return (int) maxCycleValue.getVolatileValue();
+        // A reader can see Long.MIN_VALUE before the writer initialises the field. Narrowing it to int would give cycle zero.
+        return decodeMaxCycle(maxCycleValue.getVolatileValue());
     }
 
     /**
@@ -264,6 +276,40 @@ class TableDirectoryListing extends AbstractCloseable implements DirectoryListin
      * @return The minimum cycle value.
      */
     private int getMinCycleValue() {
-        return (int) minCycleValue.getVolatileValue();
+        // Integer.MAX_VALUE can be a real first cycle. Check the maximum on both sides of the read
+        // so we can retry if another writer publishes the first roll in between.
+        while (true) {
+            final long storedMax = maxCycleValue.getVolatileValue();
+            final int maximum = decodeMaxCycle(storedMax);
+            final long storedMin = minCycleValue.getVolatileValue();
+            if (storedMax == maxCycleValue.getVolatileValue())
+                return decodeMinCycle(storedMin, maximum);
+            Jvm.nanoPause();
+        }
+    }
+
+    private static int decodeMaxCycle(final long storedCycle) {
+        if (storedCycle == Long.MIN_VALUE
+                || storedCycle == LEGACY_UNSET_MAX_CYCLE
+                || storedCycle == UNSET_CYCLE)
+            return UNSET_CYCLE;
+        return requireCycle(storedCycle, HIGHEST_CREATED_CYCLE);
+    }
+
+    private static int decodeMinCycle(final long storedCycle, final int maximumCycle) {
+        if (maximumCycle == UNSET_CYCLE) {
+            if (storedCycle != Long.MIN_VALUE && storedCycle != UNSET_CYCLE)
+                requireCycle(storedCycle, LOWEST_CREATED_CYCLE);
+            return UNSET_CYCLE;
+        }
+        return requireCycle(storedCycle, LOWEST_CREATED_CYCLE);
+    }
+
+    static int requireCycle(final long cycle, final String fieldName) {
+        try {
+            return Maths.toUInt31(cycle);
+        } catch (ArithmeticException e) {
+            throw new IllegalStateException("Invalid UInt31 cycle in " + fieldName + ": " + cycle, e);
+        }
     }
 }
