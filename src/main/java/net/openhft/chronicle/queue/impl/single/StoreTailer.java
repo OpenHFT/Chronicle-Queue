@@ -940,8 +940,6 @@ class StoreTailer extends AbstractCloseable
      */
     private ExcerptTailer doToStart() {
         assert direction != BACKWARD;
-        //! CycleOverflowTest#maximumUInt31CycleIsNotTreatedAsEmpty requires the semantic first-cycle value here: the
-        //! public Integer.MAX_VALUE empty sentinel collides with the highest valid UInt31 cycle.
         final int firstCycle = queue.firstPublishedCycle();
         if (firstCycle == UNSET_CYCLE) {
             state = UNINITIALISED;

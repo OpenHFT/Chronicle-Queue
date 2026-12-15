@@ -434,8 +434,6 @@ public interface ChronicleQueue extends Closeable {
         throw new UnsupportedOperationException();
     }
 
-    //! TableDirectoryListingTest#refreshRejectsMissingPublishedMaximum demonstrates why refresh may incorporate
-    //! removal of closed historical rolls but must reject removal of the published current roll.
     /**
      * Refreshes this ChronicleQueue's cached view of its roll files.
      * <p>

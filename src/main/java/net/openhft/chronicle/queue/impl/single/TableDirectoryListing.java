@@ -17,8 +17,6 @@ import java.io.File;
 import java.nio.file.Path;
 import java.util.function.ToIntFunction;
 
-import static net.openhft.chronicle.queue.impl.single.DirectoryListing.UNSET_CYCLE;
-
 /**
  * TableDirectoryListing manages the cycle metadata for a Chronicle Queue stored in a table.
  * This class is responsible for keeping track of the minimum and maximum cycle numbers created in the queue.
@@ -82,10 +80,7 @@ class TableDirectoryListing extends AbstractCloseable implements DirectoryListin
 
         tableStore.doWithExclusiveLock(ts -> {
             initLongValues();
-            //! freshListingReportsUnsetCycle checks both the semantic -1 and the legacy persisted empty value.
-            //! Old readers narrow this field and recognise only Integer.MIN_VALUE as empty; storing domain -1 would
-            //! send their toEnd() down the non-empty path. Use the legacy encoding here and on empty refresh, while
-            //! decoding Long.MIN_VALUE before narrowing remains necessary for readers racing this initialisation.
+            // Older readers recognise an empty queue by Integer.MIN_VALUE in the highest cycle field.
             maxCycleValue.compareAndSwapValue(Long.MIN_VALUE, LEGACY_UNSET_MAX_CYCLE);
             minCycleValue.compareAndSwapValue(Long.MIN_VALUE, INITIAL_MIN_CYCLE);
             if (modCount.getVolatileValue() == Long.MIN_VALUE) {
@@ -102,14 +97,16 @@ class TableDirectoryListing extends AbstractCloseable implements DirectoryListin
         // A retry must release partial bindings and replace the previous bindings only on success.
         LongValue maximum = null;
         LongValue minimum = null;
-        LongValue modifications = null;
+        LongValue modifications;
+        boolean acquired = false;
         try {
             maximum = tableStore.acquireValueFor(HIGHEST_CREATED_CYCLE);
             minimum = tableStore.acquireValueFor(LOWEST_CREATED_CYCLE);
             modifications = tableStore.acquireValueFor(MOD_COUNT);
-        } catch (RuntimeException | Error failure) {
-            Closeable.closeQuietly(maximum, minimum, modifications);
-            throw failure;
+            acquired = true;
+        } finally {
+            if (!acquired)
+                Closeable.closeQuietly(maximum, minimum);
         }
         Closeable.closeQuietly(maxCycleValue, minCycleValue, modCount);
         maxCycleValue = maximum;
@@ -133,32 +130,20 @@ class TableDirectoryListing extends AbstractCloseable implements DirectoryListin
             throwExceptionIfClosed();
             tableStore.throwExceptionIfClosed();
             Jvm.safepoint();
-            //! refreshRetriesWhenLegacyMinimumIsPublishedAfterMaximumCas preserves a late legacy publication;
-            //! it is not an independent discriminator for every observation around the scan. Both bounds still need
-            //! CAS publication because older writers publish min, max, then modCount without taking a new lock.
-            // Writers from before QUEUE-146 do not take a table lock. Observe both legacy publication
-            // fields around the filesystem scan and retry if such a writer moves either one while the
-            // scan is in progress.
+            // Older writers update the bounds before the modification count. Check all three around the scan.
             final long observedModCount = modCount.getVolatileValue();
             final long observedStoredMin = minCycleValue.getVolatileValue();
             final long observedStoredMax = maxCycleValue.getVolatileValue();
-            //! persistedCyclesOutsideDomainFailClosed requires every mapped long to be decoded and range checked
-            //! before it participates in cycle arithmetic.
+            // Validate both stored bounds before a refresh can overwrite corrupt metadata.
             final int observedMax = decodeMaxCycle(observedStoredMax);
             decodeMinCycle(observedStoredMin, observedMax);
 
             final String[] fileNamesList = queuePath.toFile().list();
-            //! failedDirectoryListingDoesNotResetPublishedBounds fails if list()==null is treated as an empty Queue:
-            //! that would replace valid shared bounds with sentinels and could move ordinary writers backwards.
-            // A failed directory read is not evidence that the Queue is empty. Preserve the
-            // published bounds and leave the refresh timestamp unchanged so a later call retries.
+            // If the scan failed, keep the published bounds and leave the refresh due for retry.
             if (fileNamesList == null)
                 return;
 
-            //! CycleOverflowTest#extendedYearFilesRetainLogicalBoundsAfterRefreshAndReopen requires numeric bounds:
-            //! a built-in daily/hourly filename for a large valid cycle starts with '+', which sorts before 1970.
-            //! Parse and validate every candidate before publishing either bound; lexical extrema can falsely report
-            //! the present maximum as deleted. Malformed interior names now also fail this explicit refresh.
+            // Compare cycle numbers because years starting with '+' sort before four-digit years.
             int min = INITIAL_MIN_CYCLE;
             int max = UNSET_CYCLE;
             for (String fileName : fileNamesList) {
@@ -176,42 +161,22 @@ class TableDirectoryListing extends AbstractCloseable implements DirectoryListin
                 continue;
             }
 
-            // Supported maintenance retains the highest/current roll. Losing it while metadata
-            // survives is an inconsistent Queue, not permission to move ordinary writes backward.
-            //! refreshRejectsMissingPublishedMaximum, refreshRejectsMissingLegacyPublication and
-            //! publishedCycleZeroMissingItsFileFailsClosed fail if a scan may lower the mapped maximum while
-            //! metadata survives. The explicit UNSET_CYCLE comparison keeps published cycle zero in this check.
-            //! TestDeleteQueueFile#deletingOldFilesChaosTest is retention integration evidence, now with live
-            //! forward/backward workers and checked progress, not a discriminator for this guard. The old tests
-            //! permitting live highest-roll deletion are deliberately replaced: SingleChronicleQueueTest's
-            //! testToEndAfterOfflineQueueDeletion retains whole-Queue deletion only after all handles close.
+            // Retention can remove older rolls. Lowering the maximum would let writers append to a past cycle.
             if (observedMax != UNSET_CYCLE && max < observedMax)
                 throw new IllegalStateException("Highest/current roll " + observedMax
                         + " disappeared while Queue metadata remains");
 
-            //! DirectoryPublicationBoundaryTest#readOnlyTailerSeesMinimumBeforeRefreshedMaximum pauses after the
-            //! maximum CAS. Minimum must already be visible: publishing maximum first exposes MAX_VALUE/7 to a
-            //! read-only tailer and strands it at a fictitious first cycle. Maximum commits the non-empty state,
-            //! matching onRoll and legacy writers; each failed CAS still retries against fresh physical bounds.
-            if (!minCycleValue.compareAndSwapValue(observedStoredMin, min)) {
-                Jvm.nanoPause();
-                continue;
-            }
-            //! freshListingReportsUnsetCycle also checks empty refresh's old-reader storage encoding. The semantic
-            //! UNSET_CYCLE comparison above remains independent of that persisted representation.
+            // Readers use the maximum to decide whether the queue is empty.
+            // Publish the minimum first so they know where to start reading.
             final long storedMax = max == UNSET_CYCLE ? LEGACY_UNSET_MAX_CYCLE : max;
-            if (!maxCycleValue.compareAndSwapValue(observedStoredMax, storedMax)) {
-                Jvm.nanoPause();
-                continue;
+            if (minCycleValue.compareAndSwapValue(observedStoredMin, min)
+                    && maxCycleValue.compareAndSwapValue(observedStoredMax, storedMax)) {
+                modCount.addAtomicValue(1);
+                lastRefreshTimeMS = time.currentTimeMillis();
+                return;
             }
-
-            modCount.addAtomicValue(1);
-            break;
+            Jvm.nanoPause();
         }
-        //! failedDirectoryListingDoesNotResetPublishedBounds also requires a failed scan to remain retryable.
-        //! Assigning the refresh time only after successful publication prevents an automatic refresh from being
-        //! suppressed by a directory read that returned no listing.
-        lastRefreshTimeMS = time.currentTimeMillis();
     }
 
     /**
@@ -232,8 +197,6 @@ class TableDirectoryListing extends AbstractCloseable implements DirectoryListin
      */
     @Override
     public void onRoll(int cycle) {
-        //! onRollRejectsCyclesOutsideUInt31 ensures invalid in-process values cannot enter the same mapped fields
-        //! whose restart path now rejects corrupt persisted values.
         final int validCycle = requireCycle(cycle, "roll cycle");
         minCycleValue.setMinValue(validCycle);
         maxCycleValue.setMaxValue(validCycle);
@@ -303,11 +266,7 @@ class TableDirectoryListing extends AbstractCloseable implements DirectoryListin
      * @return The maximum cycle value.
      */
     private int getMaxCycleValue() {
-        //! freshListingReportsUnsetCycle, readOnlyListingDecodesLegacyUnsetCycle,
-        //! readOnlyListingDecodesRawStorageSentinelAsUnset,
-        //! readOnlyListingHidesPartiallyPublishedCycleZero, unsetToCycleZeroPublicationSurvivesReopen and
-        //! persistedCyclesOutsideDomainFailClosed require storage sentinels and corrupt values to be handled before
-        //! narrowing. Writable initialisation reduces the observation window but is not a prerequisite for reads.
+        // A reader can see Long.MIN_VALUE before the writer initialises the field. Narrowing it to int would give cycle zero.
         return decodeMaxCycle(maxCycleValue.getVolatileValue());
     }
 
@@ -317,11 +276,8 @@ class TableDirectoryListing extends AbstractCloseable implements DirectoryListin
      * @return The minimum cycle value.
      */
     private int getMinCycleValue() {
-        //! maximumCycleRoundTripsAsAValidMinimum requires the decoded maximum to carry empty/non-empty state:
-        //! Integer.MAX_VALUE remains both the legacy stored minimum sentinel and a valid UInt31 cycle.
-        //! readOnlyListingHidesPartiallyPublishedCycleZero covers empty-to-non-empty visibility, not every volatile
-        //! read interleaving here. Recheck maximum so a concurrently committed non-empty state cannot be paired with
-        //! the minimum sampled for an earlier empty state; no current test independently discriminates this retry.
+        // Integer.MAX_VALUE can be a real first cycle. Check the maximum on both sides of the read
+        // so we can retry if another writer publishes the first roll in between.
         while (true) {
             final long storedMax = maxCycleValue.getVolatileValue();
             final int maximum = decodeMaxCycle(storedMax);
