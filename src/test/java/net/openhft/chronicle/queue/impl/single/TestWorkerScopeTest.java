@@ -41,42 +41,47 @@ public class TestWorkerScopeTest {
     public void workerFailureReachesTheTestAndStorageClosesAfterExit() {
         AtomicBoolean storageClosed = new AtomicBoolean();
         AssertionError injected = new AssertionError("writer control");
-        Thread[] worker = new Thread[1];
-        AssertionError actual = assertThrows(AssertionError.class, () -> {
-            try (TestWorkerScope scope = new TestWorkerScope(() -> {
-                assertFalse(worker[0].isAlive());
-                storageClosed.set(true);
-            })) {
-                worker[0] = scope.start(() -> { throw injected; });
-                scope.awaitCompletion();
-            }
-        });
+        AssertionError actual = assertThrows(AssertionError.class, () -> runFailingWorker(injected, storageClosed));
         assertSame(injected, actual.getCause());
         assertTrue(storageClosed.get());
+    }
+
+    private static void runFailingWorker(AssertionError injected, AtomicBoolean storageClosed) throws InterruptedException {
+        Thread[] worker = new Thread[1];
+        try (TestWorkerScope scope = scopeCheckingWorkerExit(worker, storageClosed)) {
+            worker[0] = scope.start(() -> { throw injected; });
+            scope.awaitCompletion();
+        }
     }
 
     @Test
     public void bodyFailureStopsWorkersBeforeClosingStorage() {
         AtomicBoolean storageClosed = new AtomicBoolean();
-        Thread[] worker = new Thread[1];
         AssertionError injected = new AssertionError("body control");
-        AssertionError actual = assertThrows(AssertionError.class, () -> {
-            try (TestWorkerScope scope = new TestWorkerScope(() -> {
-                assertFalse(worker[0].isAlive());
-                storageClosed.set(true);
-            })) {
-                CountDownLatch entered = new CountDownLatch(1);
-                worker[0] = scope.start(() -> {
-                    entered.countDown();
-                    awaitInterrupt();
-                });
-                assertTrue(entered.await(5, TimeUnit.SECONDS));
-                throw injected;
-            }
-        });
+        AssertionError actual = assertThrows(AssertionError.class, () -> failWithRunningWorker(injected, storageClosed));
         assertSame(injected, actual);
         assertEquals(0, actual.getSuppressed().length);
         assertTrue(storageClosed.get());
+    }
+
+    private static void failWithRunningWorker(AssertionError injected, AtomicBoolean storageClosed) throws InterruptedException {
+        Thread[] worker = new Thread[1];
+        try (TestWorkerScope scope = scopeCheckingWorkerExit(worker, storageClosed)) {
+            CountDownLatch entered = new CountDownLatch(1);
+            worker[0] = scope.start(() -> {
+                entered.countDown();
+                awaitInterrupt();
+            });
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            throw injected;
+        }
+    }
+
+    private static TestWorkerScope scopeCheckingWorkerExit(Thread[] worker, AtomicBoolean storageClosed) {
+        return new TestWorkerScope(() -> {
+            assertFalse(worker[0].isAlive());
+            storageClosed.set(true);
+        });
     }
 
     @Test
