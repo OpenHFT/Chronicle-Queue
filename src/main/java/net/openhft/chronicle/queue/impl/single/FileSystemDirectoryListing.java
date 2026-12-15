@@ -26,8 +26,6 @@ final class FileSystemDirectoryListing extends SimpleCloseable implements Direct
     private final ToIntFunction<String> fileNameToCycleFunction;
     private final TimeProvider time;
     private int minCreatedCycle = Integer.MAX_VALUE;
-    //! fileSystemListingDistinguishesMaximumCycleFromUnset requires the same semantic sentinel as the mapped
-    //! implementation so read-only fallback and table-backed queues expose one internal cycle domain.
     private int maxCreatedCycle = UNSET_CYCLE;
     private long lastRefreshTimeMS;
 
@@ -69,8 +67,7 @@ final class FileSystemDirectoryListing extends SimpleCloseable implements Direct
         lastRefreshTimeMS = time.currentTimeMillis();
 
         final String[] fileNamesList = queueDir.list();
-        //! DirectoryPublicationBoundaryTest#fileSystemBoundsUseLogicalCycles requires the read-only fallback to
-        //! agree with mapped refresh for extended-year names; '+' year prefixes are not chronological lexical keys.
+        // Compare cycle numbers because years starting with '+' sort before four-digit years.
         int min = INITIAL_MIN_CYCLE;
         int max = UNSET_CYCLE;
         if (fileNamesList != null) {
@@ -104,8 +101,7 @@ final class FileSystemDirectoryListing extends SimpleCloseable implements Direct
      */
     @Override
     public int getMinCreatedCycle() {
-        //! fileSystemListingDistinguishesMaximumCycleFromUnset requires maximum, not Integer.MAX_VALUE minimum, to
-        //! distinguish an empty listing from a listing whose only valid UInt31 cycle is Integer.MAX_VALUE.
+        // The minimum alone is ambiguous. Integer.MAX_VALUE is a valid cycle.
         return maxCreatedCycle == UNSET_CYCLE ? UNSET_CYCLE : minCreatedCycle;
     }
 
@@ -139,8 +135,6 @@ final class FileSystemDirectoryListing extends SimpleCloseable implements Direct
      */
     @Override
     public void onRoll(int cycle) {
-        //! fileSystemListingDistinguishesMaximumCycleFromUnset also requires invalid in-process cycle values to be
-        //! rejected before they can collide with the semantic unset state.
         final int validCycle = requireCycle(cycle, "roll cycle");
         minCreatedCycle = Math.min(minCreatedCycle, validCycle);
         maxCreatedCycle = Math.max(maxCreatedCycle, validCycle);
