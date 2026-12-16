@@ -5,7 +5,6 @@ package net.openhft.chronicle.queue.internal.writer;
 
 import net.openhft.chronicle.bytes.MethodReader;
 import net.openhft.chronicle.core.io.IOTools;
-import net.openhft.chronicle.core.util.Mocker;
 import net.openhft.chronicle.queue.ChronicleQueue;
 import net.openhft.chronicle.queue.QueueTestCommon;
 import net.openhft.chronicle.wire.SelfDescribingMarshallable;
@@ -16,7 +15,10 @@ import org.junit.Test;
 import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 
 public class ChronicleWriterTest extends QueueTestCommon {
     private static final String METHOD_NAME = "doit";
@@ -38,20 +40,12 @@ public class ChronicleWriterTest extends QueueTestCommon {
         chronicleWriter.execute();
 
         try (ChronicleQueue queue = ChronicleQueue.singleBuilder(dir).build()) {
-            StringBuilder sb = new StringBuilder();
-            @NotNull MethodReader mr = queue.createTailer().methodReader(Mocker.intercepting(MyInterface.class, "*", sb::append));
+            List<DTO> received = new ArrayList<>();
+            @NotNull MethodReader mr = queue.createTailer().methodReader((MyInterface) dto -> received.add(dto.deepCopy()));
             Assert.assertTrue(mr.readOne());
             Assert.assertTrue(mr.readOne());
             Assert.assertFalse(mr.readOne());
-            Assert.assertEquals("*doit[!net.openhft.chronicle.queue.internal.writer.ChronicleWriterTest$DTO {\n" +
-                    "  age: 19,\n" +
-                    "  name: Henry\n" +
-                    "}\n" +
-                    "]*doit[!net.openhft.chronicle.queue.internal.writer.ChronicleWriterTest$DTO {\n" +
-                    "  age: 42,\n" +
-                    "  name: Percy\n" +
-                    "}\n" +
-                    "]", sb.toString());
+            Assert.assertEquals(Arrays.asList(dto(new DTO(), 19, "Henry"), dto(new DTO(), 42, "Percy")), received);
         } finally {
             IOTools.deleteDirWithFiles(dir);
         }
@@ -63,15 +57,11 @@ public class ChronicleWriterTest extends QueueTestCommon {
         chronicleWriter.execute();
 
         try (ChronicleQueue queue = ChronicleQueue.singleBuilder(dir).build()) {
-            StringBuilder sb = new StringBuilder();
-            @NotNull MethodReader mr = queue.createTailer().methodReader(Mocker.intercepting(MyInterface.class, "*", sb::append));
+            List<DTO> received = new ArrayList<>();
+            @NotNull MethodReader mr = queue.createTailer().methodReader((MyInterface) dto -> received.add(dto.deepCopy()));
             Assert.assertTrue(mr.readOne());
             Assert.assertFalse(mr.readOne());
-            Assert.assertEquals("*doit[!net.openhft.chronicle.queue.internal.writer.ChronicleWriterTest$DTO {\n" +
-                    "  age: 42,\n" +
-                    "  name: Percy\n" +
-                    "}\n" +
-                    "]", sb.toString());
+            Assert.assertEquals(Collections.singletonList(dto(new DTO(), 42, "Percy")), received);
         } finally {
             IOTools.deleteDirWithFiles(dir);
         }
@@ -83,18 +73,23 @@ public class ChronicleWriterTest extends QueueTestCommon {
         chronicleWriter.execute();
 
         try (ChronicleQueue queue = ChronicleQueue.singleBuilder(dir).build()) {
-            StringBuilder sb = new StringBuilder();
-            @NotNull MethodReader mr = queue.createTailer().methodReader(Mocker.intercepting(MyInterface2.class, "*", sb::append));
+            List<DTO> received = new ArrayList<>();
+            @NotNull MethodReader mr = queue.createTailer().methodReader((MyInterface2) dto -> received.add(dto.deepCopy()));
             Assert.assertTrue(mr.readOne());
             Assert.assertFalse(mr.readOne());
-            Assert.assertEquals("*doit[!net.openhft.chronicle.queue.internal.writer.ChronicleWriterTest$DTO2 {\n" +
-                    "  age: 42,\n" +
-                    "  name: Percy\n" +
-                    "}\n" +
-                    "]", sb.toString());
+            Assert.assertEquals(Collections.singletonList(dto(new DTO2(), 42, "Percy")), received);
         } finally {
             IOTools.deleteDirWithFiles(dir);
         }
+    }
+
+    // Compare the messages as objects: their text form lists the fields in the order reflection reports them,
+    // which the JVM does not guarantee
+    private static <T extends DTO> T dto(T dto, int age, String name) {
+        final DTO fields = dto;
+        fields.age = age;
+        fields.name = name;
+        return dto;
     }
 
     private ChronicleWriter chronicleWriter(String interfaceName, String... files) {
