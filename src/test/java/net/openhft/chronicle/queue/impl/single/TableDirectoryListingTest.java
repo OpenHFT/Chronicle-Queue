@@ -122,20 +122,17 @@ public class TableDirectoryListingTest extends QueueTestCommon {
     public void failedDirectoryListingDoesNotResetPublishedBounds() {
         listing.onFileCreated(tempFile, 7);
 
-        final TableDirectoryListing failedListing = new TableDirectoryListing(
+        try (TableDirectoryListing failedListing = new TableDirectoryListing(
                 tablestore,
                 tempFile.toPath(),
                 ignored -> 0,
-                SystemTimeProvider.INSTANCE);
-        try {
+                SystemTimeProvider.INSTANCE)) {
             failedListing.init();
             final long refreshTime = failedListing.lastRefreshTimeMS();
             failedListing.refresh(true);
             assertEquals(7, failedListing.getMaxCreatedCycle());
             assertEquals(7, failedListing.getMinCreatedCycle());
             assertEquals(refreshTime, failedListing.lastRefreshTimeMS());
-        } finally {
-            failedListing.close();
         }
     }
 
@@ -238,12 +235,11 @@ public class TableDirectoryListingTest extends QueueTestCommon {
 
     @Test
     public void publishedModificationRefreshesAnotherListingsCurrentBounds() throws IOException {
-        final TableDirectoryListing secondListing = new TableDirectoryListing(
+        try (TableDirectoryListing secondListing = new TableDirectoryListing(
                 tablestore,
                 testDirectory.toPath(),
                 f -> Integer.parseInt(f.split("\\.")[0]),
-                SystemTimeProvider.INSTANCE);
-        try {
+                SystemTimeProvider.INSTANCE)) {
             secondListing.init();
             secondListing.refresh(true);
 
@@ -254,19 +250,16 @@ public class TableDirectoryListingTest extends QueueTestCommon {
             secondListing.refresh(false);
             assertEquals(7, secondListing.getMinCreatedCycle());
             assertEquals(7, secondListing.getMaxCreatedCycle());
-        } finally {
-            secondListing.close();
         }
     }
 
     @Test
     public void preOpenedListingsPublishBoundsFromSharedValues() throws IOException {
-        final TableDirectoryListing secondListing = new TableDirectoryListing(
+        try (TableDirectoryListing secondListing = new TableDirectoryListing(
                 tablestore,
                 testDirectory.toPath(),
                 f -> Integer.parseInt(f.split("\\.")[0]),
-                SystemTimeProvider.INSTANCE);
-        try {
+                SystemTimeProvider.INSTANCE)) {
             secondListing.init();
 
             final File cycleFive = new File(testDirectory, 5 + SingleChronicleQueue.SUFFIX);
@@ -281,19 +274,16 @@ public class TableDirectoryListingTest extends QueueTestCommon {
             listing.refresh(false);
             assertEquals(5, listing.getMinCreatedCycle());
             assertEquals(6, listing.getMaxCreatedCycle());
-        } finally {
-            secondListing.close();
         }
     }
 
     @Test
     public void lowerRecreatedCycleIsPublishedToAnotherOpenListing() throws IOException {
-        final TableDirectoryListing secondListing = new TableDirectoryListing(
+        try (TableDirectoryListing secondListing = new TableDirectoryListing(
                 tablestore,
                 testDirectory.toPath(),
                 f -> Integer.parseInt(f.split("\\.")[0]),
-                SystemTimeProvider.INSTANCE);
-        try {
+                SystemTimeProvider.INSTANCE)) {
             secondListing.init();
 
             final File cycleSix = new File(testDirectory, 6 + SingleChronicleQueue.SUFFIX);
@@ -309,8 +299,6 @@ public class TableDirectoryListingTest extends QueueTestCommon {
             secondListing.refresh(false);
             assertEquals(5, secondListing.getMinCreatedCycle());
             assertEquals(6, secondListing.getMaxCreatedCycle());
-        } finally {
-            secondListing.close();
         }
     }
 
@@ -436,11 +424,10 @@ public class TableDirectoryListingTest extends QueueTestCommon {
 
     @Test
     public void fileSystemListingDistinguishesMaximumCycleFromUnset() {
-        final DirectoryListing fileSystemListing = new FileSystemDirectoryListing(
+        try (DirectoryListing fileSystemListing = new FileSystemDirectoryListing(
                 testDirectory,
                 f -> Integer.parseInt(f.split("\\.")[0]),
-                SystemTimeProvider.INSTANCE);
-        try {
+                SystemTimeProvider.INSTANCE)) {
             fileSystemListing.refresh(true);
             assertEquals(DirectoryListing.UNSET_CYCLE, fileSystemListing.getMaxCreatedCycle());
             assertEquals(DirectoryListing.UNSET_CYCLE, fileSystemListing.getMinCreatedCycle());
@@ -450,8 +437,6 @@ public class TableDirectoryListingTest extends QueueTestCommon {
             assertEquals(Integer.MAX_VALUE, fileSystemListing.getMinCreatedCycle());
             assertThrows(IllegalStateException.class,
                     () -> fileSystemListing.onRoll(DirectoryListing.UNSET_CYCLE));
-        } finally {
-            fileSystemListing.close();
         }
     }
 
