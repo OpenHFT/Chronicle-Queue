@@ -136,6 +136,7 @@ public class StoreAppenderTest extends QueueTestCommon {
             time.set(2L * TEST_DAILY.lengthInMillis());
             appender.writeBytes(Bytes.from("cycle-2"));
 
+            // Windows can delete the roll only after its background unmapping has finished.
             BackgroundResourceReleaser.releasePendingResources();
             assertTrue("test precondition: oldest historical roll must be removable", oldestRoll.delete());
             queue.refreshDirectoryListing();
@@ -177,8 +178,8 @@ public class StoreAppenderTest extends QueueTestCommon {
                 advancingWriter.writeBytes(Bytes.from("cycle-1"));
                 publishedFile = advancingWriter.currentFile();
             }
+            // Windows can delete the roll only after its background unmapping has finished.
             BackgroundResourceReleaser.releasePendingResources();
-
             assertTrue("test precondition: published maximum must be removed", publishedFile.delete());
             final long stalledWritePositionBefore = ((StoreAppender) stalledWriter).store.writePosition();
             final Bytes<?> stalledBytes = ((StoreAppender) stalledWriter).wire().bytes();
@@ -190,8 +191,8 @@ public class StoreAppenderTest extends QueueTestCommon {
 
             // When wall time equals neither a newer nor the published cycle, an ordinary append
             // must still open the published maximum as existing-only and fail if it disappeared.
-            final IllegalStateException failure = assertThrows(IllegalStateException.class,
-                    () -> stalledWriter.writeBytes(Bytes.from("must-fail")));
+            final Bytes<?> message = Bytes.from("must-fail");
+            final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> stalledWriter.writeBytes(message));
             assertTrue(failure.toString(),
                     failure.getMessage().contains("Highest/current roll 1 disappeared"));
             assertFalse("failed append must not recreate the removed generation", publishedFile.exists());
@@ -230,8 +231,8 @@ public class StoreAppenderTest extends QueueTestCommon {
 
             // A first ordinary write follows the same existing-only rule as an already-live
             // appender when its target is the published maximum.
-            final IllegalStateException failure = assertThrows(IllegalStateException.class,
-                    () -> unusedAppender.writeBytes(Bytes.from("must-fail")));
+            final Bytes<?> message = Bytes.from("must-fail");
+            final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> unusedAppender.writeBytes(message));
             assertTrue(failure.toString(),
                     failure.getMessage().contains("Highest/current roll 1 disappeared"));
             assertFalse("failed append must not recreate the removed generation", publishedFile.exists());
@@ -427,21 +428,24 @@ public class StoreAppenderTest extends QueueTestCommon {
             assertEquals(1, queue.lastPublishedCycle());
         }
 
+        // This deletion control must await the background unmap before testing missing-roll recovery on Windows.
+        BackgroundResourceReleaser.releasePendingResources();
         assertTrue("test precondition: highest roll must be removed after every handle is closed",
                 highestRoll.delete());
         time.set(0);
 
-        final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> {
-            try (SingleChronicleQueue unexpectedlyOpened = SingleChronicleQueueBuilder.binary(directory)
-                    .timeProvider(time::get)
-                    .rollCycle(TEST_DAILY)
-                    .build()) {
-                assertFalse("the constructor must reject the missing current generation",
-                        unexpectedlyOpened.isClosed());
-            }
-        });
+        final SingleChronicleQueueBuilder builder = SingleChronicleQueueBuilder.binary(directory)
+                .timeProvider(time::get)
+                .rollCycle(TEST_DAILY);
+        final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> openAndClose(builder));
         assertTrue(failure.getMessage().contains("Highest/current roll 1 disappeared"));
         assertFalse("failed reopen must not recreate the removed current roll", highestRoll.exists());
+    }
+
+    private static void openAndClose(SingleChronicleQueueBuilder builder) {
+        try (SingleChronicleQueue queue = builder.build()) {
+            assertFalse("the constructor must reject the missing current generation", queue.isClosed());
+        }
     }
 
     @Test

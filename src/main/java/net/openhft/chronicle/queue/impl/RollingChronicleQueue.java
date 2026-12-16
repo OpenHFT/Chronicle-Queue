@@ -42,8 +42,6 @@ public interface RollingChronicleQueue extends ChronicleQueue {
     @Nullable
     SingleChronicleQueueStore storeForCycle(int cycle, final long epoch, boolean createIfAbsent, SingleChronicleQueueStore oldStore);
 
-    //! CycleOverflowTest#maximumUInt31CycleIsNotTreatedAsEmpty documents why callers must use the maximum cycle to
-    //! distinguish an empty Queue: Integer.MAX_VALUE is both the legacy public sentinel here and a valid UInt31 cycle.
     /**
      * Finds and returns the first cycle number in the queue.
      *
@@ -52,8 +50,6 @@ public interface RollingChronicleQueue extends ChronicleQueue {
      */
     int firstCycle();
 
-    //! StoreAppenderTest#deletingHighestRollWithMetadataFailsClosed demonstrates why the last cycle is the published
-    //! maximum, not a physical maximum that may move backwards after unsupported deletion of the current roll.
     /**
      * Finds and returns the highest cycle published by the queue.
      *
