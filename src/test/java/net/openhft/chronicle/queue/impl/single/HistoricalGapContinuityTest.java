@@ -46,8 +46,33 @@ public class HistoricalGapContinuityTest extends QueueTestCommon {
     private static final long INITIAL_EPOCH_MS = 18_000L * DAY_MS;
 
     @Test
+    public void explicitToEndOnEmptyQueueCancelsMissingCheckpoint() throws IOException {
+        final File dir = getTmpDir();
+        final SetTimeProvider clock = new SetTimeProvider(INITIAL_EPOCH_MS);
+        final Path roll;
+        try (SingleChronicleQueue queue = open(dir, clock, false, 2_000L);
+             ExcerptAppender writer = queue.createAppender()) {
+            writer.writeText("old");
+            roll = writer.currentFile().toPath();
+            try (ExcerptTailer reader = queue.createTailer("billing")) {
+                assertEquals("old", reader.readText());
+            }
+        }
+        BackgroundResourceReleaser.releasePendingResources();
+        Files.delete(roll);
+
+        try (SingleChronicleQueue queue = open(dir, clock, false, 2_000L);
+             ExcerptTailer reader = queue.createTailer("billing");
+             ExcerptAppender writer = queue.createAppender()) {
+            reader.toEnd();
+            writer.writeText("replacement");
+            assertEquals("replacement", reader.readText());
+            assertNull(reader.readText());
+        }
+    }
+
+    @Test
     public void namedTailerCrossesDeletedInteriorHistoricalRollWithSingleWarning() throws IOException {
-        Assume.assumeFalse(OS.isWindows());
         final File dir = getTmpDir();
         final SetTimeProvider clock = new SetTimeProvider(INITIAL_EPOCH_MS);
         final Path[] rolls = new Path[3];
@@ -270,7 +295,6 @@ public class HistoricalGapContinuityTest extends QueueTestCommon {
 
     @Test
     public void namedTailerWithNoRetainedSuccessorWaitsWithoutReplayingOrWarningUntilPublished() throws IOException {
-        Assume.assumeFalse(OS.isWindows());
         final File dir = getTmpDir();
         final SetTimeProvider clock = new SetTimeProvider(INITIAL_EPOCH_MS);
         final Path[] rolls = new Path[3];

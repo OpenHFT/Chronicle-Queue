@@ -84,6 +84,7 @@ class StoreTailer extends AbstractCloseable
     private boolean readAfterReplicaAcknowledged;
     @NotNull
     private TailerState state = UNINITIALISED;
+    private boolean resumePending;
     private long indexAtCreation = Long.MIN_VALUE;
     private boolean readingDocumentFound = false;
     private boolean striding = false;
@@ -117,7 +118,9 @@ class StoreTailer extends AbstractCloseable
             if (indexUpdater == null) {
                 toStart();
             } else {
-                moveToIndex(indexUpdater.index().getVolatileValue());
+                // Only retry a checkpoint present at open. Another reader may advance the shared index before our first read.
+                final long checkpoint = indexUpdater.index().getVolatileValue();
+                resumePending = !moveToIndex(checkpoint) && checkpoint > 0 && state == UNINITIALISED;
             }
             finalizer = Jvm.isResourceTracing() ? new Finalizer() : null;
             error = false;
@@ -366,13 +369,11 @@ class StoreTailer extends AbstractCloseable
         for (int i = 0; i < 1000; i++) {
             switch (state) {
                 case UNINITIALISED:
-                    if (indexUpdater != null && direction == FORWARD) {
-                        final long checkpoint = index();
-                        if (checkpoint > 0) {
-                            if (!resumeNamedTailer(checkpoint))
-                                return false;
-                            break;
-                        }
+                    if (resumePending && direction == FORWARD) {
+                        if (!resumeNamedTailer(index()))
+                            return false;
+                        resumePending = false;
+                        break;
                     }
                     final long firstIndex = queue.firstIndex();
                     if (firstIndex == Long.MAX_VALUE)
@@ -833,6 +834,7 @@ class StoreTailer extends AbstractCloseable
     @Override
     public boolean moveToIndex(final long index) {
         throwExceptionIfClosed();
+        resumePending = false;
 
         if (moveToState.canReuseLastIndexMove(index, state, direction, queue, privateWire())) {
             return setAddress(true);
@@ -1028,6 +1030,7 @@ class StoreTailer extends AbstractCloseable
         if (context.isPresent())
             throw new IllegalStateException("Cannot move tailer to start during document reading");
 
+        resumePending = false;
         try {
             return doToStart();
         } catch (MissingStoreFileException e) {
@@ -1221,6 +1224,7 @@ class StoreTailer extends AbstractCloseable
         if (context.isPresent())
             throw new IllegalStateException("Cannot move tailer to end during document reading");
 
+        resumePending = false;
         if (direction.equals(TailerDirection.BACKWARD)) {
             return callOriginalToEnd();
         }
