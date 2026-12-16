@@ -29,6 +29,76 @@ import static org.junit.Assert.fail;
 public class ActiveDocumentCloseOwnershipTest extends QueueTestCommon {
 
     @Test
+    public void queueCloseWaitsForDocumentAppendLockCheck() throws Exception {
+        closeDuringAppendLockCheck(false);
+    }
+
+    @Test
+    public void queueCloseWaitsForIndexedAppendLockCheck() throws Exception {
+        closeDuringAppendLockCheck(true);
+    }
+
+    private void closeDuringAppendLockCheck(boolean indexed) throws Exception {
+        expectException("ms waiting for active documents");
+        final CountDownLatch checking = new CountDownLatch(1);
+        final CountDownLatch resume = new CountDownLatch(1);
+        final AtomicBoolean released = new AtomicBoolean();
+        final WriteLock lock = new NoOpWriteLock() {
+            @Override
+            public boolean locked() {
+                checking.countDown();
+                try {
+                    assertTrue(resume.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                }
+                assertFalse("Append lock was released during its first read", released.get());
+                return true;
+            }
+
+            @Override
+            public void close() {
+                released.set(true);
+            }
+        };
+        final SingleChronicleQueueBuilder builder = new SingleChronicleQueueBuilder() {
+            @Override
+            public WriteLock appendLock() {
+                return lock;
+            }
+        };
+        final ExecutorService pool = Executors.newSingleThreadExecutor();
+        final SingleChronicleQueue queue = builder.path(getTmpDir()).testBlockSize().timeoutMS(100L).build();
+        try {
+            final StoreAppender writer = (StoreAppender) queue.createAppender();
+            writer.singleThreadedCheckDisabled(true);
+            final Future<?> attempt = pool.submit(() -> {
+                try {
+                    if (indexed)
+                        writer.writeBytes(0L, Bytes.empty());
+                    else
+                        writer.writingDocument().close();
+                    fail("A held append lock must reject the write");
+                } catch (IllegalStateException expected) {
+                    assertTrue(expected.toString(), expected.getMessage().contains("locked: unable to append"));
+                }
+            });
+            assertTrue(checking.await(5, TimeUnit.SECONDS));
+            queue.close();
+            assertFalse("Close must be deferred until the lock check returns", released.get());
+            resume.countDown();
+            attempt.get(5, TimeUnit.SECONDS);
+            assertTrue("Rejected write must release ownership", released.get());
+            assertTrue(writer.isClosed());
+        } finally {
+            resume.countDown();
+            queue.close();
+            shutdownPool(pool);
+        }
+    }
+
+    @Test
     public void queueCloseDuringActiveWriteLetsOwnerCommitReleasesLockAndRefusesNewWriters() throws Exception {
         final File dir = getTmpDir();
         final ExecutorService pool = Executors.newFixedThreadPool(2);

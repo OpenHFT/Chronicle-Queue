@@ -540,14 +540,14 @@ class StoreAppender extends AbstractCloseable
                 throw new ClosedIllegalStateException(getClass().getName() + " closing for " + current.getName(), closedHere);
             }
         }
-        // we allow the sink process to write metaData
-        checkAppendLock(metaData);
         final boolean outer = !nestedByActiveOwner && count == 0;
         if (outer) {
             ownership.begin();
         }
         count++;
         try {
+            // The append lock reads mapped metadata, so ownership must cover the check itself.
+            checkAppendLock(metaData);
             return prepareAndReturnWriteContext(metaData);
         } catch (Throwable t) {
             count--;
@@ -860,9 +860,9 @@ class StoreAppender extends AbstractCloseable
         if (isClosing() || queue.isCloseInitiated()) {
             throw new ClosedIllegalStateException(getClass().getName() + " closing for " + Thread.currentThread().getName(), closedHere);
         }
-        checkAppendLock();
         ownership.begin();
         try {
+            checkAppendLock();
             writeLock.lock();
             try {
                 writeBytesInternal(index, bytes);
