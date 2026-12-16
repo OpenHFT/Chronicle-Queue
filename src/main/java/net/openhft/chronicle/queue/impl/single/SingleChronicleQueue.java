@@ -72,6 +72,8 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     public static final String INDEX_LOCK_FORMAT = "index.%s.lock";
     public static final String INDEX_VERSION_FORMAT = "index.%s.version";
 
+    // Read once so the JIT can remove ownership tracking from the default poll and write paths.
+    static final boolean DRAIN_ACTIVE_DOCUMENTS = Jvm.getBoolean("chronicle.queue.drainActiveDocuments");
     private static final boolean SHOULD_CHECK_CYCLE = Jvm.getBoolean("chronicle.queue.checkrollcycle");
     static final int WARN_SLOW_APPENDER_MS = Jvm.getInteger("chronicle.queue.warnSlowAppenderMs", 100);
 
@@ -110,6 +112,11 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     @NotNull
     private final BiFunction<RollingChronicleQueue, Wire, SingleChronicleQueueStore> storeFactory;
     private final Set<Closeable> closers = Collections.newSetFromMap(new IdentityHashMap<>());
+    private final Object closeDrainLock = DRAIN_ACTIVE_DOCUMENTS ? new Object() : null;
+    private volatile boolean closeInitiated;
+    private volatile boolean queueTeardownStarted;
+    // Guarded by closeDrainLock until the last outstanding document closes.
+    private Thread deferredCloser;
     private final boolean readOnly;
     @NotNull
     private final CycleCalculator cycleCalculator;
@@ -953,45 +960,139 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
      * @param key the Closeable to add to the close listeners
      */
     public <T> void addCloseListener(Closeable key) {
+        boolean closeImmediately = false;
         synchronized (closers) {
-            if (!closers.isEmpty())
-                closers.removeIf(Closeable::isClosed);
-            closers.add(key);
+            if (!DRAIN_ACTIVE_DOCUMENTS) {
+                if (!closers.isEmpty())
+                    closers.removeIf(Closeable::isClosed);
+                closers.add(key);
+                return;
+            }
+            if (queueTeardownStarted) {
+                closeImmediately = true;
+            } else {
+                if (!closers.isEmpty())
+                    closers.removeIf(SingleChronicleQueue::canPruneCloser);
+                closers.add(key);
+            }
         }
+        if (closeImmediately)
+            closeQuietly(key);
     }
 
-    /**
-     * Performs the closing operations for this queue. All resources are closed in a synchronized
-     * block, and special care is taken to close the event loop and other important components.
-     */
+    private static boolean canPruneCloser(final Closeable c) {
+        if (!c.isClosed())
+            return false;
+        if (c instanceof StoreAppender)
+            return !((StoreAppender) c).ownership.activeForQueueClose(null);
+        if (c instanceof StoreTailer)
+            return !((StoreTailer) c).ownership.activeForQueueClose(null);
+        return true;
+    }
+
+    boolean isCloseInitiated() {
+        // Subclasses can still append during their own cleanup before calling super.performClose().
+        return closeInitiated || (getClass() == SingleChronicleQueue.class && isClosing());
+    }
+
+    void onHandleOperationEnded() {
+        synchronized (closeDrainLock) {
+            closeDrainLock.notifyAll();
+            if (deferredCloser == null || hasActiveDocuments(deferredCloser))
+                return;
+            deferredCloser = null;
+            queueTeardownStarted = true;
+        }
+        finishQueueClose();
+    }
+
+    private boolean hasActiveDocuments(Thread caller) {
+        synchronized (closers) {
+            for (Closeable c : closers) {
+                if (c instanceof StoreAppender && ((StoreAppender) c).ownership.activeForQueueClose(caller))
+                    return true;
+                if (c instanceof StoreTailer && ((StoreTailer) c).ownership.activeForQueueClose(caller))
+                    return true;
+            }
+        }
+        return false;
+    }
+
     @Override
     protected void performClose() {
+        if (!DRAIN_ACTIVE_DOCUMENTS) {
+            finishQueueClose();
+            return;
+        }
+        closeInitiated = true;
+        final Thread caller = Thread.currentThread();
+        final long timeout = Math.max(100L, timeoutMS);
+        final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout);
+        synchronized (closeDrainLock) {
+            while (hasActiveDocuments(caller)) {
+                final long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) {
+                    deferredCloser = caller;
+                    Jvm.warn().on(getClass(), "Timed out after " + timeout + " ms waiting for active documents. Deferring close of " + path);
+                    return;
+                }
+                try {
+                    TimeUnit.NANOSECONDS.timedWait(closeDrainLock, remaining);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    // The final owner may have signalled while wait was reacquiring the monitor.
+                    if (!hasActiveDocuments(caller))
+                        break;
+                    deferredCloser = caller;
+                    Jvm.warn().on(getClass(), "Interrupted while waiting for active documents. Deferring close of " + path);
+                    return;
+                }
+            }
+            queueTeardownStarted = true;
+        }
+        finishQueueClose();
+    }
+
+    private void finishQueueClose() {
         synchronized (metaStoreMap) {
             metaStoreMapClosed = true;
             metaStoreMap.values().forEach(Closeable::closeQuietly);
             metaStoreMap.clear();
         }
-        synchronized (closers) {
-            closers.forEach(Closeable::closeQuietly);
-            closers.clear();
-
-            // must be closed after closers.
-            closeQuietly(
-                    createAppenderCondition,
-                    directoryListing,
-                    lastAcknowledgedIndexReplicated,
-                    lastIndexReplicated,
-                    lastIndexMSynced,
-                    writeLock,
-                    appendLock,
-                    pool,
-                    metaStore);
-            closeQuietly(storeSupplier);
+        if (DRAIN_ACTIVE_DOCUMENTS) {
+            final List<Closeable> toClose;
+            synchronized (closers) {
+                toClose = new ArrayList<>(closers);
+                closers.clear();
+            }
+            toClose.forEach(Closeable::closeQuietly);
+            closeQueueResources();
+        } else {
+            synchronized (closers) {
+                closers.forEach(Closeable::closeQuietly);
+                closers.clear();
+                closeQueueResources();
+            }
         }
 
         // close it if we created it.
         if (eventLoop instanceof OnDemandEventLoop)
             eventLoop.close();
+    }
+
+    private void closeQueueResources() {
+        // must be closed after closers.
+        closeQuietly(
+                createAppenderCondition,
+                directoryListing,
+                lastAcknowledgedIndexReplicated,
+                lastIndexReplicated,
+                lastIndexMSynced,
+                writeLock,
+                appendLock,
+                pool,
+                metaStore);
+        closeQuietly(storeSupplier);
     }
 
     /**
