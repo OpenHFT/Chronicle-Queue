@@ -6,6 +6,7 @@ package net.openhft.chronicle.queue.impl.single;
 import net.openhft.chronicle.bytes.Bytes;
 import net.openhft.chronicle.bytes.BytesUtil;
 import net.openhft.chronicle.bytes.MappedBytes;
+import net.openhft.chronicle.core.Jvm;
 import net.openhft.chronicle.core.OS;
 import net.openhft.chronicle.core.time.SetTimeProvider;
 import net.openhft.chronicle.queue.ExcerptAppender;
@@ -48,6 +49,21 @@ public class RecentRollBackfillTest extends QueueTestCommon {
 
     private SingleChronicleQueue open(File dir) {
         return SingleChronicleQueueBuilder.binary(dir).rollCycle(TEST4_DAILY).timeProvider(time).build();
+    }
+
+    @Test
+    public void defaultExactWritesSkipRecoveryState() {
+        System.clearProperty(RecentRollBackfill.PROPERTY);
+        try (SingleChronicleQueue q = open(getTmpDir()); StoreAppender app = (StoreAppender) q.createAppender()) {
+            assertThrows(IllegalStateException.class, app::recentRollBackfill);
+            app.writeBytes(0, Bytes.from("first"));
+            app.writeBytes(1, Bytes.from("second"));
+            assertNull(Jvm.getValue(app, "lastExactStore"));
+            assertNull(Jvm.getValue(app, "lastExactFileKey"));
+            assertEquals(1, q.lastIndex());
+            System.setProperty(RecentRollBackfill.PROPERTY, "true");
+            assertThrows(IllegalStateException.class, app::recentRollBackfill);
+        }
     }
 
     @Test

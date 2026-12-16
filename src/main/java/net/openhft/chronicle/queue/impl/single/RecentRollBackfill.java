@@ -19,6 +19,7 @@ import static net.openhft.chronicle.wire.Wires.*;
 
 /** One source-side replay from a connected sink, starting at sequence zero of a recent roll. */
 public final class RecentRollBackfill {
+    /** Disabled by default. Enable before opening appenders and keep enabled through recovery, including restarts. */
     public static final String PROPERTY = "chronicle.queue.recoverSealedRollsFromSink";
     private final SingleChronicleQueue queue;
     private final StoreAppender appender;
