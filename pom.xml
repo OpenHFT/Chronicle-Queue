@@ -66,6 +66,9 @@
         <dependency>
             <groupId>net.openhft</groupId>
             <artifactId>chronicle-wire</artifactId>
+            <!-- //! The BOM still selects Wire 2026.11 without ContextListener. ContextListenerCoreTest needs Wire #1330.
+                 Remove this pin once the BOM carries the listener API. -->
+            <version>2026.12-SNAPSHOT</version>
         </dependency>
 
         <dependency>
