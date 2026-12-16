@@ -83,6 +83,9 @@ class StoreAppender extends AbstractCloseable
 
     private long positionOfHeader = 0;
     private long lastIndex = Long.MIN_VALUE;
+    //! defaultExactWritesSkipRecoveryState checks that normal appends do not pay for replay file identity checks.
+    //! Capture the switch before inspecting rolls so a later property change cannot mix recovery and ordinary cursors.
+    private final boolean recoverSealedRolls = Jvm.getBoolean(RecentRollBackfill.PROPERTY);
     private SingleChronicleQueueStore lastExactStore;
     private Object lastExactFileKey;
     private long lastExactIndex;
@@ -160,8 +163,10 @@ class StoreAppender extends AbstractCloseable
                             break;
                         }
                     }
-                    //! The inspected store is released immediately. Resetting it from the physical tail here can
-                    //! mistake a ready, unacknowledged recovery frame for a published sequence after restart.
+                    //! replayAfterSealMovedAndBeforePublicationRequiresMatchingBytes needs the published sequence on
+                    //! recovery restart. The ordinary cursor keeps the original physical-tail reset.
+                    if (!recoverSealedRolls && wire != null)
+                        resetPosition();
                     scannedCycle = cycle;
 
                     // Don't hold the back-scan's store open; the first write re-acquires it
@@ -500,7 +505,7 @@ class StoreAppender extends AbstractCloseable
         wire.pauser(queue.pauserSupplier.get());
         //! replayAfterSealMovedAndBeforePublicationRequiresMatchingBytes reopens after a crash between the
         //! seal CAS and publication. Inspection must pair the published position with its own sequence.
-        if (createStrategy == WireStoreSupplier.CreateStrategy.READ_ONLY)
+        if (recoverSealedRolls && createStrategy == WireStoreSupplier.CreateStrategy.READ_ONLY)
             resetPosition(store.lastPublishedSequenceNumber(wire));
         else
             resetPosition();
@@ -1480,7 +1485,7 @@ class StoreAppender extends AbstractCloseable
     @Override
     public RecentRollBackfill recentRollBackfill() {
         throwExceptionIfClosed();
-        if (!Jvm.getBoolean(RecentRollBackfill.PROPERTY))
+        if (!recoverSealedRolls || !Jvm.getBoolean(RecentRollBackfill.PROPERTY))
             throw new IllegalStateException("Recent roll backfill requires " + RecentRollBackfill.PROPERTY);
         return new RecentRollBackfill(queue, this);
     }
@@ -1526,7 +1531,8 @@ class StoreAppender extends AbstractCloseable
         //! Preserve the recent-roll verified-prefix fast path and the target branch's interrupted-first-header recovery.
         //! Choosing either side alone drops the other's restart guarantee; RecentRollBackfillTest and
         //! ExactFirstHeaderRecoveryTest exercise these independent paths together.
-        ExactIndexState exactIndexState = canWriteNextOpenIndex(cycle, index)
+        //! defaultExactWritesSkipRecoveryState keeps the ordinary read-only preflight when replay is disabled.
+        ExactIndexState exactIndexState = recoverSealedRolls && canWriteNextOpenIndex(cycle, index)
                 ? new ExactIndexState(true, lastExactPosition, sequenceNumber - 1, sequenceNumber - 1, NOT_INITIALIZED)
                 : exactIndexStateWithoutMutation(cycle, sequenceNumber, bytes);
         //! ExactFirstHeaderRecoveryTest#exactAppendRecoversInterruptedFirstHeaderAfterRestart reproduces a replicated
@@ -1619,12 +1625,16 @@ class StoreAppender extends AbstractCloseable
         prepareExactIndexRecovery(index);
 
         writeBytesInternal(bytes, false);
-        if (lastExactStore != store) {
-            lastExactStore = store;
-            lastExactFileKey = fileKey(store.file());
+        //! Guard population too. Otherwise the first ordinary write still stats the file and retains a store
+        //! even when the cache cannot be used. See defaultExactWritesSkipRecoveryState.
+        if (recoverSealedRolls) {
+            if (lastExactStore != store) {
+                lastExactStore = store;
+                lastExactFileKey = fileKey(store.file());
+            }
+            lastExactIndex = index;
+            lastExactPosition = store.writePosition();
         }
-        lastExactIndex = index;
-        lastExactPosition = store.writePosition();
         //assert !QueueSystemProperties.CHECK_INDEX || checkWritePositionHeaderNumber();
 
         headerNumber = wire.headerNumber();

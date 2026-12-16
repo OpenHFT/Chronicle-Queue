@@ -804,6 +804,7 @@ public class ContextListenerCoreTest extends QueueTestCommon {
         // Replay the same prefix a connected sink sends, including the listener's context record.
         AtomicInteger callbacks = new AtomicInteger();
 
+        String previous = System.setProperty(RecentRollBackfill.PROPERTY, "true");
         try (SingleChronicleQueue queue = builder(getTmpDir())
                 .contextListener(Events.class, writer -> {
                     callbacks.incrementAndGet();
@@ -823,8 +824,6 @@ public class ContextListenerCoreTest extends QueueTestCommon {
             try {
                 long recoveryIndex = queue.rollCycle().toIndex(historicalCycle, 2);
                 assertThrows(ExactWriteBoundaryException.class, () -> appender.writeBytes(recoveryIndex, recovered));
-                String previous = System.getProperty(RecentRollBackfill.PROPERTY);
-                System.setProperty(RecentRollBackfill.PROPERTY, "true");
                 try (ExcerptTailer tailer = queue.createTailer()) {
                     RecentRollBackfill replay = appender.recentRollBackfill();
                     for (int i = 0; i < 2; i++) {
@@ -834,11 +833,6 @@ public class ContextListenerCoreTest extends QueueTestCommon {
                         }
                     }
                     replay.write(recoveryIndex, recovered);
-                } finally {
-                    if (previous == null)
-                        System.clearProperty(RecentRollBackfill.PROPERTY);
-                    else
-                        System.setProperty(RecentRollBackfill.PROPERTY, previous);
                 }
             } finally {
                 recovered.releaseLast();
@@ -849,6 +843,11 @@ public class ContextListenerCoreTest extends QueueTestCommon {
             appender.writeMessage("message", "following");
             assertEquals(ordinaryContext, appender.contextCount());
             assertEquals(2, callbacks.get());
+        } finally {
+            if (previous == null)
+                System.clearProperty(RecentRollBackfill.PROPERTY);
+            else
+                System.setProperty(RecentRollBackfill.PROPERTY, previous);
         }
     }
 
