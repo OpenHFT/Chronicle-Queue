@@ -25,6 +25,7 @@ import net.openhft.chronicle.queue.*;
 import net.openhft.chronicle.queue.impl.*;
 import net.openhft.chronicle.queue.impl.single.namedtailer.IndexUpdater;
 import net.openhft.chronicle.queue.impl.single.namedtailer.IndexUpdaterFactory;
+import net.openhft.chronicle.queue.impl.table.ReadonlyTableStore;
 import net.openhft.chronicle.queue.impl.table.SingleTableStore;
 import net.openhft.chronicle.queue.internal.AnalyticsHolder;
 import net.openhft.chronicle.threads.DiskSpaceMonitor;
@@ -36,6 +37,7 @@ import org.jetbrains.annotations.Nullable;
 import java.io.*;
 import java.security.SecureRandom;
 import java.text.ParseException;
+import java.time.DateTimeException;
 import java.time.ZoneId;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -50,6 +52,7 @@ import static java.util.Collections.singletonMap;
 import static net.openhft.chronicle.core.io.Closeable.closeQuietly;
 import static net.openhft.chronicle.queue.TailerDirection.BACKWARD;
 import static net.openhft.chronicle.queue.TailerDirection.NONE;
+import static net.openhft.chronicle.queue.impl.single.DirectoryListing.UNSET_CYCLE;
 import static net.openhft.chronicle.wire.Wires.SPB_HEADER_SIZE;
 import static net.openhft.chronicle.wire.Wires.acquireBytesScoped;
 
@@ -74,6 +77,12 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
 
     private static final boolean SHOULD_CHECK_CYCLE = Jvm.getBoolean("chronicle.queue.checkrollcycle");
     static final int WARN_SLOW_APPENDER_MS = Jvm.getInteger("chronicle.queue.warnSlowAppenderMs", 100);
+    //! ContextListenerCoreTest#secondAppenderReentryFailsImmediatelyAndReleasesTheQueueLock,
+    //! #secondQueueInstanceOnSamePathFailsImmediatelyDuringCallback,
+    //! #symlinkAliasCannotBypassCallbackGuard and #otherThreadUsingSamePathFailsImmediatelyDuringCallback
+    //! require JVM-wide ownership keyed by canonical real path; a per-instance or thread-local guard
+    //! can wait on the callback's already-held cross-process write lock instead of rejecting the escape.
+    private static final Map<String, Thread> ACTIVE_CONTEXT_LISTENER_CALLBACKS = new ConcurrentHashMap<>();
 
     @NotNull
     protected final EventLoop eventLoop;
@@ -87,6 +96,8 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     @NotNull
     final File path;
     final String fileAbsolutePath;
+    @Nullable
+    private volatile String contextListenerCallbackKey;
     // Cache misses and close synchronize on the map; cache hits are lock-free.
     @SuppressWarnings("rawtypes")
     private final Map<BytesStore, LongValue> metaStoreMap = new ConcurrentHashMap<>();
@@ -96,6 +107,9 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     private final StoreSupplier storeSupplier;
     private final long epoch;
     private final boolean isBuffered;
+    //! ContextListenerCoreTest#rejectsEveryUnsupportedEffectiveQueueMode pins classification, while
+    //! #rejectsEncodedAndEncryptedBuilderModes exercises effective builder encryption and encoding.
+    private final boolean encodedOrEncrypted;
     @NotNull
     private final WireType wireType;
     private final long blockSize;
@@ -131,6 +145,10 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     @NotNull
     private final RollCycle rollCycle;
     final AppenderListener appenderListener;
+    @NotNull
+    //! ContextListenerCoreTest#notifiesEachAppenderWithItsOwnContextOncePerRoll requires Queue-level
+    //! configuration to create independent lifecycle state for every appender.
+    private final ContextListenerState contextListenerState;
     protected int sourceId;
     private int cycleFileRenamed = -1;
     @NotNull
@@ -159,6 +177,9 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
             storeSupplier = new StoreSupplier();
             pool = WireStorePool.withSupplier(storeSupplier, storeFileListener);
             isBuffered = BufferMode.Asynchronous == builder.writeBufferMode();
+            //! ContextListenerCoreTest#rejectsEncodedAndEncryptedBuilderModes requires retaining effective builder
+            //! encryption/encoding state because listener registration may occur only after Queue construction.
+            encodedOrEncrypted = builder.key() != null || builder.encodingSupplier() != null;
             path = builder.path();
             if (!builder.readOnly())
                 //noinspection ResultOfMethodCallIgnored
@@ -189,8 +210,15 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
             }
             readOnly = builder.readOnly();
             appenderListener = builder.appenderListener();
+            //! ContextListenerCoreTest#writesContextBeforeDataAndAllowsRetainingWriter and
+            //! #listenerRemainsCallerOwned require the Queue to retain configuration while each
+            //! appender receives its own state; the caller-owned listener itself is never closed.
+            contextListenerState = builder.contextListenerState();
 
-            if (metaStore.readOnly()) {
+            //! ReadonlyNamedTailerIndexesTest#readOnlyRequestWithMetadataUsesPersistedDirectoryListing
+            //! distinguishes a missing metadata table from a read-only mapped table; only the former
+            //! needs filesystem discovery, avoiding a directory scan on every read-only tail poll.
+            if (metaStore instanceof ReadonlyTableStore) {
                 this.directoryListing = new FileSystemDirectoryListing(path, fileNameToCycleFunction(), time);
             } else {
                 this.directoryListing = readOnly
@@ -243,6 +271,26 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
             close();
             throw Jvm.rethrow(t);
         }
+    }
+
+    void validateContextListenerCompatibility() {
+        validateContextListenerCompatibility(encodedOrEncrypted, isBuffered, doubleBuffer);
+    }
+
+    static void validateContextListenerCompatibility(boolean encodedOrEncrypted,
+                                                     boolean asynchronous,
+                                                     boolean doubleBuffered) {
+        //! ContextListenerCoreTest#rejectsEveryUnsupportedEffectiveQueueMode and #rejectsDoubleBuffering pin each
+        //! classification branch; the listener must target the same synchronous Wire as its triggering document.
+        if (encodedOrEncrypted)
+            throw new UnsupportedOperationException(
+                    "contextListener is not supported on encoded or encrypted Enterprise queues");
+        if (asynchronous)
+            throw new UnsupportedOperationException(
+                    "contextListener is not supported on asynchronous Enterprise write buffers");
+        if (doubleBuffered)
+            throw new UnsupportedOperationException(
+                    "contextListener is not supported with double buffering");
     }
 
     /**
@@ -344,8 +392,7 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     }
 
     /**
-     * Refreshes the directory listing, ensuring it is up-to-date.
-     * Throws an exception if the queue has been closed.
+     * {@inheritDoc}
      */
     @Override
     public void refreshDirectoryListing() {
@@ -459,6 +506,9 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                 if (commonStore != null)
                     sb.append(commonStore.dump(wireType));
             }
+            // Incrementing past Integer.MAX_VALUE would wrap back to Integer.MIN_VALUE.
+            if (i == max)
+                break;
         }
         return sb.toString();
     }
@@ -635,6 +685,58 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
         return storeFileListener;
     }
 
+    @NotNull
+    ContextListenerState newContextListenerState(
+            StoreAppender appender, StoreAppender.StoreAppenderContext context) {
+        return contextListenerState.forAppender(appender, context);
+    }
+
+    void enterContextListenerCallback() {
+        final Thread currentThread = Thread.currentThread();
+        final String callbackKey = contextListenerCallbackKey();
+        //! secondQueueInstanceOnSamePathFailsImmediatelyDuringCallback mutation-times out if this
+        //! path-scoped guard is removed and a second Queue blocks on the non-reentrant write lock.
+        final Thread existing = ACTIVE_CONTEXT_LISTENER_CALLBACKS.putIfAbsent(
+                callbackKey, currentThread);
+        if (existing != null)
+            throw new IllegalStateException("A Queue context listener callback is already active for " +
+                    callbackKey + " on thread " + existing.getName());
+    }
+
+    void exitContextListenerCallback() {
+        ACTIVE_CONTEXT_LISTENER_CALLBACKS.remove(contextListenerCallbackKey(), Thread.currentThread());
+    }
+
+    void throwIfContextListenerCallbackActive() {
+        //! ContextListenerCoreTest#appenderWriteFromListenerFailsFast,
+        //! #capturedAppenderRollbackFromListenerFailsFast, #capturedAppenderNormalisationFromListenerFailsFast,
+        //! #capturedAppenderWireAccessFromListenerFailsFast and #capturedAppenderIndexWireAccessFromListenerFailsFast
+        //! require rejection before every public mutation or mutable-Wire escape performs a side effect.
+        if (ACTIVE_CONTEXT_LISTENER_CALLBACKS.containsKey(contextListenerCallbackKey()))
+            throw new IllegalStateException("Cannot enter a Queue appender from a context listener callback; " +
+                    "write through the supplied method writer instead");
+    }
+
+    private String contextListenerCallbackKey() {
+        String callbackKey = contextListenerCallbackKey;
+        if (callbackKey != null)
+            return callbackKey;
+        synchronized (this) {
+            callbackKey = contextListenerCallbackKey;
+            if (callbackKey == null) {
+                //! ContextListenerCoreTest#symlinkAliasCannotBypassCallbackGuard requires a canonical real-path
+                //! key. Resolve and cache it on first appender/callback use so ordinary Queue construction does not
+                //! acquire a new filesystem lookup or failure mode solely for the optional listener feature.
+                try {
+                    contextListenerCallbackKey = callbackKey = path.toPath().toRealPath().toString();
+                } catch (IOException e) {
+                    throw new UncheckedIOException("Unable to resolve Queue callback path " + path, e);
+                }
+            }
+        }
+        return callbackKey;
+    }
+
     // used by enterprise CQ
     WireStoreSupplier storeSupplier() {
         return storeSupplier;
@@ -663,6 +765,9 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     @NotNull
     ExcerptAppender acquireThreadLocalAppender(@NotNull SingleChronicleQueue queue) {
         queue.throwExceptionIfClosed();
+        //! ContextListenerCoreTest#acquireAppenderFromListenerFailsFast pre-populates the thread-local
+        //! cache and requires this shared path to reject before returning or constructing an appender.
+        queue.throwIfContextListenerCallbackActive();
         if (queue.readOnly)
             throw new IllegalStateException("Can't append to a read-only chronicle");
 
@@ -685,6 +790,9 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     @Override
     public ExcerptAppender createAppender() {
         throwExceptionIfClosed();
+        //! ContextListenerCoreTest#appenderCreationFromListenerFailsFast mutation-times out if a
+        //! callback can create a second appender and wait on the outer write's non-reentrant lock.
+        throwIfContextListenerCallbackActive();
 
         if (readOnly)
             throw new IllegalStateException("Can't append to a read-only chronicle");
@@ -947,6 +1055,18 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
         return pool.listCyclesBetween(lowerCycle, upperCycle);
     }
 
+    NavigableSet<Long> listFreshPhysicalCycles() {
+        //! StoreAppenderTest#cachedCycleTreeDoesNotHideMalformedPhysicalRoll and
+        //! #duplicateLogicalCycleFilenameFailsNormalisationWithoutMutation require constructor and completion scans
+        //! to bypass the directory-modification cache and validate every current .cq4 filename. A cached endpoint
+        //! match is not a physical snapshot because external maintenance does not update listing.modCount.
+        return storeSupplier.freshPhysicalCycles();
+    }
+
+    void evictCachedCycleMapping(int cycle) {
+        storeSupplier.evictCycleMapping(cycle);
+    }
+
     /**
      * Adds a {@link Closeable} listener that will be closed when this queue is closed.
      *
@@ -964,6 +1084,17 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
      * Performs the closing operations for this queue. All resources are closed in a synchronized
      * block, and special care is taken to close the event loop and other important components.
      */
+    @Override
+    protected void assertCloseable() {
+        //! queueCloseFromListenerFailsBeforeTeardownAndReleasesTheLock prevents callback code from
+        //! closing stores and locks still owned by the outer application write.
+        final String callbackKey = contextListenerCallbackKey;
+        if (callbackKey != null && ACTIVE_CONTEXT_LISTENER_CALLBACKS.containsKey(callbackKey))
+            throw new IllegalStateException(
+                    "Cannot close a Queue from a context listener callback; return from the callback first");
+        super.assertCloseable();
+    }
+
     @Override
     protected void performClose() {
         synchronized (metaStoreMap) {
@@ -1043,8 +1174,8 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
      */
     @Override
     public long firstIndex() {
-        int cycle = firstCycle();
-        if (cycle == Integer.MAX_VALUE)
+        final int cycle = firstPublishedCycle();
+        if (cycle == UNSET_CYCLE)
             return Long.MAX_VALUE;
 
         return rollCycle().toIndex(cycle, 0);
@@ -1121,7 +1252,22 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
      */
     @Override
     public int firstCycle() {
+        final int firstCycle = firstPublishedCycle();
+        return firstCycle == UNSET_CYCLE ? Integer.MAX_VALUE : firstCycle;
+    }
+
+    // firstCycle() returns Integer.MAX_VALUE for both an empty queue and a real roll at that cycle.
+    // Use UNSET_CYCLE internally so we can tell the two cases apart.
+    int firstPublishedCycle() {
         setFirstAndLastCycle();
+        return directoryListing.getMinCreatedCycle();
+    }
+
+    int firstPublishedCycleWithoutRefresh() {
+        //! StoreAppenderTest#corruptedEofNormalisationCursorFailsBeforeMutation requires completion to validate its
+        //! persisted cursor before a filesystem refresh can publish a new listing modification count. The mapped
+        //! minimum supplies only the cursor's safe default; physical bounds are still refreshed and validated after
+        //! the cursor has been accepted.
         return directoryListing.getMinCreatedCycle();
     }
 
@@ -1135,15 +1281,36 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     }
 
     /**
-     * Returns the last cycle available in the queue by setting the first and last cycle
-     * and then retrieving the maximum created cycle from the directory listing.
+     * Refreshes the directory listing when necessary and returns the highest cycle published by the queue. Closed
+     * historical rolls may be removed, but the published maximum cannot move backwards while Queue metadata remains.
      *
-     * @return the last cycle in the queue
+     * @return the highest published cycle, or {@code Integer.MIN_VALUE} if no cycles have been published
+     * @throws IllegalStateException if a writable directory refresh finds that the published maximum is missing
+     *                               while Queue metadata remains
      */
     @Override
     public int lastCycle() {
         setFirstAndLastCycle();
+        final int lastCycle = directoryListing.getMaxCreatedCycle();
+        return lastCycle == UNSET_CYCLE ? Integer.MIN_VALUE : lastCycle;
+    }
+
+    /**
+     * Returns the latest cycle published by a cooperating writer without the periodic filesystem
+     * refresh performed by {@link #lastCycle()}. This distinction keeps the append hot path from
+     * scanning the queue directory.
+     *
+     * @return the latest UInt31 cycle, or {@link MarshallableOut#UNSET_CYCLE} if none is published
+     */
+    int lastPublishedCycle() {
         return directoryListing.getMaxCreatedCycle();
+    }
+
+    boolean cycleFileExists(final int cycle) {
+        //! stalledAppenderDoesNotRecreateDeletedPublishedMaximum and
+        //! unusedAppenderDoesNotCreateDeletedPublishedMaximum require a wire-null appender to
+        //! distinguish a missing published pathname before recovery scans stale directory bounds.
+        return dateCache.resourceFor(cycle).path.isFile();
     }
 
     /**
@@ -1255,6 +1422,24 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     }
 
     /**
+     * Parses the numeric cycle represented by a roll filename using this Queue's persisted roll
+     * geometry. Callers must not infer cycle order from lexical filename order.
+     *
+     * @param file a {@code .cq4} roll file
+     * @return the numeric cycle encoded by the filename
+     */
+    public int cycleForFile(@NotNull File file) {
+        //! SCQMetaRollMetadataTest#cycleForFileUsesTheQueueRollGeometry checks the configured filename format, while
+        //! #cycleForFileUsesPersistedNonZeroEpochAfterRestart requires the persisted epoch and period after reopening.
+        //! Reconstructing a default-epoch parser would give maintenance the wrong numeric deletion boundary even if
+        //! it recognises the filename; lexical ordering is not a substitute for the Queue's stored geometry.
+        final String name = file.getName();
+        if (!name.endsWith(SUFFIX))
+            throw new IllegalArgumentException("Not a Queue roll file: " + file);
+        return fileNameToCycleFunction().applyAsInt(name);
+    }
+
+    /**
      * Removes the specified {@link StoreTailer} from the close listeners.
      *
      * @param storeTailer the StoreTailer to remove
@@ -1272,6 +1457,210 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
      */
     public TableStore<SCQMeta> metaStore() {
         return metaStore;
+    }
+
+    /**
+     * Returns a detached snapshot of committed named-tailer indexes collected by a single metadata
+     * scan. The result is not live: subsequent registrations and index changes are not reflected.
+     * This method allocates and locks the metadata file for one scan: writable stores take an
+     * exclusive lock and read-only stores take a shared lock. It is intended for periodic,
+     * off-critical-path maintenance or diagnostics rather than application polling. A read-only
+     * queue with no metadata file has no persisted named tailers and returns an empty snapshot.
+     * <p>
+     * For retention, the cycle a tailer is indexed to is {@code rollCycle().toCycle(index)}. Internal
+     * lock and version metadata entries are excluded; replicated named tailers are returned under
+     * their exact raw persisted ids. This differs from public named-tailer lookup, whose historical
+     * table-store key comparison is case-insensitive. Case-variant raw keys are reported separately
+     * so retention considers every persisted position. An index of {@code 0} means the tailer has
+     * never read, or has been parked, and should not be interpreted as a real roll-cycle position.
+     * Tailer ids ending in a metadata-shaped variant of {@code .lock} or {@code .version} are
+     * retained in the result when they can be distinguished from internal metadata, and a warning
+     * identifies each id that should be considered for migration. This is deliberately conservative
+     * for retention.
+     *
+     * @return a name-ordered snapshot of named-tailer id to committed index (empty if none)
+     * @throws UnsupportedOperationException if the metadata store does not support locked key scans
+     */
+    public NavigableMap<String, Long> namedTailerIndexes() {
+        //! SingleChronicleQueueNamedTailerMetadataTest#namedTailerIndexesSupportsConcurrentRegistration,
+        //! #namedTailerRegistrationWaitsForExclusiveMetadataLock and
+        //! #namedTailerRegistrationWaitsForSharedMetadataLock require traversal to hold the same
+        //! structural lock as registration. The concurrent test establishes eventual visibility;
+        //! it does not claim independently observable atomicity between metadata keys.
+        if (!metaStore.readOnly())
+            return metaStore.doWithExclusiveLock(SingleChronicleQueue::scanNamedTailerIndexes);
+        //! ReadonlyNamedTailerIndexesTest#readOnlyQueueWithoutMetadataHasNoNamedTailers demonstrates
+        //! that a read-only Queue lacking a mapped metadata table reports an empty snapshot without
+        //! creating metadata merely to inspect it.
+        if (!(metaStore instanceof SingleTableStore))
+            return new TreeMap<>();
+        File metadataFile = new File(path, QUEUE_METADATA_FILE);
+        return SingleTableStore.doWithSharedLock(metadataFile,
+                SingleChronicleQueue::scanNamedTailerIndexes, () -> metaStore);
+    }
+
+    private static NavigableMap<String, Long> scanNamedTailerIndexes(TableStore<SCQMeta> tableStore) {
+        //! SingleChronicleQueueNamedTailerMetadataTest#namedTailerIndexesReturnsDetachedSnapshot
+        //! requires newly allocated point-in-time state rather than a view backed by mapped values.
+        final NavigableMap<String, Long> metadataIndexes = new TreeMap<>();
+        tableStore.forEachKey(metadataIndexes, (acc, key, value) -> {
+            final String k = key.toString();
+            //! SingleChronicleQueueNamedTailerMetadataTest#namedTailerIndexesReturnsCommittedTailerPositionsOnly
+            //! rejects Queue locks and replication bookkeeping from the retention-floor snapshot.
+            if (k.startsWith("index."))
+                acc.put(k.substring("index.".length()), value.int64());
+        });
+
+        return selectNamedTailerIndexes(metadataIndexes);
+    }
+
+    static NavigableMap<String, Long> selectNamedTailerIndexes(Map<String, Long> metadataIndexes) {
+        final NavigableMap<String, Long> result = new TreeMap<>();
+        metadataIndexes.forEach((namedTailer, index) -> {
+            //! namedTailerIndexesReturnsCommittedTailerPositionsOnly fails if replicated lock/version
+            //! records are exposed as independent consumers and pin unrelated roll files.
+            if (isInternalNamedTailerMetadata(metadataIndexes, namedTailer))
+                return;
+            //! SingleChronicleQueueNamedTailerMetadataTest#namedTailerIndexesKeepCaseVariantIdsSeparate
+            //! requires exact raw ids in the result because case-distinct persisted positions may
+            //! independently pin different rolls even though public lookup is case-insensitive.
+            result.put(namedTailer, index);
+            if (hasMetadataShapedSuffix(namedTailer))
+                Jvm.warn().on(SingleChronicleQueue.class,
+                        "Named tailer id '" + namedTailer + "' uses a metadata-shaped suffix "
+                                + "'.lock' or '.version'. It remains in this snapshot for safe retention; "
+                                + "consider migrating its committed position to an unambiguous id.");
+        });
+        return result;
+    }
+
+    private static boolean isInternalNamedTailerMetadata(Map<String, Long> metadataIndexes,
+                                                          String candidate) {
+        final String suffix;
+        if (candidate.endsWith(".lock"))
+            suffix = ".lock";
+        else if (candidate.endsWith(".version"))
+            suffix = ".version";
+        else
+            return false;
+
+        final String owner = candidate.substring(0, candidate.length() - suffix.length());
+        if (!owner.startsWith(REPLICATED_NAMED_TAILER_PREFIX)
+                || !containsKeyIgnoreCase(metadataIndexes, owner))
+            return false;
+
+        // Older releases allowed a replicated tailer whose primary id collided with this record.
+        // Its own lock and version records make that legacy registration distinguishable.
+        return !containsKeyIgnoreCase(metadataIndexes, candidate + ".lock")
+                || !containsKeyIgnoreCase(metadataIndexes, candidate + ".version");
+    }
+
+    private static boolean containsKeyIgnoreCase(Map<String, Long> metadataIndexes, String candidate) {
+        //! namedTailerIndexesRetainsDistinguishableLegacyReservedIds covers metadata written by
+        //! releases whose case-insensitive lookup allowed differently-cased persisted keys.
+        for (String persistedKey : metadataIndexes.keySet()) {
+            if (persistedKey.equalsIgnoreCase(candidate))
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * Parks a named tailer for retention purposes by resetting its committed index to {@code 0} - the
+     * same value a freshly created, never-read tailer has - so retention by named-tailer position
+     * treats it as not pinning any roll. Use this to retire a dead or over-lagging reader when free
+     * disk matters more than its unread backlog: the registration remains (there is no clean way to
+     * delete a table-store entry), but it stops blocking removal. On restart the persisted index
+     * remains {@code 0}; a tailer whose stored index is {@code 0} resumes from {@code firstIndex()}
+     * at its next read - the oldest roll still present - exactly as a freshly created, never-read
+     * tailer does. Consequently rolls deleted below that surviving floor are never replayed to the
+     * parked consumer: parking declares its unread backlog, up to the oldest surviving roll at next
+     * read, discardable. The owning consumer must be stopped and its tailer closed before parking;
+     * an active owner can publish a later position and undo the maintenance decision.
+     * <p>
+     * Replicated named tailers (those whose id starts with the canonical lowercase
+     * {@link #REPLICATED_NAMED_TAILER_PREFIX}) are refused without change: their position is
+     * coordinated with sinks through version metadata, and a backward reset here would not bump
+     * that version, so parking one could desynchronise replication. A case variant of the prefix is
+     * invalid because table-store lookup is case-insensitive and could otherwise alias the
+     * canonical replicated tailer while bypassing its version lock. The result distinguishes the
+     * canonical safety refusal
+     * from an unknown name so operators can diagnose the outcome without duplicating Queue's
+     * metadata rules. Refusal is evaluated before metadata existence, so an unregistered id with a
+     * replicated-looking prefix also returns {@link NamedTailerParkResult#REFUSED_REPLICATED}. A
+     * {@code null} name or a reserved metadata suffix is a caller error rather than an operational
+     * outcome.
+     *
+     * @param name the named-tailer id to park
+     * @return the outcome of the parking attempt
+     * @throws NullPointerException     if {@code name} is {@code null}
+     * @throws IllegalArgumentException if {@code name} has a reserved metadata suffix or a
+     *                                  non-canonical case variant of the replicated prefix
+     */
+    public NamedTailerParkResult parkNamedTailer(String name) {
+        Objects.requireNonNull(name, "name");
+        //! parkNamedTailerRejectsReservedSuffixesWithoutMutatingMetadata,
+        //! #parkNamedTailerRejectsExistingMixedCaseSuffixWithoutMutation and
+        //! #maintenanceParkingRejectsMixedCaseReplicatedPrefix prevent case-insensitive aliases
+        //! from mutating Queue-owned lock, version, or replicated-tailer keys.
+        validateParkableNamedTailerId(name);
+        //! replicatedNamedTailersCannotBeParked keeps version-coordinated sink state unchanged;
+        //! resetting only its index would desynchronise replication.
+        if (name.startsWith(REPLICATED_NAMED_TAILER_PREFIX))
+            return NamedTailerParkResult.REFUSED_REPLICATED;
+        try (final ScopedResource<Bytes<Void>> bytesTl = acquireBytesScoped()) {
+            Bytes<Void> bytes = bytesTl.get().clear().append("index.").append(name);
+            //! parkNamedTailerDoesNotCreateMissingTailer requires lookup-only semantics: parking
+            //! an unknown consumer must not create a persisted retention record.
+            LongValue longValue = tableStoreAcquireOrGet(bytes, 0, false);
+            if (longValue == null)
+                return NamedTailerParkResult.NOT_FOUND;
+            //! SingleChronicleQueueNamedTailerMetadataTest#parkNamedTailerResetsExistingNonReplicatedTailer,
+            //! #parkedNamedTailerRemainsParkedAfterQueueRestart,
+            //! ParkNamedTailerResumeBehaviourTest#parkedTailerResumesFromOldestSurvivingRollAfterRestart
+            //! and #parkedTailerReadsSameFirstEntryAsNeverReadTailer demonstrate why parking writes
+            //! the persisted never-read sentinel: it is visible after a clean restart and resumes
+            //! from the oldest roll that still exists, discarding older backlog.
+            longValue.setOrderedValue(0);
+            return NamedTailerParkResult.PARKED;
+        }
+    }
+
+    private static boolean isReservedNamedTailerId(String id) {
+        return hasMetadataShapedSuffix(id);
+    }
+
+    private static boolean hasMetadataShapedSuffix(String value) {
+        return endsWithIgnoreCase(value, ".lock") || endsWithIgnoreCase(value, ".version");
+    }
+
+    private static boolean endsWithIgnoreCase(String value, String suffix) {
+        return value != null
+                && value.length() >= suffix.length()
+                && value.regionMatches(true, value.length() - suffix.length(), suffix, 0, suffix.length());
+    }
+
+    private static boolean startsWithIgnoreCase(String value, String prefix) {
+        return value != null
+                && value.length() >= prefix.length()
+                && value.regionMatches(true, 0, prefix, 0, prefix.length());
+    }
+
+    private static void validateParkableNamedTailerId(String id) {
+        if (isReservedNamedTailerId(id))
+            throw reservedNamedTailerIdException(id);
+        if (startsWithIgnoreCase(id, REPLICATED_NAMED_TAILER_PREFIX)
+                && !id.startsWith(REPLICATED_NAMED_TAILER_PREFIX))
+            throw new IllegalArgumentException("Invalid named tailer id '" + id + "': replicated tailer ids "
+                    + "must use the canonical lowercase prefix '" + REPLICATED_NAMED_TAILER_PREFIX + "'");
+    }
+
+    private static IllegalArgumentException reservedNamedTailerIdException(String id) {
+        return new IllegalArgumentException("Invalid named tailer id '" + id + "': the suffixes "
+                + "'.lock' and '.version' are reserved in any letter case. Tailer state is kept under the metadata "
+                + "keys 'index.<id>', 'index.<id>.lock' and 'index.<id>.version', so this id "
+                + "would collide with the metadata of the tailer named '"
+                + id.substring(0, id.lastIndexOf('.')) + "'");
     }
 
     /**
@@ -1300,16 +1689,40 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
      */
     @Nullable
     protected LongValue tableStoreAcquire(CharSequence key, long defaultValue) {
+        return tableStoreAcquireOrGet(key, defaultValue, true);
+    }
+
+    /**
+     * Acquires or reads a {@link LongValue} from the queue metadata table.
+     *
+     * @param key            the table-store key
+     * @param defaultValue   the default value to use when creating a missing key
+     * @param createIfAbsent whether a missing key should be created
+     * @return the existing or newly-created {@link LongValue}, or {@code null} when the key is missing
+     * and {@code createIfAbsent} is {@code false}
+     */
+    protected LongValue tableStoreAcquireOrGet(CharSequence key, long defaultValue, boolean createIfAbsent) {
         try (final ScopedResource<Bytes<Void>> bytesTl = acquireBytesScoped()) {
             BytesStore<?, ?> keyBytes = asBytes(key, bytesTl.get());
             LongValue longValue = metaStoreMap.get(keyBytes);
-            if (longValue == null) {
+            if (longValue == null || longValue.isClosed()) {
                 synchronized (metaStoreMap) {
                     if (metaStoreMapClosed)
                         throw new ClosedIllegalStateException("Queue is closing: " + path);
                     longValue = metaStoreMap.get(keyBytes);
-                    if (longValue == null) {
-                        longValue = metaStore.acquireValueFor(key, defaultValue);
+                    //! SingleChronicleQueueNamedTailerMetadataTest#closedCachedMetadataValueIsReacquired
+                    //! demonstrates that protected callers may close an acquired metadata handle;
+                    //! reacquire it under the cache lock so later users never inherit that reference.
+                    if (longValue == null || longValue.isClosed()) {
+                        //! SingleChronicleQueueNamedTailerMetadataTest#parkNamedTailerDoesNotCreateMissingTailer
+                        //! distinguishes the lookup-only branch from historical acquisition: an
+                        //! absent consumer must return NOT_FOUND without adding metadata.
+                        longValue = createIfAbsent
+                                ? metaStore.acquireValueFor(key, defaultValue)
+                                : metaStore.getValueFor(key);
+                        if (longValue == null) {
+                            return null;
+                        }
                         int length = key.length();
                         HeapBytesStore<byte[]> key2 = HeapBytesStore.wrap(new byte[length]);
                         key2.write(0, keyBytes, 0, length);
@@ -1325,7 +1738,7 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     LongValue tableStoreAcquireWithExclusiveLock(CharSequence key, long defaultValue) {
         try (ScopedResource<Bytes<Void>> bytes = acquireBytesScoped()) {
             LongValue value = metaStoreMap.get(asBytes(key, bytes.get()));
-            if (value != null)
+            if (value != null && !value.isClosed())
                 return value;
         }
 
@@ -1336,13 +1749,17 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     }
 
     /**
-     * Gets the value for the given key from the table store. If the key does not exist,
-     * returns Long.MIN_VALUE.
+     * Gets the value for the given key from the table store, creating the key with
+     * {@link Long#MIN_VALUE} when it is absent. This preserves the historical get-or-create
+     * behaviour used by external callers.
      *
      * @param key the key for the entry in the table store
      * @return the value associated with the key, or Long.MIN_VALUE if not found
      */
     public long tableStoreGet(CharSequence key) {
+        //! SingleTableStoreIntegrationTests#getMissingKeyWithoutDefault demonstrates that this
+        //! historical public getter remains get-or-create even though maintenance now has a
+        //! separate lookup-only path.
         LongValue longValue = tableStoreAcquire(key, Long.MIN_VALUE);
         if (longValue == null) return Long.MIN_VALUE;
         return longValue.getVolatileValue();
@@ -1370,16 +1787,21 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     private static final class CachedCycleTree {
         private final long directoryModCount;
         private final NavigableMap<Long, File> cachedCycleTree;
+        private final NavigableSet<Long> cachedCycles;
 
         /**
          * Constructs a CachedCycleTree with the specified directory modification count and cached cycle tree.
          *
          * @param directoryModCount the modification count of the directory
          * @param cachedCycleTree   the cached map of cycles to files
+         * @param cachedCycles      the parsed Queue cycles represented by the files
          */
-        CachedCycleTree(final long directoryModCount, final NavigableMap<Long, File> cachedCycleTree) {
+        CachedCycleTree(final long directoryModCount,
+                        final NavigableMap<Long, File> cachedCycleTree,
+                        final NavigableSet<Long> cachedCycles) {
             this.directoryModCount = directoryModCount;
             this.cachedCycleTree = cachedCycleTree;
+            this.cachedCycles = cachedCycles;
         }
     }
 
@@ -1448,8 +1870,22 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                 try {
                     mappedBytes = mappedFileCache.get(path);
                 } catch (FileNotFoundException e) {
+                    //! There is no deterministic hook inside the existence/open race: a supported writer holds the
+                    //! Queue lock, while external maintenance does not. If the path vanishes after the initial check,
+                    //! an existing-only acquisition must return absent instead of recreating it through createFile();
+                    //! otherwise completion could certify a different generation from the one it enumerated.
+                    if (createStrategy != CreateStrategy.CREATE)
+                        return null;
                     createFile(path);
                     mappedBytes = mappedFileCache.get(path);
+                }
+                //! There is likewise no deterministic hook between cache acquisition and this pathname recheck.
+                //! A POSIX unlink can leave mappedBytes usable, so strict completion must reject that stale mapping
+                //! before reading or writing EOF rather than report success for an inode no longer in the directory.
+                if (createStrategy == CreateStrategy.REINITIALIZE_EXISTING && !path.isFile()) {
+                    mappedBytes.close();
+                    mappedFileCache.remove(path);
+                    return null;
                 }
                 mappedBytes.singleThreadedCheckDisabled(true);
                 mappedBytes.chunkCount(chunkCount);
@@ -1622,7 +2058,7 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
          * @return a NavigableMap of cycle numbers and their corresponding files
          */
         @NotNull
-        private NavigableMap<Long, File> cycleTree(final boolean force) {
+        private CachedCycleTree cycleTreeSnapshot(final boolean force) {
 
             final File parentFile = path;
 
@@ -1636,13 +2072,37 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
 
                 final RollingResourcesCache dateCache = SingleChronicleQueue.this.dateCache;
                 final NavigableMap<Long, File> tree = new TreeMap<>();
+                final NavigableSet<Long> cycles = new TreeSet<>();
 
                 final File[] files = parentFile.listFiles((File file) -> file.getPath().endsWith(SUFFIX));
-                if (files != null)
-                    for (File file : files)
-                        tree.put(dateCache.toLong(file), file);
+                if (files != null) {
+                    for (File file : files) {
+                        final String rollName = fileToText().apply(file);
+                        final int cycle = dateCache.parseCount(rollName);
+                        final String canonicalName = dateCache.resourceFor(cycle).text;
+                        //! StoreAppenderTest#duplicateLogicalCycleFilenameFailsNormalisationWithoutMutation requires
+                        //! every physical name to be the canonical inverse of its parsed Queue cycle. Checking only
+                        //! ordering-key uniqueness lets a coarse custom format map two different dates to one cycle,
+                        //! after which a TreeSet silently omits one file and completion publishes a false cursor.
+                        if (!rollName.equals(canonicalName))
+                            throw new DateTimeException("Non-canonical roll name " + rollName
+                                    + "; cycle " + cycle + " is " + canonicalName);
+                        // Exact canonical inversion makes distinct physical names mapping to one cycle impossible.
+                        cycles.add((long) cycle);
 
-                cachedValue = new CachedCycleTree(directoryModCount, tree);
+                        final long orderingKey = dateCache.toLong(file);
+                        //! Canonical roll names are one-to-one for supported formats, so no current test can reach
+                        //! this second duplicate-key guard after the cycle/name checks above. Retain it for a custom
+                        //! format whose distinct canonical names resolve to one ordering key: silently replacing a
+                        //! physical generation would make tailing and completion disagree about that position.
+                        final File previous = tree.put(orderingKey, file);
+                        if (previous != null)
+                            throw new IllegalStateException("Roll files resolve to the same ordering key "
+                                    + orderingKey + ": " + previous + " and " + file);
+                    }
+                }
+
+                cachedValue = new CachedCycleTree(directoryModCount, tree, cycles);
 
                 while (true) {
                     final CachedCycleTree existing = cachedTree.get();
@@ -1658,7 +2118,25 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                 }
             }
 
-            return cachedValue.cachedCycleTree;
+            return cachedValue;
+        }
+
+        @NotNull
+        private NavigableMap<Long, File> cycleTree(final boolean force) {
+            return cycleTreeSnapshot(force).cachedCycleTree;
+        }
+
+        private NavigableSet<Long> freshPhysicalCycles() {
+            return new TreeSet<>(cycleTreeSnapshot(true).cachedCycles);
+        }
+
+        private void evictCycleMapping(int cycle) {
+            //! No deterministic cross-platform test can replace a roll pathname between the physical snapshot and
+            //! cache lookup. Evict before strict reacquisition so a recreated pathname cannot resolve to the former
+            //! inode's cached mapping; sealing that mapping would falsely certify a generation not present in the
+            //! snapshot. StoreAppenderTest#currentMappedGenerationDisappearingAfterEnumerationDoesNotAdvanceCursor
+            //! separately discriminates bypassing WireStorePool's same-cycle oldStore shortcut.
+            mappedFileCache.remove(dateCache.resourceFor(cycle).path);
         }
 
         /**
@@ -1740,12 +2218,23 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
         public NavigableSet<Long> cycles(int lowerCycle, int upperCycle) {
             throwExceptionIfClosed();
 
-            final NavigableMap<Long, File> tree = cycleTree(false);
-            final Long lowerKey = toKey(lowerCycle, "lowerCycle");
-            final Long upperKey = toKey(upperCycle, "upperCycle");
-            assert lowerKey != null;
-            assert upperKey != null;
-            return tree.subMap(lowerKey, true, upperKey, true).navigableKeySet();
+            //! StoreAppenderTest#dailyNonZeroEpochEnumeratesCycleZero,
+            //! #hourlyNonZeroEpochEnumeratesCycleZero and #weeklyNonZeroEpochEnumeratesCycleZero require this public
+            //! supplier contract to return Queue cycle numbers. The tree keys are absolute time buckets used only
+            //! for ordering; filtering by those keys can also exclude a non-canonical alias before validation.
+            //! Return the validated logical-cycle subset instead.
+            final NavigableSet<Long> cycles = cycleTreeSnapshot(false).cachedCycles;
+            final NavigableSet<Long> selected = new TreeSet<>(
+                    cycles.subSet((long) lowerCycle, true, (long) upperCycle, true));
+            //! SingleChronicleQueueTest#testCountExceptsWithRubbishData covers initially absent endpoints, while
+            //! StoreAppenderTest#cachedCycleEnumerationRejectsDeletedBoundaries requires action-time pathname checks
+            //! even when modCount has not invalidated this cached set. Membership alone would return a deleted
+            //! physical boundary as a valid count range. These checks are outside the ordinary append hot path.
+            if (!selected.contains((long) lowerCycle) || !dateCache.resourceFor(lowerCycle).path.exists())
+                throw new IllegalStateException("file not found for lowerCycle=" + lowerCycle);
+            if (!selected.contains((long) upperCycle) || !dateCache.resourceFor(upperCycle).path.exists())
+                throw new IllegalStateException("file not found for upperCycle=" + upperCycle);
+            return selected;
         }
 
         /**
@@ -1762,18 +2251,5 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
             return !store.isClosed() && cycle >= directoryListing.getMinCreatedCycle() && cycle <= directoryListing.getMaxCreatedCycle();
         }
 
-        /**
-         * Converts a cycle number to a key used in the cycle tree.
-         *
-         * @param cyle the cycle number
-         * @param m    the label to use in case of an error
-         * @return the key for the cycle tree
-         */
-        private Long toKey(int cyle, String m) {
-            final File file = dateCache.resourceFor(cyle).path;
-            if (!file.exists())
-                throw new IllegalStateException("'file not found' for the " + m + ", file=" + file);
-            return dateCache.toLong(file);
-        }
     }
 }
