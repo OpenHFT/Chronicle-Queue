@@ -305,23 +305,24 @@ public class StoreAppenderTest extends QueueTestCommon {
                 .rollCycle(TEST_DAILY)
                 .timeoutMS(100)
                 .build();
-             SingleChronicleQueue advancingQueue = SingleChronicleQueueBuilder.binary(directory)
-                     .timeProvider(advancingTime::get)
-                     .rollCycle(TEST_DAILY)
-                     .timeoutMS(100)
-                     .build();
              ExcerptAppender stalledAppender = stalledQueue.createAppender()) {
             stalledAppender.writeText("cycle-0");
-            try (ExcerptAppender advancingAppender = advancingQueue.createAppender()) {
+            try (SingleChronicleQueue advancingQueue = SingleChronicleQueueBuilder.binary(directory)
+                    .timeProvider(advancingTime::get)
+                    .rollCycle(TEST_DAILY)
+                    .timeoutMS(100)
+                    .build();
+                 ExcerptAppender advancingAppender = advancingQueue.createAppender()) {
                 advancingAppender.writeText("cycle-1");
+                final MappedBytes bytes = ((StoreAppender) advancingAppender).store.bytes();
+                try {
+                    bytes.writeInt(0, Wires.NOT_COMPLETE);
+                } finally {
+                    bytes.releaseLast();
+                }
             }
-
-            final SingleChronicleQueueStore published = advancingQueue.storeForCycle(
-                    1, advancingQueue.epoch(), false, null);
-            final MappedBytes bytes = published.bytes();
-            bytes.writeInt(0, Wires.NOT_COMPLETE);
-            bytes.releaseLast();
-            advancingQueue.closeStore(published);
+            // Windows cannot rename the damaged roll while the publishing queue still maps it.
+            BackgroundResourceReleaser.releasePendingResources();
 
             expectException("Renamed un-acquirable segment file to");
             stalledAppender.writeText("recovered-cycle-1");
