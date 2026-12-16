@@ -12,13 +12,13 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.concurrent.TimeUnit;
 
-/** Owns a reader subprocess until both its output and its termination are accounted for. */
-final class ReaderProcessOutput {
+/** Owns a test subprocess until both its output and its termination are accounted for. */
+public final class ReaderProcessOutput {
     private ReaderProcessOutput() {
     }
 
     @SuppressWarnings("try") // The last resource terminates the child before its pipes are closed.
-    static String read(Process process, String description, long timeout, TimeUnit unit)
+    public static String read(Process process, String description, long timeout, TimeUnit unit)
             throws IOException, InterruptedException {
         final long started = System.nanoTime();
         final long timeoutNanos = unit.toNanos(timeout);

@@ -32,6 +32,7 @@ import java.io.StreamCorruptedException;
 import java.nio.BufferOverflowException;
 import java.util.concurrent.TimeUnit;
 
+import static net.openhft.chronicle.queue.impl.single.SingleChronicleQueue.DRAIN_ACTIVE_DOCUMENTS;
 import static net.openhft.chronicle.queue.impl.single.SingleChronicleQueue.WARN_SLOW_APPENDER_MS;
 import static net.openhft.chronicle.wire.Wires.*;
 
@@ -76,6 +77,7 @@ class StoreAppender extends AbstractCloseable
     private MicroToucher microtoucher = null;
     private Wire bufferWire = null;
     private int count = 0;
+    @Nullable
     final DocumentOwnership ownership;
 
     /**
@@ -90,7 +92,7 @@ class StoreAppender extends AbstractCloseable
                   @NotNull final WireStorePool storePool,
                   final boolean checkInterrupts) {
         this.queue = queue;
-        this.ownership = new DocumentOwnership(queue, this);
+        this.ownership = DRAIN_ACTIVE_DOCUMENTS ? new DocumentOwnership(queue, this) : null;
         this.storePool = storePool;
         this.checkInterrupts = checkInterrupts;
         this.writeLock = queue.writeLock();
@@ -242,7 +244,10 @@ class StoreAppender extends AbstractCloseable
 
     @Override
     protected void performClose() {
-        ownership.close(this::releaseResources);
+        if (!DRAIN_ACTIVE_DOCUMENTS)
+            releaseResources();
+        else
+            ownership.close(this::releaseResources);
     }
 
     private void releaseResources() {
@@ -533,14 +538,14 @@ class StoreAppender extends AbstractCloseable
     // throws UnrecoverableTimeoutException
     public DocumentContext writingDocument(final boolean metaData) {
         final Thread current = Thread.currentThread();
-        final boolean nestedByActiveOwner = count > 0 && ownership.ownedBy(current);
+        final boolean nestedByActiveOwner = DRAIN_ACTIVE_DOCUMENTS && count > 0 && ownership.ownedBy(current);
         if (!nestedByActiveOwner) {
             throwExceptionIfClosed();
-            if (isClosing() || queue.isCloseInitiated()) {
+            if (DRAIN_ACTIVE_DOCUMENTS && (isClosing() || queue.isCloseInitiated())) {
                 throw new ClosedIllegalStateException(getClass().getName() + " closing for " + current.getName(), closedHere);
             }
         }
-        final boolean outer = !nestedByActiveOwner && count == 0;
+        final boolean outer = DRAIN_ACTIVE_DOCUMENTS && count == 0;
         if (outer) {
             ownership.begin();
         }
@@ -796,6 +801,10 @@ class StoreAppender extends AbstractCloseable
     @Override
     public void writeBytes(@NotNull final BytesStore<?, ?> bytes) {
         throwExceptionIfClosed();
+        if (!DRAIN_ACTIVE_DOCUMENTS) {
+            writeBytesWithLock(bytes);
+            return;
+        }
         if (isClosing() || queue.isCloseInitiated()) {
             throw new ClosedIllegalStateException(getClass().getName() + " closing for " + Thread.currentThread().getName(), closedHere);
         }
@@ -857,10 +866,12 @@ class StoreAppender extends AbstractCloseable
     @Override
     public void writeBytes(final long index, @NotNull final BytesStore<?, ?> bytes) {
         throwExceptionIfClosed();
-        if (isClosing() || queue.isCloseInitiated()) {
-            throw new ClosedIllegalStateException(getClass().getName() + " closing for " + Thread.currentThread().getName(), closedHere);
+        if (DRAIN_ACTIVE_DOCUMENTS) {
+            if (isClosing() || queue.isCloseInitiated()) {
+                throw new ClosedIllegalStateException(getClass().getName() + " closing for " + Thread.currentThread().getName(), closedHere);
+            }
+            ownership.begin();
         }
-        ownership.begin();
         try {
             checkAppendLock();
             writeLock.lock();
@@ -870,7 +881,8 @@ class StoreAppender extends AbstractCloseable
                 writeLock.unlock();
             }
         } finally {
-            ownership.end();
+            if (DRAIN_ACTIVE_DOCUMENTS)
+                ownership.end();
         }
     }
 
@@ -1311,7 +1323,10 @@ class StoreAppender extends AbstractCloseable
                     updateHeaderAndIndex();
                 } else if (wire != null) {
                     if (buffered) {
-                        writeBytesWithLock(wire.bytes());
+                        if (!DRAIN_ACTIVE_DOCUMENTS)
+                            writeBytes(wire.bytes());
+                        else
+                            writeBytesWithLock(wire.bytes());
                     } else {
                         writeBytesInternal(wire.bytes(), metaData);
                         wire = StoreAppender.this.wire;
@@ -1332,7 +1347,7 @@ class StoreAppender extends AbstractCloseable
                         closeCleanup(unlock);
                     } finally {
                         // An indexed write releases ownership only after dropping its outer write lock.
-                        if (outerDocument)
+                        if (outerDocument && DRAIN_ACTIVE_DOCUMENTS)
                             ownership.end();
                     }
                 }

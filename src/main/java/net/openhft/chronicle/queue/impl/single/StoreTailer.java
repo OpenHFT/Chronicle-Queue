@@ -30,6 +30,7 @@ import java.text.ParseException;
 import static net.openhft.chronicle.queue.TailerDirection.*;
 import static net.openhft.chronicle.queue.TailerState.*;
 import static net.openhft.chronicle.queue.impl.single.ScanResult.*;
+import static net.openhft.chronicle.queue.impl.single.SingleChronicleQueue.DRAIN_ACTIVE_DOCUMENTS;
 import static net.openhft.chronicle.wire.NoDocumentContext.INSTANCE;
 import static net.openhft.chronicle.wire.Wires.isEndOfFile;
 
@@ -65,6 +66,7 @@ class StoreTailer extends AbstractCloseable
     private long indexAtCreation = Long.MIN_VALUE;
     private boolean readingDocumentFound = false;
     private boolean striding = false;
+    @Nullable
     final DocumentOwnership ownership;
 
     /**
@@ -88,7 +90,7 @@ class StoreTailer extends AbstractCloseable
         boolean error = true;
         try {
             this.queue = queue;
-            this.ownership = new DocumentOwnership(queue, this);
+            this.ownership = DRAIN_ACTIVE_DOCUMENTS ? new DocumentOwnership(queue, this) : null;
             this.storePool = storePool;
             this.indexUpdater = indexUpdater;
             this.setCycle(Integer.MIN_VALUE);
@@ -166,7 +168,10 @@ class StoreTailer extends AbstractCloseable
 
     @Override
     protected void performClose() {
-        ownership.close(this::releaseResources);
+        if (!DRAIN_ACTIVE_DOCUMENTS)
+            releaseResources();
+        else
+            ownership.close(this::releaseResources);
     }
 
     private void releaseResources() {
@@ -259,7 +264,8 @@ class StoreTailer extends AbstractCloseable
     DocumentContext readingDocument0(final boolean includeMetaData) {
         throwExceptionIfClosed();
         // Claim the document before touching the wire, including on empty polls.
-        ownership.begin();
+        if (DRAIN_ACTIVE_DOCUMENTS)
+            ownership.begin();
         boolean keepOperationOpen = false;
 
         try {
@@ -299,7 +305,7 @@ class StoreTailer extends AbstractCloseable
             // at the point this tailer was created. Log a warning and return no document.
             readingDocumentDBUE(e);
         } finally {
-            if (!keepOperationOpen) {
+            if (!keepOperationOpen && DRAIN_ACTIVE_DOCUMENTS) {
                 ownership.end();
             }
         }
@@ -1839,7 +1845,8 @@ class StoreTailer extends AbstractCloseable
 
                 super.close();
             } finally {
-                ownership.end();
+                if (DRAIN_ACTIVE_DOCUMENTS)
+                    ownership.end();
             }
         }
 

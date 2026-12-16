@@ -72,6 +72,8 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     public static final String INDEX_LOCK_FORMAT = "index.%s.lock";
     public static final String INDEX_VERSION_FORMAT = "index.%s.version";
 
+    // Read once so the JIT can remove ownership tracking from the default poll and write paths.
+    static final boolean DRAIN_ACTIVE_DOCUMENTS = Jvm.getBoolean("chronicle.queue.drainActiveDocuments");
     private static final boolean SHOULD_CHECK_CYCLE = Jvm.getBoolean("chronicle.queue.checkrollcycle");
     static final int WARN_SLOW_APPENDER_MS = Jvm.getInteger("chronicle.queue.warnSlowAppenderMs", 100);
 
@@ -110,7 +112,7 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     @NotNull
     private final BiFunction<RollingChronicleQueue, Wire, SingleChronicleQueueStore> storeFactory;
     private final Set<Closeable> closers = Collections.newSetFromMap(new IdentityHashMap<>());
-    private final Object closeDrainLock = new Object();
+    private final Object closeDrainLock = DRAIN_ACTIVE_DOCUMENTS ? new Object() : null;
     private volatile boolean closeInitiated;
     private volatile boolean queueTeardownStarted;
     // Guarded by closeDrainLock until the last outstanding document closes.
@@ -960,6 +962,12 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     public <T> void addCloseListener(Closeable key) {
         boolean closeImmediately = false;
         synchronized (closers) {
+            if (!DRAIN_ACTIVE_DOCUMENTS) {
+                if (!closers.isEmpty())
+                    closers.removeIf(Closeable::isClosed);
+                closers.add(key);
+                return;
+            }
             if (queueTeardownStarted) {
                 closeImmediately = true;
             } else {
@@ -1012,6 +1020,10 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
 
     @Override
     protected void performClose() {
+        if (!DRAIN_ACTIVE_DOCUMENTS) {
+            finishQueueClose();
+            return;
+        }
         closeInitiated = true;
         final Thread caller = Thread.currentThread();
         final long timeout = Math.max(100L, timeoutMS);
@@ -1047,13 +1059,28 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
             metaStoreMap.values().forEach(Closeable::closeQuietly);
             metaStoreMap.clear();
         }
-        final List<Closeable> toClose;
-        synchronized (closers) {
-            toClose = new ArrayList<>(closers);
-            closers.clear();
+        if (DRAIN_ACTIVE_DOCUMENTS) {
+            final List<Closeable> toClose;
+            synchronized (closers) {
+                toClose = new ArrayList<>(closers);
+                closers.clear();
+            }
+            toClose.forEach(Closeable::closeQuietly);
+            closeQueueResources();
+        } else {
+            synchronized (closers) {
+                closers.forEach(Closeable::closeQuietly);
+                closers.clear();
+                closeQueueResources();
+            }
         }
-        toClose.forEach(Closeable::closeQuietly);
 
+        // close it if we created it.
+        if (eventLoop instanceof OnDemandEventLoop)
+            eventLoop.close();
+    }
+
+    private void closeQueueResources() {
         // must be closed after closers.
         closeQuietly(
                 createAppenderCondition,
@@ -1066,10 +1093,6 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                 pool,
                 metaStore);
         closeQuietly(storeSupplier);
-
-        // close it if we created it.
-        if (eventLoop instanceof OnDemandEventLoop)
-            eventLoop.close();
     }
 
     /**

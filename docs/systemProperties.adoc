@@ -10,6 +10,11 @@ https://github.com/OpenHFT/Chronicle-Core/blob/351e79ed593fa656c21b4e5a540a3a583
 | Property Key | Default | Description | Java Variable Name (Type)
 | chronicle.queue.checkrollcycle | `false` | Setting this property to "yes", "true" or "", prints a warning message every time a roll cycle file is created | _SHOULD_CHECK_CYCLE_ (boolean)
 | chronicle.queue.checkInterrupts | `false` | Setting this property to "yes", "true" or "", overrides any programmatic setting of checkInterrupt which will result in the tailer throwing an InterruptedException rather than rolling back any ongoing operation upon queue close | _checkInterrupts_ (boolean)
+| chronicle.queue.drainActiveDocuments | `false`
+| Set at JVM startup to let a close on another thread wait for active documents.
+The timeout is at least 100 ms. After timeout or interruption the owner finishes cleanup.
+Enabling this adds volatile writes on every document and empty poll.
+| _DRAIN_ACTIVE_DOCUMENTS_ (boolean)
 | chronicle.queue.report.linear.scan.latency | `false` | Setting this property to "yes", "true" or "" - when scan time between two indexes exceeds 100 ms - the scan time will be printed | _REPORT_LINEAR_SCAN_ (boolean)
 | chronicle.queue.rollingResourceCache.size | 128 | Determines how many information elements (at most) pertaining to rolled queue files that should be held in memory at any given moment | _CACHE_SIZE_ (int)
 | chronicle.queue.warnSlowAppenderMs | 100 | Triggers warning message if an appender takes longer than default time | _WARN_SLOW_APPENDER_MS_ (int)
