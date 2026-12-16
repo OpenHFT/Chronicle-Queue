@@ -35,6 +35,7 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.io.*;
+import java.nio.file.Files;
 import java.security.SecureRandom;
 import java.text.ParseException;
 import java.time.DateTimeException;
@@ -1031,6 +1032,15 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                 oldStore);
     }
 
+    // Only skip a confirmed deletion. Access failures and pending writes must preserve the checkpoint.
+    int successorOfDeletedCycle(final int cycle) {
+        final File file = dateCache.resourceFor(cycle).path;
+        if (!Files.notExists(file.toPath()))
+            return -1;
+        final int successor = storeSupplier.toCycle(storeSupplier.cycleTree(true).higherEntry(dateCache.toLong(file)));
+        return Files.notExists(file.toPath()) ? successor : -1;
+    }
+
     /**
      * Returns the next cycle in the specified direction.
      *
@@ -1849,12 +1859,11 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                 try {
                     mappedBytes = mappedFileCache.get(path);
                 } catch (FileNotFoundException e) {
-                    //! There is no deterministic hook inside the existence/open race: a supported writer holds the
-                    //! Queue lock, while external maintenance does not. If the path vanishes after the initial check,
-                    //! an existing-only acquisition must return absent instead of recreating it through createFile();
-                    //! otherwise completion could certify a different generation from the one it enumerated.
-                    if (createStrategy != CreateStrategy.CREATE)
+                    // Strict completion needs to see the missing roll without recreating it.
+                    if (createStrategy == CreateStrategy.REINITIALIZE_EXISTING)
                         return null;
+                    if (createStrategy != CreateStrategy.CREATE)
+                        throw e;
                     createFile(path);
                     mappedBytes = mappedFileCache.get(path);
                 }
