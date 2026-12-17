@@ -487,6 +487,8 @@ public class StoreAppenderTest extends QueueTestCommon {
             assertEquals(3, appender.cycle());
         }
 
+        // The queue is closed, but Windows still needs the final mappings released before deletion.
+        BackgroundResourceReleaser.releasePendingResources();
         assertTrue("offline deletion must remove rolls and Queue metadata", IOTools.deleteDirWithFiles(directory));
         assertTrue("test precondition: recreate the now-new Queue directory", directory.mkdirs());
         time.set(0);
