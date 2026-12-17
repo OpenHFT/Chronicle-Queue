@@ -580,61 +580,37 @@ public class HistoricalGapContinuityTest extends QueueTestCommon {
     }
 
     @Test
-    public void namedTailerWithNoRetainedSuccessorWaitsWithoutReplayingOrWarningUntilPublished() throws IOException {
-        Assume.assumeFalse(OS.isWindows());
+    public void explicitToEndOnEmptyQueueCancelsMissingCheckpoint() throws IOException {
         final File dir = getTmpDir();
         final SetTimeProvider clock = new SetTimeProvider(INITIAL_EPOCH_MS);
-        final Path[] rolls = new Path[3];
+        final long checkpoint = RollCycles.FAST_DAILY.toIndex(0, 1);
+        try (SingleChronicleQueue queue = open(dir, clock, false, 2_000L)) {
+            restoreCheckpoint(queue, "billing", checkpoint);
+        }
+
+        try (SingleChronicleQueue queue = open(dir, clock, false, 2_000L);
+             ExcerptTailer reader = queue.createTailer("billing");
+             ExcerptAppender writer = queue.createAppender()) {
+            assertEquals(checkpoint, reader.index());
+            reader.toEnd();
+            writer.writeText("replacement");
+            assertEquals("replacement", reader.readText());
+            assertNull(reader.readText());
+        }
+    }
+
+    @Test
+    public void namedTailerWithNoRetainedSuccessorWaitsWithoutReplayingOrWarningUntilPublished() throws IOException {
+        final File dir = getTmpDir();
+        final SetTimeProvider clock = new SetTimeProvider(INITIAL_EPOCH_MS);
+        final long checkpoint = RollCycles.FAST_DAILY.toIndex(1, 1);
 
         try (SingleChronicleQueue q = open(dir, clock, false, 1_000L);
              ExcerptAppender writer = q.createAppender()) {
-            for (int i = 0; i < rolls.length; i++) {
-                if (i > 0)
-                    clock.advanceMillis(DAY_MS);
-                writer.writeText(i + "-a");
-                writer.writeText(i + "-b");
-                rolls[i] = writer.currentFile().toPath();
-            }
-            try (ExcerptTailer named = q.createTailer("delayed")) {
-                assertEquals("0-a", named.readText());
-                assertEquals("0-b", named.readText());
-                assertEquals("1-a", named.readText());
-            }
+            writer.writeText("0-a");
+            writer.writeText("0-b");
+            restoreCheckpoint(q, "delayed", checkpoint);
         }
-        BackgroundResourceReleaser.releasePendingResources();
-
-        Files.delete(rolls[1]);
-        Files.delete(rolls[2]);
-
-        final IllegalStateException missingHighest = assertThrows(IllegalStateException.class,
-                () -> open(dir, clock, false, 1_000L));
-        assertTrue(missingHighest.getMessage(),
-                missingHighest.getMessage().contains("Highest/current roll")
-                        && missingHighest.getMessage().contains("disappeared"));
-
-        final File dir2 = getTmpDir();
-        final SetTimeProvider clock2 = new SetTimeProvider(INITIAL_EPOCH_MS);
-        final Path[] rolls2 = new Path[3];
-        final long checkpoint;
-
-        try (SingleChronicleQueue q = open(dir2, clock2, false, 1_000L);
-             ExcerptAppender writer = q.createAppender()) {
-            for (int i = 0; i < rolls2.length; i++) {
-                if (i > 0)
-                    clock2.advanceMillis(DAY_MS);
-                writer.writeText(i + "-a");
-                writer.writeText(i + "-b");
-                rolls2[i] = writer.currentFile().toPath();
-            }
-            try (ExcerptTailer named = q.createTailer("delayed")) {
-                assertEquals("0-a", named.readText());
-                assertEquals("0-b", named.readText());
-                assertEquals("1-a", named.readText());
-                checkpoint = named.index();
-            }
-        }
-        BackgroundResourceReleaser.releasePendingResources();
-        Files.delete(rolls2[1]);
 
         final int fromCycle = RollCycles.FAST_DAILY.toCycle(checkpoint);
         final int resumeCycle = fromCycle + 2;
@@ -643,23 +619,17 @@ public class HistoricalGapContinuityTest extends QueueTestCommon {
                 fromCycle, checkpoint, resumeCycle, resumeIndex, "missing historical cycle");
 
         final Map<ExceptionKey, Integer> events = captureEvents(() -> {
-            try (SingleChronicleQueue q = open(dir2, clock2, false, 1_000L);
-                 ExcerptTailer named = q.createTailer("delayed");
-                 ExcerptAppender writer = q.createAppender()) {
-                writer.writeText("2-c");
-                try {
-                    Files.delete(rolls2[2]);
-                } catch (IOException e) {
-                    throw new AssertionError(e);
-                }
-
+            try (SingleChronicleQueue q = open(dir, clock, false, 1_000L);
+                 ExcerptTailer named = q.createTailer("delayed")) {
                 assertNull(named.readText());
                 assertNull(named.readText());
                 assertEquals(checkpoint, named.index());
 
-                clock2.advanceMillis(DAY_MS);
-                writer.writeText("3-a");
-                assertEquals(resumeIndex, writer.lastIndexAppended());
+                clock.advanceMillis(resumeCycle * DAY_MS);
+                try (ExcerptAppender writer = q.createAppender()) {
+                    writer.writeText("3-a");
+                    assertEquals(resumeIndex, writer.lastIndexAppended());
+                }
 
                 assertEquals("3-a", named.readText());
                 assertEquals(resumeIndex, named.lastReadIndex());
@@ -667,6 +637,48 @@ public class HistoricalGapContinuityTest extends QueueTestCommon {
             }
         });
         assertSingleGapWarning(events, expectedWarning);
+        final File[] rolls = dir.listFiles((parent, name) -> name.endsWith(SingleChronicleQueue.SUFFIX));
+        assertNotNull(rolls);
+        assertEquals("Only the original and successor rolls should exist", 2, rolls.length);
+    }
+
+    // A restored named position can precede delivery of its roll. Deleting the latest published roll
+    // instead would invalidate the queue's write boundary before the tailer could open.
+    private static void restoreCheckpoint(final SingleChronicleQueue queue, final String id, final long checkpoint) {
+        try (LongValue position = queue.indexForId(id)) {
+            position.setVolatileValue(checkpoint);
+        }
+    }
+
+    @Test
+    public void laterCycleDoesNotJustifySkippingPendingPublication() throws IOException {
+        final File dir = getTmpDir();
+        final SetTimeProvider clock = new SetTimeProvider(INITIAL_EPOCH_MS);
+        final Path file;
+        final long position;
+        try (SingleChronicleQueue q = open(dir, clock, false, 2_000L);
+             ExcerptAppender writer = q.createAppender()) {
+            writer.writeText("first");
+            writer.writeText("late");
+            file = writer.currentFile().toPath();
+            position = ((StoreAppender) writer).store.writePosition();
+            clock.advanceMillis(DAY_MS);
+            writer.writeText("next");
+        }
+        BackgroundResourceReleaser.releasePendingResources();
+        final int ready = readIntAt(file, position);
+        writeIntAt(file, position, ready | Wires.NOT_COMPLETE);
+        try (SingleChronicleQueue q = open(dir, clock, false, 2_000L);
+             ExcerptTailer reader = q.createTailer("late")) {
+            assertEquals("first", reader.readText());
+            final long checkpoint = reader.index();
+            assertNull(reader.readText());
+            assertEquals(checkpoint, reader.index());
+            writeIntAt(file, position, ready);
+            assertEquals("late", reader.readText());
+            assertEquals("next", reader.readText());
+            assertNull(reader.readText());
+        }
     }
 
     private static SingleChronicleQueue open(final File dir,
