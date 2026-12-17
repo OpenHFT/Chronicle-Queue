@@ -150,6 +150,7 @@ public class StoreAppenderTest extends QueueTestCommon {
         final File oldestRoll;
 
         try (SingleChronicleQueue queue = SingleChronicleQueueBuilder.binary(directory)
+                .testBlockSize()
                 .timeProvider(time::get)
                 .rollCycle(TEST_DAILY)
                 .build();
@@ -171,6 +172,7 @@ public class StoreAppenderTest extends QueueTestCommon {
         }
 
         try (SingleChronicleQueue reopened = SingleChronicleQueueBuilder.binary(directory)
+                .testBlockSize()
                 .timeProvider(time::get)
                 .rollCycle(TEST_DAILY)
                 .build();
@@ -187,6 +189,7 @@ public class StoreAppenderTest extends QueueTestCommon {
         final AtomicLong advancingClock = new AtomicLong();
 
         try (SingleChronicleQueue stalledQueue = SingleChronicleQueueBuilder.binary(directory)
+                .testBlockSize()
                 .timeProvider(stalledClock::get)
                 .rollCycle(TEST_DAILY)
                 .build();
@@ -196,6 +199,7 @@ public class StoreAppenderTest extends QueueTestCommon {
             advancingClock.set(TEST_DAILY.lengthInMillis());
             final File publishedFile;
             try (SingleChronicleQueue advancingQueue = SingleChronicleQueueBuilder.binary(directory)
+                    .testBlockSize()
                     .timeProvider(advancingClock::get)
                     .rollCycle(TEST_DAILY)
                     .build();
@@ -234,12 +238,14 @@ public class StoreAppenderTest extends QueueTestCommon {
         final AtomicLong advancingClock = new AtomicLong(TEST_DAILY.lengthInMillis());
 
         try (SingleChronicleQueue stalledQueue = SingleChronicleQueueBuilder.binary(directory)
+                .testBlockSize()
                 .timeProvider(stalledClock::get)
                 .rollCycle(TEST_DAILY)
                 .build();
              ExcerptAppender unusedAppender = stalledQueue.createAppender()) {
             final File publishedFile;
             try (SingleChronicleQueue advancingQueue = SingleChronicleQueueBuilder.binary(directory)
+                    .testBlockSize()
                     .timeProvider(advancingClock::get)
                     .rollCycle(TEST_DAILY)
                     .build();
@@ -270,6 +276,7 @@ public class StoreAppenderTest extends QueueTestCommon {
         final AtomicLong time = new AtomicLong();
 
         try (SingleChronicleQueue queue = SingleChronicleQueueBuilder.binary(directory)
+                .testBlockSize()
                 .timeProvider(time::get)
                 .rollCycle(TEST_DAILY)
                 .timeoutMS(100)
@@ -301,6 +308,7 @@ public class StoreAppenderTest extends QueueTestCommon {
         final AtomicLong advancingTime = new AtomicLong(TEST_DAILY.lengthInMillis());
 
         try (SingleChronicleQueue stalledQueue = SingleChronicleQueueBuilder.binary(directory)
+                .testBlockSize()
                 .timeProvider(stalledTime::get)
                 .rollCycle(TEST_DAILY)
                 .timeoutMS(100)
@@ -308,6 +316,7 @@ public class StoreAppenderTest extends QueueTestCommon {
              ExcerptAppender stalledAppender = stalledQueue.createAppender()) {
             stalledAppender.writeText("cycle-0");
             try (SingleChronicleQueue advancingQueue = SingleChronicleQueueBuilder.binary(directory)
+                    .testBlockSize()
                     .timeProvider(advancingTime::get)
                     .rollCycle(TEST_DAILY)
                     .timeoutMS(100)
@@ -399,6 +408,7 @@ public class StoreAppenderTest extends QueueTestCommon {
 
         try (SingleChronicleQueue queue = SingleChronicleQueueBuilder.binary(queueDirectory.newFolder())
                 .storeFileListener(listener)
+                .testBlockSize()
                 .build();
              ExcerptAppender appender = queue.createAppender()) {
             appender.writeText("warm-up");
@@ -443,6 +453,7 @@ public class StoreAppenderTest extends QueueTestCommon {
         final File highestRoll;
 
         try (SingleChronicleQueue queue = SingleChronicleQueueBuilder.binary(directory)
+                .testBlockSize()
                 .timeProvider(time::get)
                 .rollCycle(TEST_DAILY)
                 .build();
@@ -462,6 +473,7 @@ public class StoreAppenderTest extends QueueTestCommon {
 
         final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> {
             try (SingleChronicleQueue unexpectedlyOpened = SingleChronicleQueueBuilder.binary(directory)
+                    .testBlockSize()
                     .timeProvider(time::get)
                     .rollCycle(TEST_DAILY)
                     .build()) {
@@ -479,6 +491,7 @@ public class StoreAppenderTest extends QueueTestCommon {
         final AtomicLong time = new AtomicLong(3L * TEST_DAILY.lengthInMillis());
 
         try (SingleChronicleQueue queue = SingleChronicleQueueBuilder.binary(directory)
+                .testBlockSize()
                 .timeProvider(time::get)
                 .rollCycle(TEST_DAILY)
                 .build();
@@ -494,6 +507,7 @@ public class StoreAppenderTest extends QueueTestCommon {
         time.set(0);
 
         try (SingleChronicleQueue newQueue = SingleChronicleQueueBuilder.binary(directory)
+                .testBlockSize()
                 .timeProvider(time::get)
                 .rollCycle(TEST_DAILY)
                 .build();
@@ -545,6 +559,7 @@ public class StoreAppenderTest extends QueueTestCommon {
 
         try (SingleChronicleQueue queue = SingleChronicleQueueBuilder.single(queueDirectory.newFolder())
                 .timeProvider(clock::get)
+                .testBlockSize()
                 .build();
              ExcerptAppender appender = queue.createAppender()) {
             appender.writeBytes(Bytes.from("old-cycle"));
@@ -572,9 +587,11 @@ public class StoreAppenderTest extends QueueTestCommon {
 
         try (SingleChronicleQueue advancingQueue = SingleChronicleQueueBuilder.single(directory)
                 .timeProvider(advancingClock::get)
+                .testBlockSize()
                 .build();
              SingleChronicleQueue stalledQueue = SingleChronicleQueueBuilder.single(directory)
                      .timeProvider(stalledClock::get)
+                     .testBlockSize()
                      .build();
              ExcerptAppender advancingWriter = advancingQueue.createAppender();
              ExcerptAppender stalledWriter = stalledQueue.createAppender()) {
@@ -601,6 +618,7 @@ public class StoreAppenderTest extends QueueTestCommon {
         final File directory = queueDirectory.newFolder();
 
         try (SingleChronicleQueue queue = SingleChronicleQueueBuilder.binary(directory)
+                .testBlockSize()
                 .timeProvider(clock::get)
                 .rollCycle(TEST4_DAILY)
                 .forceDirectoryListingRefreshIntervalMs(1)
@@ -629,6 +647,7 @@ public class StoreAppenderTest extends QueueTestCommon {
         final File directory = queueDirectory.newFolder();
 
         try (SingleChronicleQueue stalledQueue = SingleChronicleQueueBuilder.binary(directory)
+                .testBlockSize()
                 .timeProvider(stalledClock::get)
                 .rollCycle(TEST4_DAILY)
                 .forceDirectoryListingRefreshIntervalMs(1)
@@ -664,6 +683,7 @@ public class StoreAppenderTest extends QueueTestCommon {
             final File directory = new File(args[0]);
             final long clock = Long.parseLong(args[1]) * TEST4_DAILY.lengthInMillis();
             try (SingleChronicleQueue queue = SingleChronicleQueueBuilder.binary(directory)
+                    .testBlockSize()
                     .timeProvider(() -> clock)
                     .rollCycle(TEST4_DAILY)
                     .build();
@@ -680,6 +700,7 @@ public class StoreAppenderTest extends QueueTestCommon {
 
         try (SingleChronicleQueue queue = SingleChronicleQueueBuilder.single(queueDirectory.newFolder())
                 .timeProvider(clock::get)
+                .testBlockSize()
                 .build();
              ExcerptAppender excerptAppender = queue.createAppender()) {
             final StoreAppender appender = (StoreAppender) excerptAppender;
@@ -701,10 +722,12 @@ public class StoreAppenderTest extends QueueTestCommon {
         final File directory = queueDirectory.newFolder();
 
         try (SingleChronicleQueue publishingQueue = SingleChronicleQueueBuilder.binary(directory)
+                .testBlockSize()
                 .timeProvider(publishingClock::get)
                 .rollCycle(TEST_DAILY)
                 .build();
              SingleChronicleQueue stalledQueue = SingleChronicleQueueBuilder.binary(directory)
+                     .testBlockSize()
                      .timeProvider(stalledClock::get)
                      .rollCycle(TEST_DAILY)
                      .build();
@@ -743,6 +766,7 @@ public class StoreAppenderTest extends QueueTestCommon {
 
         try (SingleChronicleQueue queue = SingleChronicleQueueBuilder.single(queueDirectory.newFolder())
                 .timeProvider(clock::get)
+                .testBlockSize()
                 .build();
              ExcerptAppender excerptAppender = queue.createAppender()) {
             final StoreAppender appender = (StoreAppender) excerptAppender;
@@ -764,6 +788,7 @@ public class StoreAppenderTest extends QueueTestCommon {
         try (SingleChronicleQueue queue = SingleChronicleQueueBuilder.binary(queueDirectory.newFolder())
                 .timeProvider(clock::get)
                 .rollCycle(TEST_DAILY)
+                .testBlockSize()
                 .build();
              ExcerptAppender excerptAppender = queue.createAppender()) {
             final StoreAppender appender = (StoreAppender) excerptAppender;
@@ -910,6 +935,7 @@ public class StoreAppenderTest extends QueueTestCommon {
 
         try (SingleChronicleQueue queue = SingleChronicleQueueBuilder.single(queueDirectory.newFolder())
                 .timeProvider(clock::get)
+                .testBlockSize()
                 .build();
              ExcerptAppender excerptAppender = queue.createAppender();
              ExcerptAppender secondAppender = queue.createAppender()) {
@@ -1107,6 +1133,7 @@ public class StoreAppenderTest extends QueueTestCommon {
     public void exactPreflightRejectsStaleAliasingEncodedSequence() throws IOException {
         final File directory = queueDirectory.newFolder();
         try (SingleChronicleQueue queue = SingleChronicleQueueBuilder.binary(directory)
+                .blockSize(1 << 20) // The aliasing fixture writes a single record of almost 64 KiB.
                 .timeProvider(() -> 0)
                 .rollCycle(ALIASING_POSITION_ROLL_CYCLE)
                 .build();
@@ -1837,7 +1864,7 @@ public class StoreAppenderTest extends QueueTestCommon {
 
     @Test
     public void eofRestorationFailureIsNotReportedAsSuccess() throws IOException {
-        try (SingleChronicleQueue queue = SingleChronicleQueueBuilder.single(queueDirectory.newFolder()).build();
+        try (SingleChronicleQueue queue = SingleChronicleQueueBuilder.single(queueDirectory.newFolder()).testBlockSize().build();
              ExcerptAppender excerptAppender = queue.createAppender()) {
             final StoreAppender appender = (StoreAppender) excerptAppender;
             appender.writeBytes(Bytes.from("current unsealed cycle"));
@@ -1867,6 +1894,7 @@ public class StoreAppenderTest extends QueueTestCommon {
         final File directory = queueDirectory.newFolder();
 
         try (SingleChronicleQueue queue = SingleChronicleQueueBuilder.binary(directory)
+                .testBlockSize()
                 .timeProvider(() -> clock)
                 .rollCycle(TEST_DAILY)
                 .build();
@@ -2229,6 +2257,7 @@ public class StoreAppenderTest extends QueueTestCommon {
         final AtomicLong clock = new AtomicLong();
         final File directory = queueDirectory.newFolder();
         try (SingleChronicleQueue queue = SingleChronicleQueueBuilder.binary(directory)
+                .testBlockSize()
                 .timeProvider(clock::get)
                 .rollCycle(TEST_DAILY)
                 .build();
@@ -2362,6 +2391,7 @@ public class StoreAppenderTest extends QueueTestCommon {
         try (SingleChronicleQueue queue = SingleChronicleQueueBuilder.binary(queueDirectory.newFolder())
                 .timeProvider(clock::get)
                 .rollCycle(TEST_DAILY)
+                .testBlockSize()
                 .build()) {
             try (ExcerptAppender first = queue.createAppender()) {
                 first.writeText("roll 0 is left open");
