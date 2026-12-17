@@ -119,6 +119,21 @@ public class SingleChronicleQueueBuilder extends SelfDescribingMarshallable impl
 
     private Boolean readOnly;
     private boolean checkInterrupts;
+    private transient boolean trackResourceRelease;
+
+    /**
+     * Enables scoped observation of physical data and metadata release. Disabled by
+     * default; must be selected before building the queue. Does not change close or
+     * durability policies.
+     */
+    public SingleChronicleQueueBuilder trackResourceRelease(boolean enabled) {
+        trackResourceRelease = enabled;
+        return this;
+    }
+
+    boolean trackResourceRelease() {
+        return trackResourceRelease;
+    }
 
     private transient TableStore<SCQMeta> metaStore;
 

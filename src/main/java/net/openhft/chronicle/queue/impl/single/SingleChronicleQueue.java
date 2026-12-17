@@ -5,6 +5,7 @@ package net.openhft.chronicle.queue.impl.single;
 
 import net.openhft.chronicle.bytes.*;
 import net.openhft.chronicle.bytes.internal.HeapBytesStore;
+import net.openhft.chronicle.bytes.internal.ResourceReleaseTracker;
 import net.openhft.chronicle.core.Jvm;
 import net.openhft.chronicle.core.OS;
 import net.openhft.chronicle.core.analytics.AnalyticsFacade;
@@ -38,6 +39,8 @@ import java.security.SecureRandom;
 import java.text.ParseException;
 import java.time.ZoneId;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -94,6 +97,7 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     // so that a subclass can still write before it calls super.performClose().
     private boolean metaStoreMapClosed;
     private final StoreSupplier storeSupplier;
+    private final ResourceReleaseTracker releaseTracker;
     private final long epoch;
     private final boolean isBuffered;
     @NotNull
@@ -109,7 +113,9 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     private final TimeProvider time;
     @NotNull
     private final BiFunction<RollingChronicleQueue, Wire, SingleChronicleQueueStore> storeFactory;
-    private final Set<Closeable> closers = Collections.newSetFromMap(new IdentityHashMap<>());
+    // Guarded by closers. Subclasses may still create appenders before invoking super.performClose().
+    private boolean closingListeners;
+    private final Map<Closeable, CompletableFuture<Void>> closers = new IdentityHashMap<>();
     private final boolean readOnly;
     @NotNull
     private final CycleCalculator cycleCalculator;
@@ -148,6 +154,9 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
      * @param builder the SingleChronicleQueueBuilder containing the configuration
      */
     protected SingleChronicleQueue(@NotNull final SingleChronicleQueueBuilder builder) {
+        releaseTracker = builder.trackResourceRelease() ? new ResourceReleaseTracker() : null;
+        if (releaseTracker != null)
+            closeCompletion().whenComplete((ignored, failure) -> releaseTracker.released(failure));
         try {
             rollCycle = builder.rollCycle();
             cycleCalculator = cycleCalculator(builder.rollTimeZone());
@@ -180,6 +189,8 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
             storeFactory = builder.storeFactory();
             checkInterrupts = builder.checkInterrupts();
             metaStore = builder.metaStore();
+            if (releaseTracker != null && metaStore instanceof SingleTableStore)
+                trackResourceRelease(((SingleTableStore<?>) metaStore).releaseCompletion());
             doubleBuffer = builder.doubleBuffer();
             syncMode = builder.syncMode();
             if (metaStore.readOnly() && !builder.readOnly()) {
@@ -954,9 +965,12 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
      */
     public <T> void addCloseListener(Closeable key) {
         synchronized (closers) {
+            if (releaseTracker != null && closingListeners)
+                throw new IllegalStateException("Cannot add a close listener after queue resources have closed");
             if (!closers.isEmpty())
-                closers.removeIf(Closeable::isClosed);
-            closers.add(key);
+                closers.keySet().removeIf(Closeable::isClosed);
+            if (!closers.containsKey(key))
+                closers.put(key, observeChildClose(key));
         }
     }
 
@@ -968,30 +982,81 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     protected void performClose() {
         synchronized (metaStoreMap) {
             metaStoreMapClosed = true;
-            metaStoreMap.values().forEach(Closeable::closeQuietly);
+            metaStoreMap.values().forEach(this::closeOwnedResource);
             metaStoreMap.clear();
         }
         synchronized (closers) {
-            closers.forEach(Closeable::closeQuietly);
+            closingListeners = true;
+            closers.forEach(this::closeResource);
             closers.clear();
 
             // must be closed after closers.
-            closeQuietly(
-                    createAppenderCondition,
-                    directoryListing,
-                    lastAcknowledgedIndexReplicated,
-                    lastIndexReplicated,
-                    lastIndexMSynced,
-                    writeLock,
-                    appendLock,
-                    pool,
-                    metaStore);
-            closeQuietly(storeSupplier);
+            closeOwnedResource(createAppenderCondition);
+            closeOwnedResource(directoryListing);
+            closeOwnedResource(lastAcknowledgedIndexReplicated);
+            closeOwnedResource(lastIndexReplicated);
+            closeOwnedResource(lastIndexMSynced);
+            closeOwnedResource(writeLock);
+            closeOwnedResource(appendLock);
+            closeOwnedResource(pool);
+            closeOwnedResource(metaStore);
+            closeOwnedResource(storeSupplier);
         }
 
         // close it if we created it.
-        if (eventLoop instanceof OnDemandEventLoop)
-            eventLoop.close();
+        if (eventLoop instanceof OnDemandEventLoop) {
+            if (releaseTracker == null)
+                eventLoop.close();
+            else
+                closeOwnedResource(eventLoop);
+        }
+    }
+
+    private void closeOwnedResource(Object resource) {
+        closeResource(resource, observeChildClose(resource));
+    }
+
+    private CompletableFuture<Void> observeChildClose(Object resource) {
+        if (releaseTracker == null || !(resource instanceof AbstractCloseable))
+            return null;
+        // Core returns an independent observation for this queue.
+        CompletableFuture<Void> observation = ((AbstractCloseable) resource).closeCompletion().toCompletableFuture();
+        trackResourceRelease(observation);
+        return observation;
+    }
+
+    private void closeResource(Object resource, CompletableFuture<Void> observation) {
+        if (releaseTracker != null && resource instanceof AutoCloseable) {
+            try {
+                ((AutoCloseable) resource).close();
+            } catch (Exception | Error failure) {
+                // Continue closing siblings and report the failure to release observers.
+                releaseTracker.recordFailure(failure);
+                if (observation != null && !((AbstractCloseable) resource).isClosing())
+                    observation.completeExceptionally(failure); // Core never started this close attempt.
+            }
+        } else {
+            closeQuietly(resource);
+        }
+    }
+
+    /**
+     * Observes physical release of this queue's tracked mappings and descriptors,
+     * including metadata. Requires builder.trackResourceRelease(true). This does not
+     * close the queue, guarantee draining or delete files. Observers cannot cancel
+     * release; continuations should use an executor if they may block.
+     */
+    public final CompletionStage<Void> releaseCompletion() {
+        if (releaseTracker == null)
+            throw new UnsupportedOperationException("Resource-release tracking was not enabled at construction");
+        if (!(metaStore instanceof SingleTableStore))
+            throw new UnsupportedOperationException("Metadata store does not support release observation");
+        return releaseTracker.completion();
+    }
+
+    private void trackResourceRelease(CompletionStage<Void> completion) {
+        releaseTracker.acquired();
+        completion.whenComplete((ignored, failure) -> releaseTracker.released(failure));
     }
 
     /**
@@ -1207,6 +1272,8 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     MappedFile mappedFile(File file) throws FileNotFoundException {
         long chunkSize = OS.pageAlign(blockSize);
         final MappedFile mappedFile = MappedFile.of(file, chunkSize, overlapSize, readOnly);
+        if (releaseTracker != null)
+            trackResourceRelease(mappedFile.releaseCompletion());
         mappedFile.syncMode(syncMode);
         return mappedFile;
     }

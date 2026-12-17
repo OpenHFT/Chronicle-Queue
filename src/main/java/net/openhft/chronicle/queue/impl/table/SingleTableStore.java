@@ -29,6 +29,7 @@ import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.StandardOpenOption;
 import java.util.Objects;
+import java.util.concurrent.CompletionStage;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -229,6 +230,11 @@ public class SingleTableStore<T extends Metadata> extends AbstractCloseable impl
         throwExceptionIfClosed();
 
         return MappedBytes.mappedBytes(mappedFile);
+    }
+
+    /** Observes physical release without acquiring another mapped-file reference. */
+    public CompletionStage<Void> releaseCompletion() {
+        return mappedFile.releaseCompletion();
     }
 
     @NotNull
