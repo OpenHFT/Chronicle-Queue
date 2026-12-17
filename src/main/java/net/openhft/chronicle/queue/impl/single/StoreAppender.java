@@ -31,6 +31,8 @@ import java.io.File;
 import java.io.IOException;
 import java.io.StreamCorruptedException;
 import java.nio.BufferOverflowException;
+import java.nio.file.Files;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.time.DateTimeException;
 import java.util.NavigableSet;
 import java.util.TreeSet;
@@ -81,6 +83,13 @@ class StoreAppender extends AbstractCloseable
 
     private long positionOfHeader = 0;
     private long lastIndex = Long.MIN_VALUE;
+    //! defaultExactWritesSkipRecoveryState checks that normal appends do not pay for replay file identity checks.
+    //! Capture the switch before inspecting rolls so a later property change cannot mix recovery and ordinary cursors.
+    private final boolean recoverSealedRolls = Jvm.getBoolean(RecentRollBackfill.PROPERTY);
+    private SingleChronicleQueueStore lastExactStore;
+    private Object lastExactFileKey;
+    private long lastExactIndex;
+    private long lastExactPosition;
     @Nullable
     private Pretoucher pretoucher = null;
     private MicroToucher microtoucher = null;
@@ -154,7 +163,9 @@ class StoreAppender extends AbstractCloseable
                             break;
                         }
                     }
-                    if (wire != null)
+                    //! replayAfterSealMovedAndBeforePublicationRequiresMatchingBytes needs the published sequence on
+                    //! recovery restart. The ordinary cursor keeps the original physical-tail reset.
+                    if (!recoverSealedRolls && wire != null)
                         resetPosition();
                     scannedCycle = cycle;
 
@@ -223,7 +234,8 @@ class StoreAppender extends AbstractCloseable
      * Checks the append lock to determine if appending is allowed. This version
      * assumes that the process holding the lock is not the current process.
      */
-    private void checkAppendLock() {
+    //! Reverse replay takes the same append-role and closed-appender checks as public exact writes.
+    void checkAppendLock() {
         checkAppendLock(false);
     }
 
@@ -491,7 +503,12 @@ class StoreAppender extends AbstractCloseable
 
         wire.parent(this);
         wire.pauser(queue.pauserSupplier.get());
-        resetPosition();
+        //! replayAfterSealMovedAndBeforePublicationRequiresMatchingBytes reopens after a crash between the
+        //! seal CAS and publication. Inspection must pair the published position with its own sequence.
+        if (recoverSealedRolls && createStrategy == WireStoreSupplier.CreateStrategy.READ_ONLY)
+            resetPosition(store.lastPublishedSequenceNumber(wire));
+        else
+            resetPosition();
         queue.onRoll(cycle);
     }
 
@@ -1464,6 +1481,15 @@ class StoreAppender extends AbstractCloseable
         }
     }
 
+    //! RecentRollBackfillTest checks that enabling reverse replay does not grant ordinary writers permission to cross EOF.
+    @Override
+    public RecentRollBackfill recentRollBackfill() {
+        throwExceptionIfClosed();
+        if (!recoverSealedRolls || !Jvm.getBoolean(RecentRollBackfill.PROPERTY))
+            throw new IllegalStateException("Recent roll backfill requires " + RecentRollBackfill.PROPERTY);
+        return new RecentRollBackfill(queue, this);
+    }
+
     void ensureEndOfData(final String failureMessage) {
         //! eofRestorationFailureIsNotReportedAsSuccess fails if a false writeEOF result is accepted without proving
         //! that another writer installed EOF. Completion must either observe that seal or propagate failure.
@@ -1502,8 +1528,13 @@ class StoreAppender extends AbstractCloseable
         //! appender's current roll, to classify published and physical state through a read-only view first. Deferring
         //! this until after resetPosition() and crash-record adoption makes a rejected gap or old duplicate publish
         //! unrelated ready data.
-        ExactIndexState exactIndexState = exactIndexStateWithoutMutation(
-                cycle, sequenceNumber, bytes);
+        //! Preserve the recent-roll verified-prefix fast path and the target branch's interrupted-first-header recovery.
+        //! Choosing either side alone drops the other's restart guarantee; RecentRollBackfillTest and
+        //! ExactFirstHeaderRecoveryTest exercise these independent paths together.
+        //! defaultExactWritesSkipRecoveryState keeps the ordinary read-only preflight when replay is disabled.
+        ExactIndexState exactIndexState = recoverSealedRolls && canWriteNextOpenIndex(cycle, index)
+                ? new ExactIndexState(true, lastExactPosition, sequenceNumber - 1, sequenceNumber - 1, NOT_INITIALIZED)
+                : exactIndexStateWithoutMutation(cycle, sequenceNumber, bytes);
         //! ExactFirstHeaderRecoveryTest#exactAppendRecoversInterruptedFirstHeaderAfterRestart reproduces a replicated
         //! writer restart after the first store header was interrupted. The read-only probe returns null for both
         //! an unfinished header and an absent file; treating both as deletion prevents replication from restarting.
@@ -1594,6 +1625,16 @@ class StoreAppender extends AbstractCloseable
         prepareExactIndexRecovery(index);
 
         writeBytesInternal(bytes, false);
+        //! Guard population too. Otherwise the first ordinary write still stats the file and retains a store
+        //! even when the cache cannot be used. See defaultExactWritesSkipRecoveryState.
+        if (recoverSealedRolls) {
+            if (lastExactStore != store) {
+                lastExactStore = store;
+                lastExactFileKey = fileKey(store.file());
+            }
+            lastExactIndex = index;
+            lastExactPosition = store.writePosition();
+        }
         //assert !QueueSystemProperties.CHECK_INDEX || checkWritePositionHeaderNumber();
 
         headerNumber = wire.headerNumber();
@@ -1663,6 +1704,37 @@ class StoreAppender extends AbstractCloseable
             return lastIndex;
         } catch (StreamCorruptedException e) {
             throw new AssertionError(e);
+        }
+    }
+
+    //! The long replication stress test exercises hundreds of thousands of consecutive exact writes. Reopening the
+    //! store and mapping a new Wire for each one exhausted its 60-second deadline. Reuse an exact write's known
+    //! published position only while its generation, index, header and physical next slot still agree.
+    //! consecutiveOrdinaryExactWritesRejectReplacedFile and consecutiveOrdinaryExactWritesCannotCrossANewSeal
+    //! cover filesystem replacement and another writer sealing the next slot after this appender's last success.
+    private boolean canWriteNextOpenIndex(int cycle, long index) {
+        if (store == null || store != lastExactStore || this.cycle != cycle || index != lastExactIndex + 1
+                || wire.headerNumber() != lastExactIndex || store.writePosition() != lastExactPosition || lastExactFileKey == null)
+            return false;
+        Object currentKey = fileKey(store.file());
+        if (currentKey == null)
+            return false;
+        if (!lastExactFileKey.equals(currentKey))
+            throw new IllegalStateException("Exact write lost its roll generation: " + store.file());
+        Bytes<?> view = wire.bytes();
+        int previousHeader = view.readVolatileInt(lastExactPosition);
+        if (!isReadyData(previousHeader))
+            return false;
+        long end = lastExactPosition + SPB_HEADER_SIZE + lengthOf(previousHeader);
+        end += BytesUtil.padOffset(end);
+        return view.readVolatileInt(end) == NOT_INITIALIZED;
+    }
+
+    private static Object fileKey(File file) {
+        try {
+            return Files.readAttributes(file.toPath(), BasicFileAttributes.class).fileKey();
+        } catch (IOException e) {
+            return null;
         }
     }
 
@@ -1842,12 +1914,13 @@ class StoreAppender extends AbstractCloseable
         }
     }
 
-    private static final class WireExcerptContext implements ExcerptContext {
+    //! Share the index reader with the sealed-roll replay so both paths use the same store and padding format.
+    static final class WireExcerptContext implements ExcerptContext {
         @NotNull
         private final Wire wire;
         private final long timeoutMS;
 
-        private WireExcerptContext(@NotNull final Wire wire, final long timeoutMS) {
+        WireExcerptContext(@NotNull final Wire wire, final long timeoutMS) {
             this.wire = wire;
             this.timeoutMS = timeoutMS;
         }
