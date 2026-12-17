@@ -897,6 +897,9 @@ class StoreTailer extends AbstractCloseable
                     // Re-check after observing a later cycle so a normal concurrent roll is not treated as a gap.
                     switch (wire.readDataHeader(includeMetaData)) {
                         case NONE:
+                            // A named reader must not checkpoint beyond a record that can still be published.
+                            if (indexUpdater != null)
+                                return false;
                             if (advancePastHistoricalGap(this.cycle, index(), includeMetaData,
                                     "unsealed or incomplete historical cycle")) {
                                 return inACycleAfterGap(includeMetaData);

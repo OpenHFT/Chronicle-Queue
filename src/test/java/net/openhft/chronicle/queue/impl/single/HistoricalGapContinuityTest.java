@@ -160,7 +160,6 @@ public class HistoricalGapContinuityTest extends QueueTestCommon {
 
     @Test
     public void namedTailerCrossesDeletedInteriorHistoricalRollWithSingleWarning() throws IOException {
-        Assume.assumeFalse(OS.isWindows());
         final File dir = getTmpDir();
         final SetTimeProvider clock = new SetTimeProvider(INITIAL_EPOCH_MS);
         final Path[] rolls = new Path[3];
@@ -206,6 +205,7 @@ public class HistoricalGapContinuityTest extends QueueTestCommon {
             }
         });
         assertSingleGapWarning(events, expectedWarning);
+        assertTrue("deleted roll must stay deleted", Files.notExists(rolls[1]));
     }
 
     @Test
