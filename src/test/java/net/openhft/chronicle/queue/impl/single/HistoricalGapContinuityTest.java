@@ -49,21 +49,15 @@ public class HistoricalGapContinuityTest extends QueueTestCommon {
     public void explicitToEndOnEmptyQueueCancelsMissingCheckpoint() throws IOException {
         final File dir = getTmpDir();
         final SetTimeProvider clock = new SetTimeProvider(INITIAL_EPOCH_MS);
-        final Path roll;
-        try (SingleChronicleQueue queue = open(dir, clock, false, 2_000L);
-             ExcerptAppender writer = queue.createAppender()) {
-            writer.writeText("old");
-            roll = writer.currentFile().toPath();
-            try (ExcerptTailer reader = queue.createTailer("billing")) {
-                assertEquals("old", reader.readText());
-            }
+        final long checkpoint = RollCycles.FAST_DAILY.toIndex(0, 1);
+        try (SingleChronicleQueue queue = open(dir, clock, false, 2_000L)) {
+            restoreCheckpoint(queue, "billing", checkpoint);
         }
-        BackgroundResourceReleaser.releasePendingResources();
-        Files.delete(roll);
 
         try (SingleChronicleQueue queue = open(dir, clock, false, 2_000L);
              ExcerptTailer reader = queue.createTailer("billing");
              ExcerptAppender writer = queue.createAppender()) {
+            assertEquals(checkpoint, reader.index());
             reader.toEnd();
             writer.writeText("replacement");
             assertEquals("replacement", reader.readText());
@@ -297,29 +291,14 @@ public class HistoricalGapContinuityTest extends QueueTestCommon {
     public void namedTailerWithNoRetainedSuccessorWaitsWithoutReplayingOrWarningUntilPublished() throws IOException {
         final File dir = getTmpDir();
         final SetTimeProvider clock = new SetTimeProvider(INITIAL_EPOCH_MS);
-        final Path[] rolls = new Path[3];
-        final long checkpoint;
+        final long checkpoint = RollCycles.FAST_DAILY.toIndex(1, 1);
 
         try (SingleChronicleQueue q = open(dir, clock, false, 1_000L);
              ExcerptAppender writer = q.createAppender()) {
-            for (int i = 0; i < rolls.length; i++) {
-                if (i > 0)
-                    clock.advanceMillis(DAY_MS);
-                writer.writeText(i + "-a");
-                writer.writeText(i + "-b");
-                rolls[i] = writer.currentFile().toPath();
-            }
-            try (ExcerptTailer named = q.createTailer("delayed")) {
-                assertEquals("0-a", named.readText());
-                assertEquals("0-b", named.readText());
-                assertEquals("1-a", named.readText());
-                checkpoint = named.index();
-            }
+            writer.writeText("0-a");
+            writer.writeText("0-b");
+            restoreCheckpoint(q, "delayed", checkpoint);
         }
-        BackgroundResourceReleaser.releasePendingResources();
-
-        Files.delete(rolls[1]);
-        Files.delete(rolls[2]);
 
         final int fromCycle = RollCycles.FAST_DAILY.toCycle(checkpoint);
         final int resumeCycle = fromCycle + 2;
@@ -334,7 +313,7 @@ public class HistoricalGapContinuityTest extends QueueTestCommon {
                 assertNull(named.readText());
                 assertEquals(checkpoint, named.index());
 
-                clock.advanceMillis(DAY_MS);
+                clock.advanceMillis(resumeCycle * DAY_MS);
                 try (ExcerptAppender writer = q.createAppender()) {
                     writer.writeText("3-a");
                     assertEquals(resumeIndex, writer.lastIndexAppended());
@@ -346,7 +325,17 @@ public class HistoricalGapContinuityTest extends QueueTestCommon {
             }
         });
         assertSingleGapWarning(events, expectedWarning);
-        assertTrue("deleted roll must stay deleted", Files.notExists(rolls[1]));
+        final File[] rolls = dir.listFiles((parent, name) -> name.endsWith(SingleChronicleQueue.SUFFIX));
+        assertNotNull(rolls);
+        assertEquals("Only the original and successor rolls should exist", 2, rolls.length);
+    }
+
+    // A restored named position can precede delivery of its roll. Deleting the latest published roll
+    // instead would invalidate the queue's write boundary before the tailer could open.
+    private static void restoreCheckpoint(final SingleChronicleQueue queue, final String id, final long checkpoint) {
+        try (LongValue position = queue.indexForId(id)) {
+            position.setVolatileValue(checkpoint);
+        }
     }
 
     @Test
