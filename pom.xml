@@ -55,13 +55,11 @@
         <dependency>
             <groupId>net.openhft</groupId>
             <artifactId>chronicle-core</artifactId>
-            <version>2026.8-SNAPSHOT</version>
         </dependency>
 
         <dependency>
             <groupId>net.openhft</groupId>
             <artifactId>chronicle-bytes</artifactId>
-            <version>2026.6-SNAPSHOT</version>
         </dependency>
 
         <dependency>
