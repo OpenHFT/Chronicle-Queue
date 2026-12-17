@@ -21,6 +21,8 @@
     <name>OpenHFT/Chronicle Queue</name>
     <description>Java library for persisted low latency messaging (Java 8+)</description>
     <properties>
+        <!-- //! Allow a paired build to select the isolated Wire #1330 snapshot without changing the shared BOM. -->
+        <chronicle.wire.version>2026.12-SNAPSHOT</chronicle.wire.version>
         <zero.cost.assertions>disabled</zero.cost.assertions>
         <!-- Define the target coverage thresholds as properties -->
         <jacoco.line.coverage>0.780</jacoco.line.coverage>
@@ -68,7 +70,7 @@
             <artifactId>chronicle-wire</artifactId>
             <!-- //! The BOM still selects Wire 2026.11 without ContextListener. ContextListenerCoreTest needs Wire #1330.
                  Remove this pin once the BOM carries the listener API. -->
-            <version>2026.12-SNAPSHOT</version>
+            <version>${chronicle.wire.version}</version>
         </dependency>
 
         <dependency>
