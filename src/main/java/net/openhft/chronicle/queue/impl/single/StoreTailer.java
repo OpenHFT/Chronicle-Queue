@@ -62,6 +62,7 @@ class StoreTailer extends AbstractCloseable
     private boolean readAfterReplicaAcknowledged;
     @NotNull
     private TailerState state = UNINITIALISED;
+    private boolean resumePending;
     private long indexAtCreation = Long.MIN_VALUE;
     private boolean readingDocumentFound = false;
     private boolean striding = false;
@@ -95,7 +96,9 @@ class StoreTailer extends AbstractCloseable
             if (indexUpdater == null) {
                 toStart();
             } else {
-                moveToIndex(indexUpdater.index().getVolatileValue());
+                // Only retry a checkpoint present at open. Another reader may advance the shared index before our first read.
+                final long checkpoint = indexUpdater.index().getVolatileValue();
+                resumePending = !moveToIndex(checkpoint) && checkpoint > 0 && state == UNINITIALISED;
             }
             finalizer = Jvm.isResourceTracing() ? new Finalizer() : null;
             error = false;
@@ -344,6 +347,12 @@ class StoreTailer extends AbstractCloseable
         for (int i = 0; i < 1000; i++) {
             switch (state) {
                 case UNINITIALISED:
+                    if (resumePending && direction == FORWARD) {
+                        if (!resumeNamedTailer(index()))
+                            return false;
+                        resumePending = false;
+                        break;
+                    }
                     final long firstIndex = queue.firstIndex();
                     if (firstIndex == Long.MAX_VALUE)
                         return false;
@@ -398,6 +407,20 @@ class StoreTailer extends AbstractCloseable
         }
 
         throw new IllegalStateException("Unable to progress to the next cycle, state=" + state);
+    }
+
+    private boolean resumeNamedTailer(final long checkpoint) {
+        // Never fall back to the first retained roll when a named reader has a saved position.
+        if (moveToIndexInternal(checkpoint))
+            return true;
+        final int from = queue.rollCycle().toCycle(checkpoint);
+        final int successor = queue.successorOfDeletedCycle(from);
+        if (successor < 0 || !moveToCycle(successor))
+            return false;
+        Jvm.warn().on(getClass(), "Skipped historical gap index range [0x"
+                + Long.toHexString(checkpoint) + ", 0x" + Long.toHexString(index())
+                + ") from cycle " + from + " to retained cycle " + successor + " (missing historical cycle)");
+        return true;
     }
 
     /**
@@ -789,6 +812,7 @@ class StoreTailer extends AbstractCloseable
     @Override
     public boolean moveToIndex(final long index) {
         throwExceptionIfClosed();
+        resumePending = false;
 
         if (moveToState.canReuseLastIndexMove(index, state, direction, queue, privateWire())) {
             return setAddress(true);
@@ -973,6 +997,7 @@ class StoreTailer extends AbstractCloseable
         if (context.isPresent())
             throw new IllegalStateException("Cannot move tailer to start during document reading");
 
+        resumePending = false;
         try {
             return doToStart();
         } catch (MissingStoreFileException e) {
@@ -1157,6 +1182,7 @@ class StoreTailer extends AbstractCloseable
         if (context.isPresent())
             throw new IllegalStateException("Cannot move tailer to end during document reading");
 
+        resumePending = false;
         if (direction.equals(TailerDirection.BACKWARD)) {
             return callOriginalToEnd();
         }

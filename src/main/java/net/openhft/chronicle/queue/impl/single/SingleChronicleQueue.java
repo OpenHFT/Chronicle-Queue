@@ -34,6 +34,7 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.io.*;
+import java.nio.file.Files;
 import java.security.SecureRandom;
 import java.text.ParseException;
 import java.time.ZoneId;
@@ -828,6 +829,15 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                 oldStore);
     }
 
+    // Only skip a confirmed deletion. Access failures and pending writes must preserve the checkpoint.
+    int successorOfDeletedCycle(final int cycle) {
+        final File file = dateCache.resourceFor(cycle).path;
+        if (!Files.notExists(file.toPath()))
+            return -1;
+        final int successor = storeSupplier.toCycle(storeSupplier.cycleTree(true).higherEntry(dateCache.toLong(file)));
+        return Files.notExists(file.toPath()) ? successor : -1;
+    }
+
     /**
      * Returns the next cycle in the specified direction.
      *
@@ -1448,6 +1458,9 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                 try {
                     mappedBytes = mappedFileCache.get(path);
                 } catch (FileNotFoundException e) {
+                    // A reader must not recreate a roll that vanished during acquisition.
+                    if (createStrategy != CreateStrategy.CREATE)
+                        throw e;
                     createFile(path);
                     mappedBytes = mappedFileCache.get(path);
                 }
