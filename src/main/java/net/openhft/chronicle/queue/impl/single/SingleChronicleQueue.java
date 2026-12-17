@@ -2257,7 +2257,8 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                     //! Queue lock, while external maintenance does not. If the path vanishes after the initial check,
                     //! an existing-only acquisition must return absent instead of recreating it through createFile();
                     //! otherwise completion could certify a different generation from the one it enumerated.
-                    if (path.exists())
+                    //! FileNotFoundException also covers denied access. Only a confirmed absence permits recovery.
+                    if (!java.nio.file.Files.notExists(path.toPath()))
                         throw e;
                     if (createStrategy != CreateStrategy.CREATE)
                         return null;
