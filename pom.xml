@@ -401,6 +401,79 @@
 
     <profiles>
         <profile>
+            <id>pr-dependencies</id>
+            <activation>
+                <property>
+                    <name>chronicle.pr.dependencies</name>
+                </property>
+            </activation>
+            <dependencyManagement>
+                <dependencies>
+                    <dependency>
+                        <groupId>net.openhft</groupId>
+                        <artifactId>chronicle-bom</artifactId>
+                        <version>${chronicle.pr.dependencies}</version>
+                        <type>pom</type>
+                        <scope>import</scope>
+                    </dependency>
+                </dependencies>
+            </dependencyManagement>
+        </profile>
+        <profile>
+            <id>pr-affinity</id>
+            <activation>
+                <property>
+                    <name>chronicle.pr.affinity</name>
+                </property>
+            </activation>
+            <!-- //! A BOM can still select Affinity 2026.2 after the ARM gettid repair is merged.
+                 Qualify a published producer explicitly without changing normal dependency selection.
+                 Effective-model controls check the default and combined overrides; LinuxThreadIdTest
+                 qualifies the supplied producer. Native ARM execution remains a CI check. -->
+            <dependencyManagement>
+                <dependencies>
+                    <dependency>
+                        <groupId>net.openhft</groupId>
+                        <artifactId>affinity</artifactId>
+                        <version>${chronicle.pr.affinity}</version>
+                    </dependency>
+                </dependencies>
+            </dependencyManagement>
+        </profile>
+        <profile>
+            <id>pr-compatibility-checker</id>
+            <activation>
+                <property>
+                    <name>chronicle.pr.compatibility</name>
+                </property>
+            </activation>
+            <!-- //! Released plugin 1.0.13 can lose javap to SIGPIPE when inherited JVM heap options
+                 print a startup banner. Select the qualified repair for this run, retaining the
+                 existing check execution and thresholds. Real-checker compatible/incompatible controls
+                 and a Queue verify run discriminate delivery; the inactive effective model is unchanged. -->
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>net.openhft</groupId>
+                        <artifactId>binary-compatibility-enforcer-plugin</artifactId>
+                        <version>${chronicle.pr.compatibility}</version>
+                    </plugin>
+                </plugins>
+            </build>
+            <pluginRepositories>
+                <pluginRepository>
+                    <id>chronicle-enterprise-snapshots</id>
+                    <url>https://nexus.chronicle.software/content/repositories/snapshots</url>
+                    <releases>
+                        <enabled>false</enabled>
+                    </releases>
+                    <snapshots>
+                        <enabled>true</enabled>
+                    </snapshots>
+                </pluginRepository>
+            </pluginRepositories>
+        </profile>
+        <profile>
             <id>sonar</id>
             <build>
                 <plugins>

@@ -1,0 +1,23 @@
+= Qualifying producer PR dependencies
+:sectnums:
+
+Use `mvn verify -Dchronicle.pr.dependencies=<qualified-snapshot-version>` to select a coordinated, separately published BOM and producer set.
+Without that property, normal dependency selection is unchanged.
+
+The snapshot set must already exist in the configured snapshot repository. Obtain its version and provenance manifest from producer
+qualification. Do not publish aggregate artifacts over ordinary development snapshots.
+
+Two optional overrides qualify producers outside that BOM selection:
+
+* `-Dchronicle.pr.affinity=<qualified-version>` selects the Affinity JAR, including a separately published ARM thread-ID fix.
+* `-Dchronicle.pr.compatibility=<qualified-version>` selects the binary compatibility checker plugin. Its existing executions and thresholds
+remain active. The profile adds the Chronicle snapshot plugin repository only while this override is enabled.
+
+Each override is independent. Without its property, normal artifact or plugin selection is unchanged.
+
+For a single TeamCity run, supply the corresponding `system.chronicle.pr.*` parameters and propagate the same properties through that run's
+`env._JAVA_OPTIONS`, preserving its other options. The Maven runner launches Java directly, so `MAVEN_OPTS` alone does not reliably reach it.
+Keep `-Xms64m -Xmx512m` in the inherited options to bound test and child JVM heaps. No saved TeamCity configuration change is required.
+
+Verify resolved artifact versions and checksums against the qualification manifest. A passing local build with source-built dependencies does
+not establish delivery to a standalone CI consumer.
