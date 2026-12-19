@@ -21,7 +21,9 @@
     <description>Java library for persisted low latency messaging (Java 8+)</description>
     <properties>
         <!-- //! Allow a paired build to select the isolated Wire #1330 snapshot without changing the shared BOM. -->
-        <chronicle.wire.version>2026.12-SNAPSHOT</chronicle.wire.version>
+        <!-- //! Qualification only. The default snapshots lack Wire ContextListener.
+             TeamCity build 1441849 failed during compilation before ContextListenerCoreTest could run. -->
+        <chronicle.wire.version>2026.0-peter-lawrey-20261128-1-SNAPSHOT</chronicle.wire.version>
         <zero.cost.assertions>disabled</zero.cost.assertions>
         <!-- Define the target coverage thresholds as properties -->
         <jacoco.line.coverage>0.780</jacoco.line.coverage>
