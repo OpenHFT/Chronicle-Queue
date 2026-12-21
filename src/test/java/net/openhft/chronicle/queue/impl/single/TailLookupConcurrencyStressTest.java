@@ -108,6 +108,7 @@ class TailLookupConcurrencyStressTest extends QueueTestCommon {
         AtomicLong totalLookupNs = new AtomicLong();
         CountDownLatch ready = new CountDownLatch(readerThreads);
         CountDownLatch go = new CountDownLatch(1);
+        CountDownLatch readersFinished = new CountDownLatch(readerThreads);
         SetTimeProvider clock = new SetTimeProvider(0);
 
         long initStartNs = System.nanoTime();
@@ -126,10 +127,15 @@ class TailLookupConcurrencyStressTest extends QueueTestCommon {
                     storeReady.complete(appender.store);
                     assertTrue(ready.await(10, TimeUnit.SECONDS));
                     go.countDown();
-                    for (int i = 1; i <= totalRecords; i++) {
-                        appender.writeBytes(b -> b.write(payload));
+                    try {
+                        for (int i = 1; i <= totalRecords; i++) {
+                            appender.writeBytes(b -> b.write(payload));
+                        }
+                    } finally {
+                        done.set(true);
+                        // Rolling releases the store, including its sequence reference. A reader may still be inside moveToEndForRead.
+                        assertTrue(readersFinished.await(10, TimeUnit.SECONDS), "Readers still using the previous store");
                     }
-                    done.set(true);
                     long tRoll = System.nanoTime();
                     clock.advanceMillis(86_400_000L);
                     appender.writeText("rolled-record");
@@ -164,6 +170,8 @@ class TailLookupConcurrencyStressTest extends QueueTestCommon {
                             }
                         }
                         totalLookupNs.addAndGet(localNs);
+                    } finally {
+                        readersFinished.countDown();
                     }
                     return null;
                 }));
