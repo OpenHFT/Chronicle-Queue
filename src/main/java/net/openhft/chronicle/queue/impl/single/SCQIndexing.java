@@ -1012,18 +1012,15 @@ class SCQIndexing extends AbstractCloseable implements Indexing, Demarshallable,
                 if (endAddress == 0)
                     return -1;
                 long sequence = sequence1.getSequenceAt(endAddress);
-                if (sequence == Sequence.NOT_FOUND_RETRY)
+                if (sequence == Sequence.NOT_FOUND_RETRY) {
+                    if (i >= 16)
+                        Jvm.nanoPause();
                     continue;
+                }
                 if (sequence == Sequence.NOT_FOUND) {
-                    if (!sequence1.readerTailLookup)
+                    if (!sequence1.verifyWritePosition)
                         return -1;
-                    try {
-                        long last = sequenceForPosition(wire, Long.MAX_VALUE, true);
-                        return last < 0 ? -1 : last + 1;
-                    } catch (StreamCorruptedException e) {
-                        // Let the tailer use its existing recovery path.
-                        return -1;
-                    }
+                    return fallbackMoveToEnd(wire);
                 }
 
                 Bytes<?> bytes = wire.bytes();
@@ -1049,8 +1046,20 @@ class SCQIndexing extends AbstractCloseable implements Indexing, Demarshallable,
 
                 }
             }
+            if (sequence1.verifyWritePosition)
+                return fallbackMoveToEnd(wire);
         }
         return -1;
+    }
+
+    private long fallbackMoveToEnd(final Wire wire) {
+        try {
+            long last = sequenceForPosition(wire, Long.MAX_VALUE, true);
+            return last < 0 ? -1 : last + 1;
+        } catch (StreamCorruptedException e) {
+            // Let the tailer use its existing recovery path.
+            return -1;
+        }
     }
 
     /**
