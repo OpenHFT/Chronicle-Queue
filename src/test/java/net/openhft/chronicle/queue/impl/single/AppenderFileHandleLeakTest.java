@@ -48,6 +48,7 @@ public final class AppenderFileHandleLeakTest extends QueueTestCommon {
     private static final RollCycle ROLL_CYCLE = TEST_SECONDLY;
     private static final DateTimeFormatter ROLL_CYCLE_FORMATTER = DateTimeFormatter.ofPattern(ROLL_CYCLE.format()).withZone(ZoneId.of("UTC"));
     private static final int TRIES = 10;
+    private static final long MAX_WAIT_FOR_CLOSE_MS = 5_000;
 
     private final ExecutorService threadPool = Executors.newFixedThreadPool(THREAD_COUNT,
             new NamedThreadFactory("test"));
@@ -311,7 +312,10 @@ public final class AppenderFileHandleLeakTest extends QueueTestCommon {
 
     private boolean queueFilesAreAllClosed() {
         List<String> openQueueFiles = null;
-        for (int i = 0; i < TRIES; i++) {
+        // Unmapping happens on the background resource releaser thread and can take hundreds of milliseconds on a busy
+        // machine, so keep checking for a fixed time rather than a fixed number of quick tries
+        final long deadline = System.currentTimeMillis() + MAX_WAIT_FOR_CLOSE_MS;
+        for (int i = 0; i < TRIES || System.currentTimeMillis() < deadline; i++) {
             GcControls.waitForGcCycle();
             openQueueFiles = MappedFileUtil.getAllMappedFiles().stream()
                     .filter(str -> str.contains(queuePath.getAbsolutePath()))
