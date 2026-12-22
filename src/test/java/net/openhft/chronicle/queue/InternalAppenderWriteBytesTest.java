@@ -274,6 +274,41 @@ public class InternalAppenderWriteBytesTest extends QueueTestCommon {
     }
 
     @Test
+    public void firstWriteAfterReopeningCanRetryAnEarlierCycle() {
+        File dir = getTmpDir();
+        SetTimeProvider time = new SetTimeProvider(0);
+        long first;
+        long next;
+        try (SingleChronicleQueue q = binary(dir).testBlockSize().timeProvider(time).rollCycle(TEST_HOURLY).build();
+             InternalAppender appender = (InternalAppender) q.createAppender()) {
+            first = q.rollCycle().toIndex(q.cycle(), 0);
+            appender.writeBytes(first, Bytes.from("old"));
+            time.advanceMillis(TimeUnit.HOURS.toMillis(1));
+            next = q.rollCycle().toIndex(q.cycle(), 0);
+            appender.writeBytes(next, Bytes.from("current"));
+        }
+
+        // The new appender has no cycle open when the first retry arrives.
+        try (SingleChronicleQueue q = binary(dir).testBlockSize().timeProvider(time).rollCycle(TEST_HOURLY).build();
+             InternalAppender appender = (InternalAppender) q.createAppender();
+             ExcerptTailer tailer = q.createTailer()) {
+            appender.writeBytes(first, Bytes.from("old"));
+            expectException("index=0x" + Long.toHexString(first) + ", existing length=3, supplied length=3 (same length, different bytes)");
+            appender.writeBytes(first, Bytes.from("bad"));
+            assertEquals(next, q.lastIndex());
+            appender.writeBytes(next + 1, Bytes.from("last"));
+            assertEquals(next + 1, q.lastIndex());
+
+            Bytes<?> result = Bytes.elasticHeapByteBuffer();
+            for (String expected : new String[]{"old", "current", "last"}) {
+                Assert.assertTrue(tailer.readBytes(result.clear()));
+                assertEquals(expected, result.toString());
+            }
+            Assert.assertFalse(tailer.readBytes(result.clear()));
+        }
+    }
+
+    @Test
     public void cannotAppendToPreviousCycle() {
         @NotNull Bytes<byte[]> test = Bytes.from("hello world");
         @NotNull Bytes<byte[]> test1 = Bytes.from("hello world again cycle1");
