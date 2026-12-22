@@ -717,44 +717,37 @@ class SCQIndexing extends AbstractCloseable implements Indexing, Demarshallable,
         @NotNull Wire wire = ec.wireForIndex();
         try {
             final LongArrayValues index2indexArr = getIndex2index(wire);
-            int used2 = getUsedAsInt(index2indexArr);
+            int usedPrimarySlots = getUsedAsInt(index2indexArr);
 
-            // Outer loop: Iterate through index2index array to find the relevant secondary index.
-            Outer:
-            for (int index2 = used2 - 1; index2 >= 0; index2--) {
-                long secondaryAddress = getSecondaryAddress(wire, index2indexArr, index2);
+            for (int primarySlot = usedPrimarySlots - 1; primarySlot >= 0; primarySlot--) {
+                long secondaryAddress = getSecondaryAddressReadOnly(index2indexArr, primarySlot);
                 if (secondaryAddress == 0)
                     continue;
 
                 LongArrayValues indexValues = arrayForAddress(wire, secondaryAddress);
-                // TODO use a binary rather than linear search
 
-                // check the first one to see if any in the index is appropriate.
-                int used = getUsedAsInt(indexValues);
-                if (used == 0)
+                // Check the first slot to quickly eliminate indexes that are fully after the target position.
+                int usedSecondarySlots = getUsedAsInt(indexValues);
+                if (usedSecondarySlots == 0)
                     continue;
 
-                // Check if the first value in the index is appropriate.
-                long posN = indexValues.getVolatileValueAt(0);
-                assert posN >= 0;
-                if (posN > position)
+                long firstPosition = indexValues.getVolatileValueAt(0);
+                assert firstPosition >= 0;
+                if (firstPosition > position)
                     continue;
 
-                // Inner loop: Search within the secondary index.
-                for (int index1 = used - 1; index1 >= 0; index1--) {
-                    long pos = indexValues.getVolatileValueAt(index1);
-                    // TODO pos shouldn't be 0, but holes in the index appear..
-                    if (pos == 0 || pos > position) {
-                        continue;
-                    }
-                    lastKnownAddress = pos;
-                    indexOfNext = ((long) index2 << (indexCountBits + indexSpacingBits)) + ((long) index1 << indexSpacingBits);
+                int secondarySlot = findBestSecondarySlotForPosition(indexValues, usedSecondarySlots, position);
+                if (secondarySlot < 0)
+                    continue;
 
-                    if (lastKnownAddress == position)
-                        return indexOfNext;
+                long candidateAddress = indexValues.getVolatileValueAt(secondarySlot);
+                lastKnownAddress = candidateAddress;
+                indexOfNext = toSequenceIndex(primarySlot, secondarySlot);
 
-                    break Outer;
-                }
+                if (lastKnownAddress == position)
+                    return indexOfNext;
+
+                break;
             }
         } catch (IllegalStateException e) {
             if (Jvm.isDebugEnabled(getClass()))
@@ -766,6 +759,57 @@ class SCQIndexing extends AbstractCloseable implements Indexing, Demarshallable,
         } catch (EOFException e) {
             throw new UncheckedIOException(e);
         }
+    }
+
+    /**
+     * Finds the rightmost slot whose non-zero position is <= {@code position}.
+     *
+     * @return slot index or {@code -1} if no usable anchor exists.
+     */
+    private int findBestSecondarySlotForPosition(@NotNull LongArrayValues indexValues,
+                                                 int usedSecondarySlots,
+                                                 long position) {
+        int lo = 0;
+        int hi = usedSecondarySlots - 1;
+        int bestSlot = -1;
+        boolean sawHole = false;
+        while (lo <= hi) {
+            int mid = (lo + hi) >>> 1;
+            long candidatePosition = indexValues.getVolatileValueAt(mid);
+            // candidatePosition == 0 means this slot was never written (hole), so it cannot be an anchor.
+            if (candidatePosition == 0 || candidatePosition > position) {
+                if (candidatePosition == 0)
+                    sawHole = true;
+                hi = mid - 1;
+            } else {
+                bestSlot = mid;
+                lo = mid + 1;
+            }
+        }
+
+        // Holey secondary indexes are not strictly ordered for binary-search comparisons.
+        // Fall back to reverse scan to preserve correctness when any hole was observed.
+        if (sawHole)
+            return findBestSecondarySlotByReverseScan(indexValues, usedSecondarySlots, position);
+
+        return bestSlot;
+    }
+
+    private int findBestSecondarySlotByReverseScan(@NotNull LongArrayValues indexValues,
+                                                   int usedSecondarySlots,
+                                                   long position) {
+        for (int slot = usedSecondarySlots - 1; slot >= 0; slot--) {
+            long candidatePosition = indexValues.getVolatileValueAt(slot);
+            if (candidatePosition == 0 || candidatePosition > position)
+                continue;
+            return slot;
+        }
+        return -1;
+    }
+
+    private long toSequenceIndex(int primarySlot, int secondarySlot) {
+        return ((long) primarySlot << (indexCountBits + indexSpacingBits))
+                + ((long) secondarySlot << indexSpacingBits);
     }
 
     /**
@@ -846,6 +890,10 @@ class SCQIndexing extends AbstractCloseable implements Indexing, Demarshallable,
         }
 
         return secondaryAddress;
+    }
+
+    private long getSecondaryAddressReadOnly(@NotNull LongArrayValues index2indexArr, int index2) {
+        return index2indexArr.getVolatileValueAt(index2);
     }
 
     /**
