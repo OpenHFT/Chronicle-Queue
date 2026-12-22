@@ -812,7 +812,7 @@ public class SingleTableStore<T extends Metadata> extends AbstractCloseable impl
                 //! Subtraction avoids overflow while proving the declared end remains inside the scan limit. If a writer
                 //! publishes a record that straddles the initial physical boundary, refresh once before calling it corrupt.
                 //! SingleTableBuilderCorruptMetadataTest#compactReadOnlyTableStoreObservesLaterGrowth covers completed growth;
-                //! the narrower mid-scan publication race currently has static evidence because no callback precedes it.
+                //! #compactReadOnlyScanFollowsARecordPublishedAcrossTheBoundary fails without the refresh.
                 //! SingleTableStoreCorruptRecordTest#recordBeyondTheReadLimitIsRejected checks this exact diagnostic,
                 //! before Wire can turn the invalid boundary into an unrelated parsing failure.
                 if (length > scanLimit - bodyStart) {

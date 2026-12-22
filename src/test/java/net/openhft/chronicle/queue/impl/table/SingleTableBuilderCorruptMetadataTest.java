@@ -1009,6 +1009,62 @@ public class SingleTableBuilderCorruptMetadataTest extends QueueTestCommon {
     }
 
     @Test
+    public void compactReadOnlyScanFollowsARecordPublishedAcrossTheBoundary() throws IOException {
+        final int compactLength = 64 * 1024;
+        final File file = newTableStoreFile("growth-during-scan");
+        final char[] keyChars = new char[180];
+        java.util.Arrays.fill(keyChars, 'k');
+        final String keyPrefix = new String(keyChars);
+        int existing = 0;
+        try (TableStore<Metadata.NoMeta> store = SingleTableBuilder.binary(file, Metadata.NoMeta.INSTANCE).build()) {
+            // Leave room for one or two more records, so that one of the four below crosses the compact length.
+            while (existing == 0 || endOfRecords(file) < compactLength - 420) {
+                store.acquireValueFor(keyPrefix + existing, existing).close();
+                existing++;
+            }
+        }
+        assertTrue(endOfRecords(file) < compactLength);
+        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(file, "rw")) {
+            raf.setLength(compactLength);
+        }
+
+        final int added = 4;
+        final int beforeScan = existing;
+        final AtomicInteger keyCount = new AtomicInteger();
+        try (TableStore<Metadata.NoMeta> reader = SingleTableBuilder
+                .builder(file, WireType.READ_ANY, Metadata.NoMeta.INSTANCE)
+                .readOnly(true)
+                .build()) {
+            // The scan has already taken its limit from the compact file when the first callback appends to it.
+            reader.forEachKey(keyCount, (count, key, valueIn) -> {
+                if (count.getAndIncrement() == 0)
+                    append(file, keyPrefix, beforeScan, added);
+            });
+            assertEquals(beforeScan + added, keyCount.get());
+
+            keyCount.set(0);
+            reader.forEachKey(keyCount, (count, key, valueIn) -> count.incrementAndGet());
+            assertEquals(beforeScan + added, keyCount.get());
+        }
+        assertFileCanBeDeleted(file);
+    }
+
+    private static void append(File file, String keyPrefix, int from, int count) {
+        try (TableStore<Metadata.NoMeta> writer = SingleTableBuilder.binary(file, Metadata.NoMeta.INSTANCE).build()) {
+            for (int i = from; i < from + count; i++)
+                writer.acquireValueFor(keyPrefix + i, i).close();
+        }
+    }
+
+    private static int endOfRecords(File file) throws IOException {
+        final byte[] bytes = Files.readAllBytes(file.toPath());
+        int end = bytes.length;
+        while (end > 0 && bytes[end - 1] == 0)
+            end--;
+        return end;
+    }
+
+    @Test
     public void readOnlyOpenWaitsForFirstHeaderPublication() throws Exception {
         final File file = newTableStoreFile("publication-window");
         final int mappingPageSize = PageUtil.getPageSize(file.getAbsolutePath());
