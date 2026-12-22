@@ -33,4 +33,12 @@ public interface InternalAppender extends ExcerptAppender {
      */
     void writeBytes(long index, BytesStore<?, ?> bytes);
 
+    /**
+     * Replication may acknowledge a retry only if the stored bytes match the supplied bytes.
+     *
+     * @throws DivergentQueueIndexException if an occupied index differs or cannot be verified
+     */
+    default void writeBytesStrict(long index, BytesStore<?, ?> bytes) {
+        throw new UnsupportedOperationException("Strict indexed writes are not supported");
+    }
 }

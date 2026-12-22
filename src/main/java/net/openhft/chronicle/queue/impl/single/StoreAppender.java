@@ -14,6 +14,7 @@ import net.openhft.chronicle.core.threads.InterruptedRuntimeException;
 import net.openhft.chronicle.core.values.LongValue;
 import net.openhft.chronicle.queue.ChronicleQueue;
 import net.openhft.chronicle.queue.ExcerptAppender;
+import net.openhft.chronicle.queue.ExcerptTailer;
 import net.openhft.chronicle.queue.QueueSystemProperties;
 import net.openhft.chronicle.queue.impl.ExcerptContext;
 import net.openhft.chronicle.queue.impl.WireStorePool;
@@ -827,14 +828,31 @@ class StoreAppender extends AbstractCloseable
      */
     @Override
     public void writeBytes(final long index, @NotNull final BytesStore<?, ?> bytes) {
+        writeAtIndex(index, bytes, false);
+    }
+
+    @Override
+    public void writeBytesStrict(final long index, @NotNull final BytesStore<?, ?> bytes) {
+        writeAtIndex(index, bytes, true);
+    }
+
+    private void writeAtIndex(long index, BytesStore<?, ?> bytes, boolean strict) {
         throwExceptionIfClosed();
         checkAppendLock();
         writeLock.lock();
         try {
-            writeBytesInternal(index, bytes);
+            if (strict)
+                writeBytesInternalStrict(index, bytes);
+            else
+                writeBytesInternal(index, bytes);
         } finally {
             writeLock.unlock();
         }
+    }
+
+    /** Used by replication when the caller already holds the write lock. */
+    protected void writeBytesInternalStrict(long index, @NotNull BytesStore<?, ?> bytes) {
+        writeAtIndexLocked(index, bytes, true);
     }
 
     /**
@@ -846,41 +864,54 @@ class StoreAppender extends AbstractCloseable
      * @throws IndexOutOfBoundsException when the index specified is not after the end of the queue
      */
     protected void writeBytesInternal(final long index, @NotNull final BytesStore<?, ?> bytes) {
-        checkAppendLock(true);
+        writeAtIndexLocked(index, bytes, false);
+    }
 
+    private void writeAtIndexLocked(long index, BytesStore<?, ?> bytes, boolean strict) {
+        checkAppendLock(true);
         final int cycle = queue.rollCycle().toCycle(index);
+        // A retry from an earlier roll should leave the active writer on its current file.
+        if (strict && cycle < this.cycle && verifyExisting(index, bytes))
+            return;
 
         if (wire == null)
             setWireIfNull(cycle);
 
-        /// if the header number has changed then we will have roll
+        // If the header number has changed, the appender has rolled.
         if (this.cycle != cycle)
             rollCycleTo(cycle, this.cycle > cycle);
 
-        // in case our cached headerNumber is incorrect.
+        // Another appender may have published this index since our last write.
         resetPosition();
-
-        long headerNumber = wire.headerNumber();
-
-        boolean isNextIndex = index == headerNumber + 1;
-        if (!isNextIndex) {
-            if (index > headerNumber + 1)
-                throw new IllegalIndexException(index, headerNumber);
-
-            // this can happen when using queue replication when we are back filling from a number of sinks at them same time
-            // its normal behaviour in the is use case so should not be a WARN
-            if (Jvm.isDebugEnabled(getClass()))
+        final long last = wire.headerNumber();
+        if (index > last + 1)
+            throw new IllegalIndexException(index, last);
+        if (index <= last) {
+            if (strict && !verifyExisting(index, bytes))
+                throw new DivergentQueueIndexException(queue.fileAbsolutePath(), index, -1, bytes.readRemaining(), "unverifiable");
+            if (!strict && Jvm.isDebugEnabled(getClass()))
                 Jvm.debug().on(getClass(), "Trying to overwrite index " + Long.toHexString(index) + " which is before the end of the queue");
             return;
         }
 
         writeBytesInternal(bytes, false);
-        //assert !QueueSystemProperties.CHECK_INDEX || checkWritePositionHeaderNumber();
+        if (wire.headerNumber() != index)
+            throw new IllegalStateException("index: " + index + ", header: " + wire.headerNumber());
+    }
 
-        headerNumber = wire.headerNumber();
-        boolean isIndex = index == headerNumber;
-        if (!isIndex) {
-            throw new IllegalStateException("index: " + index + ", header: " + headerNumber);
+    private boolean verifyExisting(long index, BytesStore<?, ?> supplied) {
+        try (ExcerptTailer reader = queue.createTailer()) {
+            if (!reader.moveToIndex(index))
+                return false;
+            try (DocumentContext dc = reader.readingDocument()) {
+                if (!dc.isPresent() || dc.index() != index)
+                    return false;
+                final Bytes<?> stored = dc.wire().bytes();
+                final long length = stored.readRemaining();
+                if (length != supplied.readRemaining() || !stored.equalBytes(supplied, length))
+                    throw new DivergentQueueIndexException(queue.fileAbsolutePath(), index, length, supplied.readRemaining(), "published");
+                return true;
+            }
         }
     }
 
