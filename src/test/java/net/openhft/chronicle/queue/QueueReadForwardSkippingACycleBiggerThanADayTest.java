@@ -35,6 +35,7 @@ public class QueueReadForwardSkippingACycleBiggerThanADayTest extends QueueTestC
         RollCycle rollingCycle = WeeklyRollCycle.INSTANCE;
         // Write a message to the queue
         try (ChronicleQueue queue = ChronicleQueue.singleBuilder(dataDir)
+                .testBlockSize()
                 .timeProvider(timeProvider)
                 .rollCycle(rollingCycle)
                 .build();
@@ -46,6 +47,7 @@ public class QueueReadForwardSkippingACycleBiggerThanADayTest extends QueueTestC
         timeProvider.advanceMillis(TimeUnit.DAYS.toMillis(18));
 
         try (ChronicleQueue queue = ChronicleQueue.singleBuilder(dataDir)
+                .testBlockSize()
                 .timeProvider(timeProvider)
                 .rollCycle(rollingCycle)
                 .build();
@@ -55,6 +57,7 @@ public class QueueReadForwardSkippingACycleBiggerThanADayTest extends QueueTestC
 
         // Read backwards from the end
         try (ChronicleQueue queue = ChronicleQueue.singleBuilder(dataDir)
+                .testBlockSize()
                 .timeProvider(timeProvider)
                 .rollCycle(rollingCycle)
                 .build()) {

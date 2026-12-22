@@ -34,6 +34,7 @@ public class QueueReadBackwardsTest extends QueueTestCommon {
         RollCycles rollingCycle = RollCycles.DEFAULT;
         // Write a message to the queue
         try (ChronicleQueue queue = ChronicleQueue.singleBuilder(dataDir)
+                .testBlockSize()
                 .timeProvider(timeProvider)
                 .rollCycle(rollingCycle)
                 .build();
@@ -46,6 +47,7 @@ public class QueueReadBackwardsTest extends QueueTestCommon {
 
         // Read backwards from the end
         try (ChronicleQueue queue = ChronicleQueue.singleBuilder(dataDir)
+                .testBlockSize()
                 .timeProvider(timeProvider)
                 .rollCycle(rollingCycle)
                 .build()) {

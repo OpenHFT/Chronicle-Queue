@@ -52,6 +52,6 @@ public class IncompleteMessageTest extends QueueTestCommon {
     }
 
     private SingleChronicleQueue createQueue() {
-        return SingleChronicleQueueBuilder.binary(tmpDir.getRoot()).timeoutMS(250).build();
+        return SingleChronicleQueueBuilder.binary(tmpDir.getRoot()).testBlockSize().timeoutMS(250).build();
     }
 }
