@@ -2040,6 +2040,11 @@ public class StoreAppenderTest extends QueueTestCommon {
                 long end = position + SPB_HEADER_SIZE + lengthOf(bytes.readVolatileInt(position));
                 long seal = end + BytesUtil.padOffset(end);
                 assertTrue(bytes.compareAndSwapInt(seal, NOT_INITIALIZED, END_OF_DATA));
+                final DivergentQueueIndexException mismatch = assertThrows(DivergentQueueIndexException.class,
+                        () -> appender.writeBytesStrict(index, Bytes.from("other")));
+                assertEquals("ready", mismatch.recordState());
+                assertThrows(ExactWriteBoundaryException.class,
+                        () -> appender.writeBytesStrict(index, Bytes.from("ready")));
                 assertThrows(ExactWriteBoundaryException.class,
                         () -> ((InternalAppender) appender).writeBytes(index, Bytes.from("ready")));
                 assertThrows(ExactWriteBoundaryException.class,

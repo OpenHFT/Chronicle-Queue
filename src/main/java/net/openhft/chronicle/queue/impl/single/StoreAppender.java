@@ -1131,14 +1131,31 @@ class StoreAppender extends AbstractCloseable
      */
     @Override
     public void writeBytes(final long index, @NotNull final BytesStore<?, ?> bytes) {
+        writeAtIndex(index, bytes, false);
+    }
+
+    @Override
+    public void writeBytesStrict(final long index, @NotNull final BytesStore<?, ?> bytes) {
+        writeAtIndex(index, bytes, true);
+    }
+
+    private void writeAtIndex(long index, BytesStore<?, ?> bytes, boolean strict) {
         throwExceptionIfClosed();
         checkAppendLock();
         writeLock.lock();
         try {
-            writeBytesInternal(index, bytes);
+            if (strict)
+                writeBytesInternalStrict(index, bytes);
+            else
+                writeBytesInternal(index, bytes);
         } finally {
             writeLock.unlock();
         }
+    }
+
+    /** Used by replication when the caller already holds the write lock. */
+    protected void writeBytesInternalStrict(long index, @NotNull BytesStore<?, ?> bytes) {
+        writeAtIndexLocked(index, bytes, true);
     }
 
     void ensureEndOfData(final String failureMessage) {
@@ -1156,6 +1173,10 @@ class StoreAppender extends AbstractCloseable
      * @throws IndexOutOfBoundsException when the index specified is not after the end of the queue
      */
     protected void writeBytesInternal(final long index, @NotNull final BytesStore<?, ?> bytes) {
+        writeAtIndexLocked(index, bytes, false);
+    }
+
+    private void writeAtIndexLocked(long index, BytesStore<?, ?> bytes, boolean strict) {
         checkAppendLock(true);
 
         final RollCycle rollCycle = queue.rollCycle();
@@ -1168,7 +1189,7 @@ class StoreAppender extends AbstractCloseable
 
         // Inspect the target before rolling the writer. A rejected retry must leave the active file untouched.
         ExactIndexState exactIndexState = exactIndexStateWithoutMutation(
-                cycle, sequenceNumber, bytes);
+                cycle, sequenceNumber, bytes, strict);
         // Only sequence zero can initialise a file left with an incomplete first header.
         if (!exactIndexState.targetExists && queue.cycleFileExists(cycle)) {
             if (sequenceNumber != 0)
@@ -1178,7 +1199,7 @@ class StoreAppender extends AbstractCloseable
                 if (recovered == null)
                     throw missingPublishedCycle(cycle);
             }
-            exactIndexState = exactIndexStateWithoutMutation(cycle, sequenceNumber, bytes);
+            exactIndexState = exactIndexStateWithoutMutation(cycle, sequenceNumber, bytes, strict);
         }
         if (!exactIndexState.targetExists)
             requireAbsentExactTargetCanBeCreated(cycle);
@@ -1211,7 +1232,7 @@ class StoreAppender extends AbstractCloseable
         if (index > headerNumber + 1)
             throw new IllegalIndexException(index, headerNumber);
         if (index <= headerNumber) {
-            comparePublishedEntry(store, wire, cycle, sequenceNumber, bytes);
+            comparePublishedEntry(store, wire, cycle, sequenceNumber, bytes, strict);
             return;
         }
 
@@ -1286,7 +1307,7 @@ class StoreAppender extends AbstractCloseable
      */
     private ExactIndexState exactIndexStateWithoutMutation(final int cycle,
                                                            final long requestedSequence,
-                                                           @NotNull final BytesStore<?, ?> suppliedBytes) {
+                                                           @NotNull final BytesStore<?, ?> suppliedBytes, boolean strict) {
         final RollCycle rollCycle = queue.rollCycle();
         final SingleChronicleQueueStore target = store != null && store.cycle() == cycle && !store.isClosed()
                 ? store : queue.storeForCycle(cycle, queue.epoch(), false, null);
@@ -1310,7 +1331,7 @@ class StoreAppender extends AbstractCloseable
                             + " in cycle " + cycle + " for queue=" + queue.fileAbsolutePath());
 
                 if (requestedSequence <= lastPublishedSequence) {
-                    comparePublishedEntry(target, preflightWire, cycle, requestedSequence, suppliedBytes);
+                    comparePublishedEntry(target, preflightWire, cycle, requestedSequence, suppliedBytes, strict);
                     return new ExactIndexState(true, publishedPosition, lastPublishedSequence,
                             lastPublishedSequence, NOT_INITIALIZED);
                 }
@@ -1333,7 +1354,7 @@ class StoreAppender extends AbstractCloseable
                             bytes.readLimit(requestedReadyPosition + SPB_HEADER_SIZE
                                     + lengthOf(bytes.readVolatileInt(requestedReadyPosition)));
                             bytes.readPosition(requestedReadyPosition);
-                            compareExistingEntry(cycle, requestedSequence, bytes, suppliedBytes, "ready");
+                            compareExistingEntry(cycle, requestedSequence, bytes, suppliedBytes, "ready", strict);
                         }
                         return new ExactIndexState(true, publishedPosition, lastPublishedSequence,
                                 lastPhysicalSequence, header);
@@ -1354,7 +1375,7 @@ class StoreAppender extends AbstractCloseable
                                        @NotNull final Wire comparisonWire,
                                        final int cycle,
                                        final long sequenceNumber,
-                                       @NotNull final BytesStore<?, ?> suppliedBytes) {
+                                       @NotNull final BytesStore<?, ?> suppliedBytes, boolean strict) {
         final Bytes<?> existingBytes = comparisonWire.bytes();
         final long savedReadPosition = existingBytes.readPosition();
         final long savedReadLimit = existingBytes.readLimit();
@@ -1362,10 +1383,13 @@ class StoreAppender extends AbstractCloseable
             final ExcerptContext comparisonContext = new WireExcerptContext(comparisonWire, timeoutMS());
             final ScanResult scanResult = target.moveToIndexForRead(comparisonContext, sequenceNumber);
             if (scanResult != ScanResult.FOUND) {
+                if (strict)
+                    throw new DivergentQueueIndexException(queue.fileAbsolutePath(), queue.rollCycle().toIndex(cycle, sequenceNumber),
+                            -1, suppliedBytes.readRemaining(), "unverifiable(" + scanResult + ")");
                 warnUnableToComparePublishedEntry(cycle, sequenceNumber, suppliedBytes, scanResult);
                 return;
             }
-            compareExistingEntry(cycle, sequenceNumber, existingBytes, suppliedBytes, "published");
+            compareExistingEntry(cycle, sequenceNumber, existingBytes, suppliedBytes, "published", strict);
 
         } finally {
             existingBytes.readLimit(savedReadLimit);
@@ -1377,8 +1401,11 @@ class StoreAppender extends AbstractCloseable
                                       final long sequenceNumber,
                                       @NotNull final Bytes<?> existingBytes,
                                       @NotNull final BytesStore<?, ?> suppliedBytes,
-                                      final String recordState) {
+                                      final String recordState, boolean strict) {
         final int header = existingBytes.readVolatileInt();
+        if (strict && !isReadyData(header))
+            throw new DivergentQueueIndexException(queue.fileAbsolutePath(), queue.rollCycle().toIndex(cycle, sequenceNumber),
+                    -1, suppliedBytes.readRemaining(), "unverifiable");
         assert isReadyData(header);
         final int existingLength = lengthOf(header);
         final long suppliedLength = suppliedBytes.readRemaining();
@@ -1391,6 +1418,9 @@ class StoreAppender extends AbstractCloseable
                         + ", length=" + existingLength);
             return;
         }
+
+        if (strict)
+            throw new DivergentQueueIndexException(queue.fileAbsolutePath(), index, existingLength, suppliedLength, recordState);
 
         Jvm.warn().on(getClass(), "Exact-index duplicate differs from " + recordState + " content and was ignored: queue="
                 + queue.fileAbsolutePath() + ", cycle=" + cycle + ", index=0x" + Long.toHexString(index)
