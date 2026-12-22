@@ -3347,15 +3347,12 @@ public class SingleChronicleQueueTest extends QueueTestCommon {
                         bytesWithIndies.add(bytes(tailer));
                     }
 
-                    // ... and try and overwrite starting at beginning
-                    // NOTE: stepping here appears to overwrite
-                    // and DOES NOT output debug log "Trying to overwrite index..."
+                    // Copy the first four messages, then replay the same bytes without a warning.
                     for (int i = 0; i < 4; i++) {
                         BytesWithIndex b = bytesWithIndies.get(i);
                         appender.writeBytes(b.index, b.bytes);
                     }
 
-                    // this will output debug log "Trying to overwrite index..." as expected
                     for (int i = 0; i < 4; i++) {
                         BytesWithIndex b = bytesWithIndies.get(i);
                         appender.writeBytes(b.index, b.bytes);

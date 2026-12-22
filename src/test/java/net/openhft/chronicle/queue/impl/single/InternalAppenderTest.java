@@ -17,6 +17,27 @@ import static org.junit.Assert.assertEquals;
 public class InternalAppenderTest extends QueueTestCommon {
 
     @Test
+    public void writesCanContinueAfterAConflictUnderHeldWriteLock() {
+        try (SingleChronicleQueue queue = SingleChronicleQueueBuilder.binary(getTmpDir()).testBlockSize().build();
+             StoreAppender appender = (StoreAppender) queue.createAppender()) {
+            long index = queue.rollCycle().toIndex(queue.cycle(), 0);
+            queue.writeLock().lock();
+            try {
+                appender.writeBytesInternal(index, Bytes.from("first"));
+                appender.writeBytesInternal(index, Bytes.from("first"));
+                expectException("index=0x" + Long.toHexString(index) + ", existing length=5, supplied length=7");
+                Bytes<?> conflict = Bytes.from("xxchanged").readPosition(2);
+                appender.writeBytesInternal(index, conflict);
+                assertEquals(2, conflict.readPosition());
+                appender.writeBytesInternal(index + 1, Bytes.from("second"));
+            } finally {
+                queue.writeLock().unlock();
+            }
+            assertEquals(2, queue.entryCount());
+        }
+    }
+
+    @Test
     public void replicationTest() throws Exception {
         final File file = Files.createTempDirectory("queue").toFile();
         try (final SingleChronicleQueue queue =

@@ -99,7 +99,12 @@ public class InternalAppenderWriteBytesTest extends QueueTestCommon {
              ExcerptAppender appender = q.createAppender()) {
             appender.writeBytes(originalBytes);
 
-            // try to overwrite - will not overwrite
+            expectException(key -> key.level() == LogLevel.WARN
+                            && key.message().contains("index=0x0,")
+                            && key.message().contains("same length, different bytes")
+                            && !key.message().contains("hello world")
+                            && !key.message().contains("HELLO WORLD"),
+                    "Warn about the conflicting index without logging either payload");
             ((InternalAppender) appender).writeBytes(0, overwriteBytes);
 
             ExcerptTailer tailer = q.createTailer();
@@ -195,13 +200,20 @@ public class InternalAppenderWriteBytesTest extends QueueTestCommon {
         // has to be the same tmpDir
         try (SingleChronicleQueue q = createQueue(tmpDir);
              InternalAppender appender = (InternalAppender) q.createAppender()) {
+            expectException("index=0x0, existing length=11, supplied length=11");
+            expectException("index=0x1, existing length=12, supplied length=11");
             appender.writeBytes(0, Bytes.from("HELLO WORLD"));
             appender.writeBytes(1, Bytes.from("HELLO WORLD"));
+        }
 
-            ExcerptTailer tailer = q.createTailer();
-            tailer.readBytes(result);
+        try (SingleChronicleQueue q = createQueue(tmpDir);
+             ExcerptTailer tailer = q.createTailer()) {
+            Assert.assertTrue(tailer.readBytes(result));
             assertEquals(test, result);
             assertEquals(1, tailer.index());
+            Assert.assertTrue(tailer.readBytes(result.clear()));
+            assertEquals(test2, result);
+            Assert.assertFalse(tailer.readBytes(result.clear()));
         }
     }
 
@@ -234,6 +246,30 @@ public class InternalAppenderWriteBytesTest extends QueueTestCommon {
 
             // attempt to write to cycle 1, sequence 1
             ((InternalAppender) appender).writeBytes(rollCycle.toIndex(1, 1), Bytes.from("text"));
+        }
+    }
+
+    @Test
+    public void retryInAnEarlierCycleLeavesTheWriterOnTheActiveCycle() {
+        SetTimeProvider time = new SetTimeProvider(0);
+        try (SingleChronicleQueue q = binary(getTmpDir()).testBlockSize().timeProvider(time).rollCycle(TEST_HOURLY).build();
+             InternalAppender appender = (InternalAppender) q.createAppender()) {
+            long first = q.rollCycle().toIndex(q.cycle(), 0);
+            appender.writeBytes(first, Bytes.from("old"));
+            time.advanceMillis(TimeUnit.HOURS.toMillis(1));
+            long next = q.rollCycle().toIndex(q.cycle(), 0);
+            appender.writeBytes(next, Bytes.from("current"));
+
+            Bytes<?> retry = Bytes.from("xxold").readPosition(2);
+            appender.writeBytes(first, retry);
+            assertEquals(2, retry.readPosition());
+            assertEquals(q.cycle(), appender.cycle());
+
+            expectException("existing length=3, supplied length=5 (length mismatch)");
+            appender.writeBytes(first, Bytes.from("other"));
+            assertEquals(q.cycle(), appender.cycle());
+            appender.writeBytes(next + 1, Bytes.from("last"));
+            assertEquals(3, q.entryCount());
         }
     }
 

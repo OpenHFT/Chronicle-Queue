@@ -24,7 +24,9 @@ public interface InternalAppender extends ExcerptAppender {
      *     <dd>An {@link IllegalIndexException} is thrown</dd>
      *
      *     <dt>Less than or equal to the last index in the queue</dt>
-     *     <dd>The method returns without modifying the queue</dd>
+     *     <dd>The stored excerpt is left untouched. An identical retry is ignored silently.
+     *     If the bytes differ or an occupied index cannot be verified, a warning is
+     *     logged without either payload and the method returns.</dd>
      * </dl>
      *
      * @param index index the index to append at
@@ -33,12 +35,4 @@ public interface InternalAppender extends ExcerptAppender {
      */
     void writeBytes(long index, BytesStore<?, ?> bytes);
 
-    /**
-     * Replication may acknowledge a retry only if the stored bytes match the supplied bytes.
-     *
-     * @throws DivergentQueueIndexException if an occupied index differs or cannot be verified
-     */
-    default void writeBytesStrict(long index, BytesStore<?, ?> bytes) {
-        throw new UnsupportedOperationException("Strict indexed writes are not supported");
-    }
 }

@@ -828,31 +828,14 @@ class StoreAppender extends AbstractCloseable
      */
     @Override
     public void writeBytes(final long index, @NotNull final BytesStore<?, ?> bytes) {
-        writeAtIndex(index, bytes, false);
-    }
-
-    @Override
-    public void writeBytesStrict(final long index, @NotNull final BytesStore<?, ?> bytes) {
-        writeAtIndex(index, bytes, true);
-    }
-
-    private void writeAtIndex(long index, BytesStore<?, ?> bytes, boolean strict) {
         throwExceptionIfClosed();
         checkAppendLock();
         writeLock.lock();
         try {
-            if (strict)
-                writeBytesInternalStrict(index, bytes);
-            else
-                writeBytesInternal(index, bytes);
+            writeBytesInternal(index, bytes);
         } finally {
             writeLock.unlock();
         }
-    }
-
-    /** Used by replication when the caller already holds the write lock. */
-    protected void writeBytesInternalStrict(long index, @NotNull BytesStore<?, ?> bytes) {
-        writeAtIndexLocked(index, bytes, true);
     }
 
     /**
@@ -861,23 +844,20 @@ class StoreAppender extends AbstractCloseable
      *
      * @param index Index to append at
      * @param bytes The excerpt bytes
-     * @throws IndexOutOfBoundsException when the index specified is not after the end of the queue
+     * @throws IllegalIndexException if the index skips the next entry in the cycle
      */
     protected void writeBytesInternal(final long index, @NotNull final BytesStore<?, ?> bytes) {
-        writeAtIndexLocked(index, bytes, false);
-    }
-
-    private void writeAtIndexLocked(long index, BytesStore<?, ?> bytes, boolean strict) {
         checkAppendLock(true);
+
         final int cycle = queue.rollCycle().toCycle(index);
-        // A retry from an earlier roll should leave the active writer on its current file.
-        if (strict && cycle < this.cycle && verifyExisting(index, bytes))
+        //! A retry must not move the active writer back to a completed cycle.
+        //! See retryInAnEarlierCycleLeavesTheWriterOnTheActiveCycle.
+        if (cycle < this.cycle && handleExistingIndex(index, bytes))
             return;
 
         if (wire == null)
             setWireIfNull(cycle);
 
-        // If the header number has changed, the appender has rolled.
         if (this.cycle != cycle)
             rollCycleTo(cycle, this.cycle > cycle);
 
@@ -887,10 +867,9 @@ class StoreAppender extends AbstractCloseable
         if (index > last + 1)
             throw new IllegalIndexException(index, last);
         if (index <= last) {
-            if (strict && !verifyExisting(index, bytes))
-                throw new DivergentQueueIndexException(queue.fileAbsolutePath(), index, -1, bytes.readRemaining(), "unverifiable");
-            if (!strict && Jvm.isDebugEnabled(getClass()))
-                Jvm.debug().on(getClass(), "Trying to overwrite index " + Long.toHexString(index) + " which is before the end of the queue");
+            if (!handleExistingIndex(index, bytes))
+                Jvm.warn().on(getClass(), "Ignoring write to unverifiable index=0x" + Long.toHexString(index)
+                        + " in queue=" + queue.fileAbsolutePath());
             return;
         }
 
@@ -899,17 +878,25 @@ class StoreAppender extends AbstractCloseable
             throw new IllegalStateException("index: " + index + ", header: " + wire.headerNumber());
     }
 
-    private boolean verifyExisting(long index, BytesStore<?, ?> supplied) {
+    // A missing record in an earlier cycle still needs the normal gap and EOF checks.
+    private boolean handleExistingIndex(long index, BytesStore<?, ?> supplied) {
         try (ExcerptTailer reader = queue.createTailer()) {
             if (!reader.moveToIndex(index))
                 return false;
             try (DocumentContext dc = reader.readingDocument()) {
                 if (!dc.isPresent() || dc.index() != index)
                     return false;
+                //! Backfill can legitimately replay identical bytes. A conflict should be visible without interrupting
+                //! the next append or exposing either payload. See cannotOverwriteExistingEntries and
+                //! writesCanContinueAfterAConflictUnderHeldWriteLock.
                 final Bytes<?> stored = dc.wire().bytes();
                 final long length = stored.readRemaining();
-                if (length != supplied.readRemaining() || !stored.equalBytes(supplied, length))
-                    throw new DivergentQueueIndexException(queue.fileAbsolutePath(), index, length, supplied.readRemaining(), "published");
+                final long suppliedLength = supplied.readRemaining();
+                if (length != suppliedLength || !stored.equalBytes(supplied, length))
+                    Jvm.warn().on(getClass(), "Ignoring conflicting write to queue=" + queue.fileAbsolutePath()
+                            + ", index=0x" + Long.toHexString(index) + ", existing length=" + length
+                            + ", supplied length=" + suppliedLength
+                            + (length == suppliedLength ? " (same length, different bytes)" : " (length mismatch)"));
                 return true;
             }
         }
