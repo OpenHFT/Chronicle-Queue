@@ -179,10 +179,16 @@ public class ChronicleHistoryReader implements HistoryReader, Closeable {
                 .binary(basePath.toFile())
                 .readOnly(true)
                 .build();
-        tailer = queue.createTailer();
-        if (startIndex != null && !tailer.moveToIndex(startIndex))
-            throw new IllegalArgumentException("Could not move to startIndex " + Long.toHexString(startIndex));
-        return queue;
+        try {
+            tailer = queue.createTailer();
+            if (startIndex != null && !tailer.moveToIndex(startIndex))
+                throw new IllegalArgumentException("Could not move to startIndex " + Long.toHexString(startIndex));
+            return queue;
+        } catch (RuntimeException | Error failure) {
+            net.openhft.chronicle.core.io.Closeable.closeQuietly(tailer, queue);
+            tailer = null;
+            throw failure;
+        }
     }
 
     /**
