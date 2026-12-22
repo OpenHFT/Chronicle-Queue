@@ -850,8 +850,7 @@ class StoreAppender extends AbstractCloseable
         checkAppendLock(true);
 
         final int cycle = queue.rollCycle().toCycle(index);
-        //! A retry must not move the active writer back to a completed cycle.
-        //! See retryInAnEarlierCycleLeavesTheWriterOnTheActiveCycle.
+        // Use a tailer to check an earlier cycle so the appender stays on the current one.
         if (cycle < this.cycle && handleExistingIndex(index, bytes))
             return;
 
@@ -886,9 +885,7 @@ class StoreAppender extends AbstractCloseable
             try (DocumentContext dc = reader.readingDocument()) {
                 if (!dc.isPresent() || dc.index() != index)
                     return false;
-                //! Backfill can legitimately replay identical bytes. A conflict should be visible without interrupting
-                //! the next append or exposing either payload. See cannotOverwriteExistingEntries and
-                //! writesCanContinueAfterAConflictUnderHeldWriteLock.
+                // Several sinks can backfill the same index, so identical retries are routine.
                 final Bytes<?> stored = dc.wire().bytes();
                 final long length = stored.readRemaining();
                 final long suppliedLength = supplied.readRemaining();
