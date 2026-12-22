@@ -9,6 +9,7 @@ import net.openhft.chronicle.queue.ChronicleQueue;
 import net.openhft.chronicle.queue.ExcerptAppender;
 import net.openhft.chronicle.queue.ExcerptTailer;
 import net.openhft.chronicle.queue.QueueTestCommon;
+import net.openhft.chronicle.queue.RollCycles;
 import net.openhft.chronicle.wire.DocumentContext;
 import net.openhft.chronicle.wire.WriteAfterEOFException;
 import org.junit.Before;
@@ -16,7 +17,12 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
@@ -92,6 +98,39 @@ public class StoreAppenderTest extends QueueTestCommon {
             appender.writingDocument().close();
 
             assertEquals(3, queue.entryCount());
+        }
+    }
+
+    @Test
+    public void writeLockReleasedWhenRollingToBlockedCycleFileFails() throws IOException {
+        final AtomicLong clock = new AtomicLong(Instant.parse("2024-01-01T00:00:00Z").toEpochMilli());
+        final File dir = queueDirectory.newFolder();
+
+        try (SingleChronicleQueue queue = SingleChronicleQueueBuilder.single(dir)
+                .rollCycle(RollCycles.FIVE_MINUTELY)
+                .rollTimeZone(ZoneOffset.UTC)
+                .timeProvider(clock::get)
+                .timeoutMS(1_000)
+                .build();
+             final ExcerptAppender appender = queue.createAppender()) {
+
+            appender.writeText("before");
+
+            clock.addAndGet(TimeUnit.MINUTES.toMillis(5));
+            // A directory where the next cycle file belongs makes opening it fail
+            // with a checked FileNotFoundException, sneaky-thrown via Jvm.rethrow.
+            final Path blocker = Files.createDirectory(dir.toPath().resolve("20240101-0005V.cq4"));
+            assertThrows(IOException.class, () -> appender.writeText("blocked"));
+
+            Files.delete(blocker);
+            // The write lock and appender count must have been restored, so writing
+            // resumes once the cause is gone instead of timing out until restart.
+            appender.writeText("after");
+
+            try (final ExcerptTailer tailer = queue.createTailer()) {
+                assertEquals("before", tailer.readText());
+                assertEquals("after", tailer.readText());
+            }
         }
     }
 
