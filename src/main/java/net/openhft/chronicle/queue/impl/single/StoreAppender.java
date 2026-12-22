@@ -535,7 +535,9 @@ class StoreAppender extends AbstractCloseable
         count++;
         try {
             return prepareAndReturnWriteContext(metaData);
-        } catch (RuntimeException e) {
+        } catch (Throwable e) {
+            // Checked exceptions can reach here sneaky-thrown (e.g. Jvm.rethrow of an
+            // IOException while rolling to a new cycle file); count must still be restored.
             count--;
             throw e;
         }
@@ -579,7 +581,10 @@ class StoreAppender extends AbstractCloseable
 
                 // Move readPosition to the start of the context. i.e. readRemaining() == 0
                 wire.bytes().readPosition(wire.bytes().writePosition());
-            } catch (RuntimeException e) {
+            } catch (Throwable e) {
+                // Checked exceptions can reach here sneaky-thrown (e.g. Jvm.rethrow of an
+                // IOException while rolling to a new cycle file); the lock must still be released,
+                // otherwise every later write times out until the process restarts.
                 writeLock.unlock();
                 throw e;
             }
