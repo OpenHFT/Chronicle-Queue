@@ -574,8 +574,8 @@ class StoreAppender extends AbstractCloseable
                 resetPosition();
                 assert !QueueSystemProperties.CHECK_INDEX || checkWritePositionHeaderNumber();
 
-                // sets the writeLimit based on the safeLength
-                openContext(metaData, safeLength);
+                // If another writer sealed the published cycle, start this document in the next one.
+                openContext(metaData, safeLength, true);
 
                 // Move readPosition to the start of the context. i.e. readRemaining() == 0
                 wire.bytes().readPosition(wire.bytes().writePosition());
@@ -736,11 +736,10 @@ class StoreAppender extends AbstractCloseable
      * Writes a header for the current wire, ensuring the correct position and header number
      * is set for the next write operation.
      *
-     * @param wire       the {@link Wire} to write the header to
      * @param safeLength the safe length of data that can be written
      * @return the position of the written header
      */
-    private long writeHeader(@NotNull final Wire wire, final long safeLength) {
+    private long writeHeader(final long safeLength) {
         Bytes<?> bytes = wire.bytes();
         // writePosition points at the last record in the queue, so we can just skip it and we're ready for write
         long pos = positionOfHeader;
@@ -761,16 +760,48 @@ class StoreAppender extends AbstractCloseable
         return wire.enterHeader(safeLength);
     }
 
+    private void advanceOrdinaryAppendCycle() {
+        // Check for overflow before creating a roll. The EOF already seals the current cycle.
+        if (cycle == Integer.MAX_VALUE)
+            throw new IllegalStateException("Cannot advance ordinary append beyond cycle " + cycle);
+        rollCycleTo(cycle + 1, true);
+    }
+
+    /**
+     * Opens an ordinary header. END_OF_DATA advances to cycle + 1 exactly once. A second EOF
+     * indicates inconsistent state and is propagated. Exact-index writes do not use this path.
+     */
+    private long writeHeaderForOrdinaryAppend(final long safeLength) {
+        try {
+            return writeHeader(safeLength);
+        } catch (WriteAfterEOFException ignored) {
+            // Older Wire versions can leave the header open on EOF. Clear that state before rollover can fail.
+            ((InternalWire) wire).forceNotInsideHeader();
+            advanceOrdinaryAppendCycle();
+            try {
+                return writeHeader(safeLength);
+            } catch (WriteAfterEOFException secondEOF) {
+                // Leave the appender reusable, but let the caller handle a second sealed cycle.
+                ((InternalWire) wire).forceNotInsideHeader();
+                throw secondEOF;
+            }
+        }
+    }
+
     /**
      * Opens a new write context for appending data, setting up the necessary parameters such as
      * the header, write position, and metadata flag.
      *
-     * @param metaData   indicates if the context is for metadata
-     * @param safeLength the maximum length of data that can be safely written
+     * @param metaData         indicates if the context is for metadata
+     * @param safeLength       the maximum length of data that can be safely written
+     * @param rollAtEndOfData  whether this ordinary append may advance once past a sealed roll;
+     *                         exact-index writes pass {@code false} and remain strict
      */
-    private void openContext(final boolean metaData, final long safeLength) {
+    private void openContext(final boolean metaData, final long safeLength, final boolean rollAtEndOfData) {
         assert wire != null;
-        this.positionOfHeader = writeHeader(wire, safeLength); // sets wire.bytes().writePosition = position + 4;
+        this.positionOfHeader = rollAtEndOfData
+                ? writeHeaderForOrdinaryAppend(safeLength)
+                : writeHeader(safeLength);
         context.isClosed = false;
         context.rollbackOnClose = false;
         context.buffered = false;
@@ -835,8 +866,8 @@ class StoreAppender extends AbstractCloseable
         writeLock.lock();
         try {
             moveToCycleForAppend();
-
-            this.positionOfHeader = writeHeader(wire, (int) queue.overlapSize()); // writeHeader sets wire.byte().writePosition
+            // Sequential byte writes follow the same one-roll limit as ordinary documents.
+            this.positionOfHeader = writeHeaderForOrdinaryAppend((int) queue.overlapSize());
 
             assert isInsideHeader(wire);
             beforeAppend(wire, wire.headerNumber() + 1);
@@ -936,7 +967,8 @@ class StoreAppender extends AbstractCloseable
         try {
             int safeLength = (int) queue.overlapSize();
             assert count == 0 : "count=" + count;
-            openContext(metadata, safeLength);
+            // Rolling forward would write at a different index from the one the caller requested.
+            openContext(metadata, safeLength, false);
 
             try {
                 final Bytes<?> bytes0 = context.wire().bytes();
