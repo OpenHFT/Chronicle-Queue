@@ -165,10 +165,14 @@ usage: ChronicleHistoryReaderMain -d <directory> [-h] [-i <ignore>] [-m] [-p] [-
  -i <ignore>         How many items to ignore from start
  -m                  By method
  -p                  Show progress
- -t <time unit>      Time unit. Default nanos
- -u <histo offset>   Summary output. Instead of histograms, will show one value only, in CSV format. Set this to 0 for 50th, 1 for 90th etc., -1 for worst
- -w <window>         Window duration in time unit. Instead of one output at the end, will output every window period
+ -t <time unit>      Time unit, e.g. NANOSECONDS, MICROSECONDS, MILLISECONDS or SECONDS (case-insensitive; nanos, micros and millis also accepted). Default NANOSECONDS
+ -u <histo offset>   CSV percentile offset per histogram. Use 0 for 50th, 1 for 90th, 2 for 99th or -1 for worst.
+ -w <window>         Window duration in time unit, must not be negative. Instead of one output at the end, will output every window period
 ----
+
+Other offsets index each histogram's own percentile list. They must exist in every column and can select different percentiles as sample counts vary.
+
+An option value that cannot be parsed, such as `-w abc`, `-i 1e3` or a negative `-w`, prints `Invalid value for -<option>: <value>` with the usage and exits with status 1.
 
 == ChronicleReaderMain
 
@@ -191,7 +195,7 @@ Below is the command line interface used to configure `ChronicleReaderMain`:
 
 ----
 usage: ChronicleReaderMain [-a <binary-arg>] [-b <binary-search>] [-cbl <content-based-limiter>] [-cblArg <content-based-limiter-argument>] -d <directory> [-e <exclude-regex>] [-f]
-       [-g] [-h] [-i <include-regex>] [-k] [-l] [-m <max-history>] [-n <from-index>] [-named <named>] [-r <as-method-reader>] [-s] [-w <wire-type>] [-x <max-results>] [-z]
+       [-g] [-h] [-i <include-regex>] [-k] [-l] [-m <max-history>] [-n <from-index>] [-named <named>] [-r <as-method-reader>] [--raw-utf8] [-s] [-w <wire-type>] [-x <max-results>] [-z]
  -a <binary-arg>                            Argument to pass to binary search class
  -b <binary-search>                         Use this class as a comparator to binary search
  -cbl <content-based-limiter>               Specify a content-based limiter
@@ -208,6 +212,7 @@ usage: ChronicleReaderMain [-a <binary-arg>] [-b <binary-search>] [-cbl <content
  -n <from-index>                            Start reading from this index (e.g. 0x123ABE)
  -named <named>                             Named tailer ID
  -r <as-method-reader>                      Use when reading from a queue generated using a MethodWriter
+ --raw-utf8                                 Read each data record as raw UTF-8 text
  -s                                         Display index
  -w <wire-type>                             Control output i.e. JSON
  -x <max-results>                           Limit the number of results to output

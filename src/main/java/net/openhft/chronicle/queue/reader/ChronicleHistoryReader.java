@@ -17,6 +17,7 @@ import org.jetbrains.annotations.NotNull;
 import java.io.Closeable;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -47,6 +48,9 @@ public class ChronicleHistoryReader implements HistoryReader, Closeable {
     protected long measurementWindowNanos = 0;
     protected long firstTimeStampNanos = 0;
     protected long lastWindowCount = 0;
+    protected boolean windowInitialized = false;
+    protected long lateSamples = 0;
+    protected long windowLateSamples = 0;
     protected int summaryOutputOffset = SUMMARY_OUTPUT_UNSET;
     protected Long startIndex;
     protected Supplier<Histogram> histoSupplier = () -> new Histogram(60, 4);
@@ -137,6 +141,8 @@ public class ChronicleHistoryReader implements HistoryReader, Closeable {
      */
     @Override
     public ChronicleHistoryReader withMeasurementWindow(long measurementWindow) {
+        if (measurementWindow < 0)
+            throw new IllegalArgumentException("measurementWindow must be >= 0 (0 = single summary), was " + measurementWindow);
         this.measurementWindowNanos = timeUnit.toNanos(measurementWindow);
         return this;
     }
@@ -191,8 +197,16 @@ public class ChronicleHistoryReader implements HistoryReader, Closeable {
     @Override
     public void execute() {
         readChronicle();
-        if (measurementWindowNanos == 0)
+        if (measurementWindowNanos == 0 || histos.values().stream().anyMatch(h -> h.totalCount() > 0))
             outputData();
+    }
+
+    /**
+     * Returns the number of out-of-order history samples whose origin timestamp belonged to an
+     * already-flushed prior measurement window and were excluded from contaminating later windows.
+     */
+    public long lateSamples() {
+        return lateSamples;
     }
 
     /**
@@ -205,6 +219,9 @@ public class ChronicleHistoryReader implements HistoryReader, Closeable {
     public Map<String, Histogram> readChronicle() {
         createQueue();
         resetHistos();
+        windowInitialized = false;
+        lateSamples = 0;
+        windowLateSamples = 0;
 
         // we have to create MR every time so that it refers to our MessageHistory
         final WireParselet parselet = parselet();
@@ -221,6 +238,7 @@ public class ChronicleHistoryReader implements HistoryReader, Closeable {
         } finally {
             MessageHistory.set(prev);
         }
+        flushLateSampleWarning();
 
         return histos;
     }
@@ -247,30 +265,47 @@ public class ChronicleHistoryReader implements HistoryReader, Closeable {
             printPercentilesSummary();
     }
 
-    /**
-     * Prints a percentile-based summary of the histograms.
-     */
-    private void printPercentilesSummary() {
-        // we should also consider the case where >1 output messages are from 1 incoming
+    private static final double[] TABLE_PERCENTILES = {0.5, 0.9, 0.99, 0.999, 0.9999, 0.99999, 0.999999, 1.0};
+    private static final String[] TABLE_ROWS = {"count:", "50:", "90:", "99:", "99.9:", "99.99:", "99.999:", "99.9999:", "worst:"};
 
-        if (histos.size() == 0) {
+    /** Print only the percentile values available for each histogram, under their matching labels. */
+    private void printPercentilesSummary() {
+        if (histos.isEmpty()) {
             messageSink.accept("No data");
             return;
         }
-        int counter = 0;
         messageSink.accept("Timings below in " + timeUnit.name());
-        final StringBuilder sb = new StringBuilder("sourceId        ");
-        histos.forEach((id, histogram) -> sb.append(String.format("%12s ", id)));
-        messageSink.accept(sb.toString());
-        messageSink.accept("count:  " + count());
-        messageSink.accept("50:     " + percentiles(counter++));
-        messageSink.accept("90:     " + percentiles(counter++));
-        messageSink.accept("99:     " + percentiles(counter++));
-        messageSink.accept("99.9:   " + percentiles(counter++));
-        messageSink.accept("99.99:  " + percentiles(counter++));
-        messageSink.accept("99.999: " + percentiles(counter++));
-        messageSink.accept("99.9999:" + percentiles(counter++));
-        messageSink.accept("worst:  " + percentiles(-1));
+        StringBuilder header = new StringBuilder("sourceId        ");
+        StringBuilder[] rows = new StringBuilder[TABLE_ROWS.length];
+        for (int i = 0; i < rows.length; i++)
+            rows[i] = new StringBuilder(String.format(java.util.Locale.ROOT, "%-16s", TABLE_ROWS[i]));
+
+        for (Map.Entry<String, Histogram> entry : histos.entrySet()) {
+            Histogram histogram = entry.getValue();
+            double[] fractions = Histogram.percentilesFor(histogram.totalCount());
+            double[] values = histogram.getPercentiles();
+            String[] cells = new String[rows.length];
+            cells[0] = Long.toString(histogram.totalCount());
+            for (int i = 0; i < TABLE_PERCENTILES.length; i++) {
+                int index = Arrays.binarySearch(fractions, TABLE_PERCENTILES[i]);
+                cells[i + 1] = index < 0 ? "" : Long.toString(timeUnit.convert((long) values[index], TimeUnit.NANOSECONDS));
+            }
+            int width = Math.max(12, entry.getKey().length());
+            for (String cell : cells)
+                width = Math.max(width, cell.length());
+            appendCell(header, entry.getKey(), width);
+            for (int i = 0; i < rows.length; i++)
+                appendCell(rows[i], cells[i], width);
+        }
+        messageSink.accept(header.toString());
+        for (StringBuilder row : rows)
+            messageSink.accept(row.toString());
+    }
+
+    private static void appendCell(StringBuilder row, String cell, int width) {
+        for (int i = cell.length(); i < width; i++)
+            row.append(' ');
+        row.append(cell).append(' ');
     }
 
     /**
@@ -301,39 +336,6 @@ public class ChronicleHistoryReader implements HistoryReader, Closeable {
     }
 
     /**
-     * Returns a formatted string representing the count of messages processed by each histogram.
-     *
-     * @return A string representing the message counts
-     */
-    private String count() {
-        final StringBuilder sb = new StringBuilder("        ");
-        histos.forEach((id, histogram) -> sb.append(String.format("%12d ", histogram.totalCount())));
-        return sb.toString();
-    }
-
-    /**
-     * Returns a formatted string representing the percentile values for the histograms.
-     *
-     * @param index The index of the percentile to retrieve
-     * @return A string representing the percentile values
-     */
-    private String percentiles(final int index) {
-        final StringBuilder sb = new StringBuilder("        ");
-        histos.forEach((id, histogram) -> {
-            double[] percentiles = histogram.getPercentiles();
-            if (index >= percentiles.length - 1) {
-                sb.append(String.format("%12s ", " "));
-                return;
-            }
-            int myIndex = index;
-            if (myIndex == -1) myIndex = percentiles.length - 1;
-            double value = percentiles[myIndex];
-            sb.append(String.format("%12d ", timeUnit.convert((long) value, TimeUnit.NANOSECONDS)));
-        });
-        return sb.toString();
-    }
-
-    /**
      * Creates a {@link WireParselet} for processing Chronicle Queue messages.
      *
      * @return A new {@link WireParselet} instance
@@ -347,20 +349,24 @@ public class ChronicleHistoryReader implements HistoryReader, Closeable {
             if (history == null)
                 return;
 
-            processMessage(methodName, history);
-
-            if (history.timings() > 0) {
+            if (measurementWindowNanos > 0 && history.timings() > 0 && history.sources() > 0) {
                 long firstTiming = history.timing(0);
-                if (measurementWindowNanos > 0) {
-                    long windowCount = firstTiming / measurementWindowNanos;
-                    if (windowCount > lastWindowCount) {
-                        windowPassed();
-                        lastWindowCount = windowCount;
-                    }
-                    if (firstTimeStampNanos == 0)
-                        firstTimeStampNanos = firstTiming;
+                long windowCount = firstTiming / measurementWindowNanos;
+                if (!windowInitialized) {
+                    firstTimeStampNanos = firstTiming;
+                    lastWindowCount = windowCount;
+                    windowInitialized = true;
+                } else if (windowCount < lastWindowCount) {
+                    lateSamples++;
+                    windowLateSamples++;
+                    return;
+                } else if (windowCount > lastWindowCount) {
+                    windowPassed();
+                    lastWindowCount = windowCount;
                 }
             }
+
+            processMessage(methodName, history);
         };
     }
 
@@ -406,8 +412,17 @@ public class ChronicleHistoryReader implements HistoryReader, Closeable {
      * Handles when a measurement window has passed, outputting the data and resetting histograms.
      */
     protected void windowPassed() {
+        flushLateSampleWarning();
         outputData();
         resetHistos();
+    }
+
+    private void flushLateSampleWarning() {
+        if (windowLateSamples > 0) {
+            Jvm.warn().on(getClass(), "Excluded " + windowLateSamples
+                    + " out-of-order history sample(s) from prior window(s) during window " + lastWindowCount);
+            windowLateSamples = 0;
+        }
     }
 
     /**

@@ -71,18 +71,23 @@ public interface HistoryReader {
     HistoryReader withIgnore(long ignore);
 
     /**
-     * Sets the measurement window size in the configured time unit.
+     * Sets the measurement window size in the currently configured time unit. Set the time unit first.
+     * A window of 0 means a single summary is output at the end.
      *
-     * @param measurementWindow The size of the measurement window
+     * @param measurementWindow The size of the measurement window, 0 or more
      * @return The current instance of {@link HistoryReader}
+     * @throws IllegalArgumentException if {@code measurementWindow} is negative
      */
     HistoryReader withMeasurementWindow(long measurementWindow);
 
     /**
-     * Configures the offset for summary output.
+     * Selects one value per histogram for CSV output. The offset indexes that histogram's
+     * {@link Histogram#getPercentiles()} array. Negative offsets count from the end.
+     * Offsets 0, 1 and 2 select the 50th, 90th and 99th percentiles. Use -1 for the worst.
+     * Other offsets must exist in every column and can represent different percentiles.
      *
-     * @param offset The offset for summary output
-     * @return The current instance of {@link HistoryReader}
+     * @param offset index into each column's percentile array
+     * @return this reader
      */
     HistoryReader withSummaryOutput(int offset);
 

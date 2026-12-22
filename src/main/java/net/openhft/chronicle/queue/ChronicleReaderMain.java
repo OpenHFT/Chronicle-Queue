@@ -156,6 +156,11 @@ public class ChronicleReaderMain {
                 withMessageSink(messageSink).
                 withBasePath(Paths.get(commandLine.getOptionValue('d')));
 
+        if (commandLine.hasOption("raw-utf8")) {
+            if (commandLine.hasOption('r'))
+                throw new IllegalArgumentException("--raw-utf8 and --as-method-reader select different input formats");
+            chronicleReader.asRawUtf8();
+        }
         if (commandLine.hasOption('i')) {
             stream(commandLine.getOptionValues('i')).forEach(chronicleReader::withInclusionRegex);
         }
@@ -228,6 +233,7 @@ public class ChronicleReaderMain {
     @NotNull
     protected Options options() {
         final Options options = new Options();
+        options.addOption(null, "raw-utf8", false, "Read each data record as raw UTF-8 text");
 
         addOption(options, "d", "directory", true, "Directory containing chronicle queue files", true);
         addOption(options, "i", "include-regex", true, "Display records containing this regular expression", false);

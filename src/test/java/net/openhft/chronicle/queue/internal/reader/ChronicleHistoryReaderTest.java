@@ -151,17 +151,6 @@ public class ChronicleHistoryReaderTest extends QueueTestCommon {
     public void testPredictableMeasurementWindow() {
         runPredictable(2_800, null, "Timings below in MICROSECONDS\n" +
                 "sourceId                   1     startTo1            2         1to2     endToEnd \n" +
-                "count:                     1            1            1            1            1 \n" +
-                "50:                        9           19            9           19           60 \n" +
-                "90:                        9           19            9           19           60 \n" +
-                "99:                        9           19            9           19           60 \n" +
-                "99.9:                                                                            \n" +
-                "99.99:                                                                           \n" +
-                "99.999:                                                                          \n" +
-                "99.9999:                                                                         \n" +
-                "worst:                     9           19            9           19           60 \n" +
-                "Timings below in MICROSECONDS\n" +
-                "sourceId                   1     startTo1            2         1to2     endToEnd \n" +
                 "count:                    40           40           40           40           40 \n" +
                 "50:                        9           19            9           19           60 \n" +
                 "90:                        9           19            9           19           60 \n" +
@@ -184,7 +173,7 @@ public class ChronicleHistoryReaderTest extends QueueTestCommon {
                 "worst:                     9           19            9           19           60 \n" +
                 "Timings below in MICROSECONDS\n" +
                 "sourceId                   1     startTo1            2         1to2     endToEnd \n" +
-                "count:                    19           19           19           19           19 \n" +
+                "count:                    20           20           20           20           20 \n" +
                 "50:                        9           19            9           19           60 \n" +
                 "90:                        9           19            9           19           60 \n" +
                 "99:                        9           19            9           19           60 \n" +

@@ -108,6 +108,8 @@ public class ChronicleReader implements Reader {
                     try {
                         moveToSpecifiedPosition(queue, tailer, isFirstIteration);
                         lastObservedTailIndex = tailer.index();
+                        if (tailerDirection == BACKWARD && maxHistoryRecords == 0)
+                            return;
                         readWhileNotInterrupted(tailer, messageConsumer, queueEntryReader);
                     } finally {
                         highestReachedIndex = tailer.index();
@@ -374,7 +376,7 @@ public class ChronicleReader implements Reader {
     /**
      * Sets the maximum number of history records to read from the queue.
      *
-     * @param maxHistoryRecords The maximum number of history records to process
+     * @param maxHistoryRecords The maximum number of history records to process. Zero skips existing records.
      * @return The current instance of {@link ChronicleReader}
      */
     public ChronicleReader historyRecords(final long maxHistoryRecords) {
@@ -397,6 +399,20 @@ public class ChronicleReader implements Reader {
         } catch (ClassNotFoundException e) {
             throw Jvm.rethrow(e);
         }
+        return this;
+    }
+
+    /**
+     * Reads each data document as a raw UTF-8 payload, including text beginning with a non-ASCII
+     * character. Use this mode for queues written with raw UTF-8 bytes.
+     * <p>
+     * Calling this method clears any previously configured method-reader interface on this reader.
+     *
+     * @return this reader
+     */
+    public ChronicleReader asRawUtf8() {
+        methodReaderInterface = null;
+        entryHandlerFactory = QueueEntryHandler::rawUtf8;
         return this;
     }
 
@@ -601,7 +617,8 @@ public class ChronicleReader implements Reader {
     private void moveTailerToEnd(ExcerptTailer tailer) {
         if (isSet(maxHistoryRecords)) {
             tailer.toEnd();
-            moveToIndexNFromTheEnd(tailer, maxHistoryRecords);
+            if (maxHistoryRecords != 0)
+                moveToIndexNFromTheEnd(tailer, maxHistoryRecords);
         } else if (tailInputSource) {
             tailer.toEnd();
         }
@@ -723,7 +740,7 @@ public class ChronicleReader implements Reader {
      */
     private void moveToIndexNFromTheEnd(ExcerptTailer tailer, long numberOfEntriesFromEnd) {
         tailer.direction(TailerDirection.BACKWARD).toEnd();
-        for (int i = 0; i < numberOfEntriesFromEnd - 1; i++) {
+        for (long i = 0; i < numberOfEntriesFromEnd - 1; i++) {
             try (final DocumentContext documentContext = tailer.readingDocument()) {
                 if (!documentContext.isPresent()) {
                     break;
