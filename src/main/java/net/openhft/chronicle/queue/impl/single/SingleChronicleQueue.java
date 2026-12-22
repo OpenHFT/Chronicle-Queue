@@ -77,6 +77,7 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
 
     private static final boolean SHOULD_CHECK_CYCLE = Jvm.getBoolean("chronicle.queue.checkrollcycle");
     static final int WARN_SLOW_APPENDER_MS = Jvm.getInteger("chronicle.queue.warnSlowAppenderMs", 100);
+    private static final Map<String, Thread> ACTIVE_CONTEXT_LISTENER_CALLBACKS = new ConcurrentHashMap<>();
 
     @NotNull
     protected final EventLoop eventLoop;
@@ -90,6 +91,8 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     @NotNull
     final File path;
     final String fileAbsolutePath;
+    @Nullable
+    private volatile String contextListenerCallbackKey;
     // Cache misses and close synchronize on the map; cache hits are lock-free.
     @SuppressWarnings("rawtypes")
     private final Map<BytesStore, LongValue> metaStoreMap = new ConcurrentHashMap<>();
@@ -99,6 +102,7 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     private final StoreSupplier storeSupplier;
     private final long epoch;
     private final boolean isBuffered;
+    private final boolean encodedOrEncrypted;
     @NotNull
     private final WireType wireType;
     private final long blockSize;
@@ -134,6 +138,8 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     @NotNull
     private final RollCycle rollCycle;
     final AppenderListener appenderListener;
+    @NotNull
+    private final ContextListenerState contextListenerState;
     protected int sourceId;
     private int cycleFileRenamed = -1;
     @NotNull
@@ -162,6 +168,7 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
             storeSupplier = new StoreSupplier();
             pool = WireStorePool.withSupplier(storeSupplier, storeFileListener);
             isBuffered = BufferMode.Asynchronous == builder.writeBufferMode();
+            encodedOrEncrypted = builder.key() != null || builder.encodingSupplier() != null;
             path = builder.path();
             if (!builder.readOnly())
                 //noinspection ResultOfMethodCallIgnored
@@ -192,6 +199,7 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
             }
             readOnly = builder.readOnly();
             appenderListener = builder.appenderListener();
+            contextListenerState = builder.contextListenerState();
 
             if (metaStore instanceof ReadonlyTableStore) {
                 this.directoryListing = new FileSystemDirectoryListing(path, fileNameToCycleFunction(), time);
@@ -246,6 +254,24 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
             close();
             throw Jvm.rethrow(t);
         }
+    }
+
+    void validateContextListenerCompatibility() {
+        validateContextListenerCompatibility(encodedOrEncrypted, isBuffered, doubleBuffer);
+    }
+
+    static void validateContextListenerCompatibility(boolean encodedOrEncrypted,
+                                                     boolean asynchronous,
+                                                     boolean doubleBuffered) {
+        if (encodedOrEncrypted)
+            throw new UnsupportedOperationException(
+                    "contextListener is not supported on encoded or encrypted Enterprise queues");
+        if (asynchronous)
+            throw new UnsupportedOperationException(
+                    "contextListener is not supported on asynchronous Enterprise write buffers");
+        if (doubleBuffered)
+            throw new UnsupportedOperationException(
+                    "contextListener is not supported with double buffering");
     }
 
     /**
@@ -640,6 +666,49 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
         return storeFileListener;
     }
 
+    @NotNull
+    ContextListenerState newContextListenerState(
+            StoreAppender appender, StoreAppender.StoreAppenderContext context) {
+        return contextListenerState.forAppender(appender, context);
+    }
+
+    void enterContextListenerCallback() {
+        final Thread currentThread = Thread.currentThread();
+        final String callbackKey = contextListenerCallbackKey();
+        final Thread existing = ACTIVE_CONTEXT_LISTENER_CALLBACKS.putIfAbsent(
+                callbackKey, currentThread);
+        if (existing != null)
+            throw new IllegalStateException("A Queue context listener callback is already active for " +
+                    callbackKey + " on thread " + existing.getName());
+    }
+
+    void exitContextListenerCallback() {
+        ACTIVE_CONTEXT_LISTENER_CALLBACKS.remove(contextListenerCallbackKey(), Thread.currentThread());
+    }
+
+    void throwIfContextListenerCallbackActive() {
+        if (ACTIVE_CONTEXT_LISTENER_CALLBACKS.containsKey(contextListenerCallbackKey()))
+            throw new IllegalStateException("Cannot enter a Queue appender from a context listener callback; " +
+                    "write through the supplied method writer instead");
+    }
+
+    private String contextListenerCallbackKey() {
+        String callbackKey = contextListenerCallbackKey;
+        if (callbackKey != null)
+            return callbackKey;
+        synchronized (this) {
+            callbackKey = contextListenerCallbackKey;
+            if (callbackKey == null) {
+                try {
+                    contextListenerCallbackKey = callbackKey = path.toPath().toRealPath().toString();
+                } catch (IOException e) {
+                    throw new UncheckedIOException("Unable to resolve Queue callback path " + path, e);
+                }
+            }
+        }
+        return callbackKey;
+    }
+
     // used by enterprise CQ
     WireStoreSupplier storeSupplier() {
         return storeSupplier;
@@ -668,6 +737,7 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     @NotNull
     ExcerptAppender acquireThreadLocalAppender(@NotNull SingleChronicleQueue queue) {
         queue.throwExceptionIfClosed();
+        queue.throwIfContextListenerCallbackActive();
         if (queue.readOnly)
             throw new IllegalStateException("Can't append to a read-only chronicle");
 
@@ -690,6 +760,7 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     @Override
     public ExcerptAppender createAppender() {
         throwExceptionIfClosed();
+        throwIfContextListenerCallbackActive();
 
         if (readOnly)
             throw new IllegalStateException("Can't append to a read-only chronicle");
@@ -977,6 +1048,15 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
      * Performs the closing operations for this queue. All resources are closed in a synchronized
      * block, and special care is taken to close the event loop and other important components.
      */
+    @Override
+    protected void assertCloseable() {
+        final String callbackKey = contextListenerCallbackKey;
+        if (callbackKey != null && ACTIVE_CONTEXT_LISTENER_CALLBACKS.containsKey(callbackKey))
+            throw new IllegalStateException(
+                    "Cannot close a Queue from a context listener callback; return from the callback first");
+        super.assertCloseable();
+    }
+
     @Override
     protected void performClose() {
         synchronized (metaStoreMap) {
