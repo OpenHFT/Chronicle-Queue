@@ -31,6 +31,8 @@ import java.io.File;
 import java.io.IOException;
 import java.io.StreamCorruptedException;
 import java.nio.BufferOverflowException;
+import java.nio.file.Files;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.time.DateTimeException;
 import java.util.NavigableSet;
 import java.util.TreeSet;
@@ -78,6 +80,11 @@ class StoreAppender extends AbstractCloseable
 
     private long positionOfHeader = 0;
     private long lastIndex = Long.MIN_VALUE;
+    private final boolean recoverSealedRolls = Jvm.getBoolean(RecentRollBackfill.PROPERTY);
+    private SingleChronicleQueueStore lastExactStore;
+    private Object lastExactFileKey;
+    private long lastExactIndex;
+    private long lastExactPosition;
     @Nullable
     private Pretoucher pretoucher = null;
     private MicroToucher microtoucher = null;
@@ -136,7 +143,7 @@ class StoreAppender extends AbstractCloseable
                             break;
                         }
                     }
-                    if (wire != null)
+                    if (!recoverSealedRolls && wire != null)
                         resetPosition();
                     scannedCycle = cycle;
 
@@ -205,7 +212,7 @@ class StoreAppender extends AbstractCloseable
      * Checks the append lock to determine if appending is allowed. This version
      * assumes that the process holding the lock is not the current process.
      */
-    private void checkAppendLock() {
+    void checkAppendLock() {
         checkAppendLock(false);
     }
 
@@ -439,7 +446,10 @@ class StoreAppender extends AbstractCloseable
 
         wire.parent(this);
         wire.pauser(queue.pauserSupplier.get());
-        resetPosition();
+        if (recoverSealedRolls && createStrategy == WireStoreSupplier.CreateStrategy.READ_ONLY)
+            resetPosition(store.lastPublishedSequenceNumber(wire));
+        else
+            resetPosition();
         queue.onRoll(cycle);
     }
 
@@ -1158,6 +1168,14 @@ class StoreAppender extends AbstractCloseable
         writeAtIndexLocked(index, bytes, true);
     }
 
+    @Override
+    public RecentRollBackfill recentRollBackfill() {
+        throwExceptionIfClosed();
+        if (!recoverSealedRolls || !Jvm.getBoolean(RecentRollBackfill.PROPERTY))
+            throw new IllegalStateException("Recent roll backfill requires " + RecentRollBackfill.PROPERTY);
+        return new RecentRollBackfill(queue, this);
+    }
+
     void ensureEndOfData(final String failureMessage) {
         if (store.writeEOF(wire, timeoutMS()) || cycleHasEOF())
             return;
@@ -1187,10 +1205,10 @@ class StoreAppender extends AbstractCloseable
                     + " is outside maxMessagesPerCycle=" + rollCycle.maxMessagesPerCycle()
                     + " for index=0x" + Long.toHexString(index));
 
-        // Inspect the target before rolling the writer. A rejected retry must leave the active file untouched.
-        ExactIndexState exactIndexState = exactIndexStateWithoutMutation(
-                cycle, sequenceNumber, bytes, strict);
-        // Only sequence zero can initialise a file left with an incomplete first header.
+        // Strict retries always check the physical record, even when replay is enabled.
+        ExactIndexState exactIndexState = !strict && recoverSealedRolls && canWriteNextOpenIndex(cycle, index)
+                ? new ExactIndexState(true, lastExactPosition, sequenceNumber - 1, sequenceNumber - 1, NOT_INITIALIZED)
+                : exactIndexStateWithoutMutation(cycle, sequenceNumber, bytes, strict);
         if (!exactIndexState.targetExists && queue.cycleFileExists(cycle)) {
             if (sequenceNumber != 0)
                 throw new IllegalIndexException(index, rollCycle.toIndex(cycle, 0) - 1);
@@ -1239,6 +1257,14 @@ class StoreAppender extends AbstractCloseable
         prepareExactIndexRecovery(index);
 
         writeBytesInternal(bytes, false);
+        if (recoverSealedRolls) {
+            if (lastExactStore != store) {
+                lastExactStore = store;
+                lastExactFileKey = fileKey(store.file());
+            }
+            lastExactIndex = index;
+            lastExactPosition = store.writePosition();
+        }
         //assert !QueueSystemProperties.CHECK_INDEX || checkWritePositionHeaderNumber();
 
         headerNumber = wire.headerNumber();
@@ -1297,6 +1323,32 @@ class StoreAppender extends AbstractCloseable
             return lastIndex;
         } catch (StreamCorruptedException e) {
             throw new AssertionError(e);
+        }
+    }
+
+    private boolean canWriteNextOpenIndex(int cycle, long index) {
+        if (store == null || store != lastExactStore || this.cycle != cycle || index != lastExactIndex + 1
+                || wire.headerNumber() != lastExactIndex || store.writePosition() != lastExactPosition || lastExactFileKey == null)
+            return false;
+        Object currentKey = fileKey(store.file());
+        if (currentKey == null)
+            return false;
+        if (!lastExactFileKey.equals(currentKey))
+            throw new IllegalStateException("Exact write lost its roll generation: " + store.file());
+        Bytes<?> view = wire.bytes();
+        int previousHeader = view.readVolatileInt(lastExactPosition);
+        if (!isReadyData(previousHeader))
+            return false;
+        long end = lastExactPosition + SPB_HEADER_SIZE + lengthOf(previousHeader);
+        end += BytesUtil.padOffset(end);
+        return view.readVolatileInt(end) == NOT_INITIALIZED;
+    }
+
+    private static Object fileKey(File file) {
+        try {
+            return Files.readAttributes(file.toPath(), BasicFileAttributes.class).fileKey();
+        } catch (IOException e) {
+            return null;
         }
     }
 
@@ -1454,12 +1506,12 @@ class StoreAppender extends AbstractCloseable
         }
     }
 
-    private static final class WireExcerptContext implements ExcerptContext {
+    static final class WireExcerptContext implements ExcerptContext {
         @NotNull
         private final Wire wire;
         private final long timeoutMS;
 
-        private WireExcerptContext(@NotNull final Wire wire, final long timeoutMS) {
+        WireExcerptContext(@NotNull final Wire wire, final long timeoutMS) {
             this.wire = wire;
             this.timeoutMS = timeoutMS;
         }
