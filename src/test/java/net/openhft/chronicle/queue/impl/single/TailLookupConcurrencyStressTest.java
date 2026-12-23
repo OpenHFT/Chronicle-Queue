@@ -213,15 +213,15 @@ class TailLookupConcurrencyStressTest extends QueueTestCommon {
         AtomicBoolean done = new AtomicBoolean(false);
         AtomicLong spuriousNotFound = new AtomicLong();
         AtomicLong checks = new AtomicLong();
-        CountDownLatch ready = new CountDownLatch(readerThreads);
+        CountDownLatch firstRead = new CountDownLatch(readerThreads);
         CountDownLatch go = new CountDownLatch(1);
 
         try {
             List<Future<?>> readers = new ArrayList<>();
             for (int r = 0; r < readerThreads; r++) {
                 readers.add(pool.submit(() -> {
-                    ready.countDown();
-                    go.await(10, TimeUnit.SECONDS);
+                    assertTrue(go.await(10, TimeUnit.SECONDS));
+                    boolean first = true;
                     while (!done.get()) {
                         long pos = ref.getVolatileValue();
                         long s = seqTracker.getSequenceAt(pos);
@@ -230,19 +230,26 @@ class TailLookupConcurrencyStressTest extends QueueTestCommon {
                         } else {
                             checks.incrementAndGet();
                         }
+                        if (first) {
+                            firstRead.countDown();
+                            first = false;
+                        }
                     }
                     return null;
                 }));
             }
 
-            assertTrue(ready.await(10, TimeUnit.SECONDS));
             Future<?> writer = pool.submit(() -> {
-                go.countDown();
                 long pos = initialPos;
                 for (long seq = 2; seq <= 40_000; seq++) {
                     pos += 512L;
                     ref.setOrderedValue(pos);
                     seqTracker.setSequence(seq, pos);
+                    if (seq == 2) {
+                        // A fast writer can finish the entire burst before a reader gets scheduled.
+                        go.countDown();
+                        assertTrue(firstRead.await(10, TimeUnit.SECONDS), "Readers did not observe the first publication");
+                    }
                 }
                 done.set(true);
                 return null;
@@ -257,6 +264,7 @@ class TailLookupConcurrencyStressTest extends QueueTestCommon {
             assertEquals(0L, spuriousNotFound.get(),
                     "getSequenceAt spuriously returned Sequence.NOT_FOUND " + spuriousNotFound.get() + " times");
         } finally {
+            done.set(true);
             pool.shutdownNow();
             pool.awaitTermination(5, TimeUnit.SECONDS);
             Closeable.closeQuietly(ref, backing);
@@ -528,14 +536,15 @@ class TailLookupConcurrencyStressTest extends QueueTestCommon {
             }
             ThreadMXBean threadBean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
             threadBean.setThreadAllocatedMemoryEnabled(true);
-            long b0 = threadBean.getCurrentThreadAllocatedBytes();
+            long threadId = Thread.currentThread().getId();
+            long b0 = threadBean.getThreadAllocatedBytes(threadId);
             for (int i = 5_001; i <= 15_000; i++) {
                 pos += 70_000L;
                 ref.setOrderedValue(pos);
                 disabledSeq.setSequence(i, pos);
                 sum += disabledSeq.getSequenceAt(pos);
             }
-            long disabledAlloc = threadBean.getCurrentThreadAllocatedBytes() - b0;
+            long disabledAlloc = threadBean.getThreadAllocatedBytes(threadId) - b0;
             assertEquals(0L, disabledAlloc, "Disabled lookup mode must allocate 0 bytes across wraps");
 
             // 2. Reader mode steady-state within half-period window: 0 bytes allocated across 10,000 writes!
@@ -554,7 +563,7 @@ class TailLookupConcurrencyStressTest extends QueueTestCommon {
                 readerSeq.setSequence(i, p);
                 sum += readerSeq.getSequenceAt(p);
             }
-            long b1 = threadBean.getCurrentThreadAllocatedBytes();
+            long b1 = threadBean.getThreadAllocatedBytes(threadId);
             for (int i = 5_001; i <= 15_000; i++) {
                 // Monotonic 2-byte steps within the 32 KiB half-period window: zero anchor refreshes needed!
                 long p = basePos + (i - 5_000) * 2L;
@@ -562,7 +571,7 @@ class TailLookupConcurrencyStressTest extends QueueTestCommon {
                 readerSeq.setSequence(i, p);
                 sum += readerSeq.getSequenceAt(p);
             }
-            long withinWindowAlloc = threadBean.getCurrentThreadAllocatedBytes() - b1;
+            long withinWindowAlloc = threadBean.getThreadAllocatedBytes(threadId) - b1;
             assertTrue(sum > 0);
             assertEquals(0L, withinWindowAlloc,
                     "Reader mode within half-period window must allocate 0 bytes, allocated " + withinWindowAlloc);
