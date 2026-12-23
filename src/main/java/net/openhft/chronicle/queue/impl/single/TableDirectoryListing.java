@@ -202,6 +202,26 @@ class TableDirectoryListing extends AbstractCloseable implements DirectoryListin
         return lastRefreshTimeMS;
     }
 
+    /** Publish the retained cycle range after offline repair has quarantined the later rolls. */
+    void repairBoundsAfterOfflineFork(int minCycle, int maxCycle) {
+        throwExceptionIfClosedInSetter();
+        final boolean empty = maxCycle == OfflineQueueForkRepairer.UNSET_CYCLE && minCycle == OfflineQueueForkRepairer.UNSET_CYCLE;
+        if (!empty && (minCycle < 0 || minCycle > maxCycle))
+            throw new IllegalArgumentException("Invalid cycle range " + minCycle + " to " + maxCycle);
+        tableStore.doWithExclusiveLock(ts -> {
+            if (maxCycleValue == null)
+                initLongValues();
+            // Publish minimum before maximum, matching refresh(): a read-only tailer must never pair a new maximum
+            // with a stale minimum.
+            // An empty listing uses the original on-disk sentinels across Queue versions.
+            minCycleValue.setOrderedValue(empty ? Integer.MAX_VALUE : minCycle);
+            maxCycleValue.setOrderedValue(empty ? Integer.MIN_VALUE : maxCycle);
+            modCount.addAtomicValue(1);
+            return this;
+        });
+        lastRefreshTimeMS = time.currentTimeMillis();
+    }
+
     /**
      * Returns the highest cycle number created in the queue.
      *

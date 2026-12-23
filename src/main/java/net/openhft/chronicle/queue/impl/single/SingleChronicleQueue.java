@@ -1254,6 +1254,10 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
         return name -> dateCache.parseCount(name.substring(0, name.length() - SUFFIX.length()));
     }
 
+    int cycleForRepairFile(@NotNull final File file) {
+        return fileNameToCycleFunction().applyAsInt(file.getName());
+    }
+
     /**
      * Removes the specified {@link StoreTailer} from the close listeners.
      *

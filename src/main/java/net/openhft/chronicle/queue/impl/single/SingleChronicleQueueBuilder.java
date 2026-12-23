@@ -370,6 +370,11 @@ public class SingleChronicleQueueBuilder extends SelfDescribingMarshallable impl
      */
     @NotNull
     public SingleChronicleQueue build() {
+        if (!OfflineQueueForkRepairer.isPendingRepairOpenAllowed()
+                && path != null
+                && OfflineQueueForkRepairer.hasPendingRepair(path))
+            throw new IllegalStateException("Offline fork repair is pending in " + path
+                    + "; call OfflineQueueForkRepairer.resumePending(...) before opening");
         preBuild();
 
         SingleChronicleQueue chronicleQueue;
