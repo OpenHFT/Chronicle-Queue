@@ -20,7 +20,7 @@
     <name>OpenHFT/Chronicle Queue</name>
     <description>Java library for persisted low latency messaging (Java 8+)</description>
     <properties>
-        <chronicle.wire.version>2026.12-SNAPSHOT</chronicle.wire.version>
+        <chronicle.wire.version>2026.12-peter-lawrey-q146-761311e0d-20261223-SNAPSHOT</chronicle.wire.version>
         <zero.cost.assertions>disabled</zero.cost.assertions>
         <!-- Define the target coverage thresholds as properties -->
         <jacoco.line.coverage>0.780</jacoco.line.coverage>
