@@ -124,7 +124,7 @@ public class MinimalEofTruncationTest {
         Bytes<?> bytes = Bytes.allocateElasticOnHeap(128);
         List<String> messages = new ArrayList<>();
         ThreadLocalisedExceptionHandler debug = (ThreadLocalisedExceptionHandler) Jvm.debug();
-        ExceptionHandler previous = debug.threadLocalHandler();
+        ExceptionHandler previousDebugHandler = debug.threadLocalHandler();
         debug.threadLocalHandler((type, message, failure) -> messages.add(message));
         try {
             for (int end = 0; end < 8; end++) {
@@ -150,7 +150,7 @@ public class MinimalEofTruncationTest {
                 String expected = String.format("last8=0x%016x", corrupt);
                 assertTrue(messages.toString(), messages.stream().anyMatch(m -> m.contains(expected)));
             }
-        } finally { debug.threadLocalHandler(previous); bytes.releaseLast(); }
+        } finally { debug.threadLocalHandler(previousDebugHandler); bytes.releaseLast(); }
     }
     @Test public void noEofDoesNotTruncate() throws Exception {
         File file = paddedFile();
@@ -194,12 +194,12 @@ public class MinimalEofTruncationTest {
             Bytes<?> bytes = Bytes.allocateElasticOnHeap(128);
             List<Throwable> warnings = Collections.synchronizedList(new ArrayList<>());
             ThreadLocalisedExceptionHandler warn = (ThreadLocalisedExceptionHandler) Jvm.warn();
-            ExceptionHandler previous = warn.defaultHandler();
+            ExceptionHandler previousWarnHandler = warn.defaultHandler();
             Jvm.setWarnExceptionHandler((type, message, error) -> {
                 if (type.getName().equals(SingleChronicleQueueStore.class.getName()) && message.equals("Unable to truncate " + file))
                     warnings.add(error);
                 else
-                    previous.on(type, message, error);
+                    previousWarnHandler.on(type, message, error);
             });
             try (RandomAccessFile raf = new RandomAccessFile(file, "rw");
                  MappedFile mapped = new ChunkedMappedFile(file, raf, 65536, 0, 65536, false) {
@@ -217,7 +217,7 @@ public class MinimalEofTruncationTest {
                 request(bytes, file);
                 BackgroundResourceReleaser.releasePendingResources();
                 assertEquals(OS.pageAlign(8) + OS.pageSize(), file.length());
-            } finally { Jvm.setWarnExceptionHandler(previous); bytes.releaseLast(); }
+            } finally { Jvm.setWarnExceptionHandler(previousWarnHandler); bytes.releaseLast(); }
         }
     }
     @Test public void twoWritersRollResumeAndReadBack() throws Exception {
