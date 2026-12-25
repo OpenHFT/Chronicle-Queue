@@ -389,10 +389,8 @@ public class SingleChronicleQueueStore extends AbstractCloseable implements Wire
      */
     public long lastSequenceNumber(@NotNull ExcerptContext ec) throws StreamCorruptedException {
         throwExceptionIfClosedInSetter();
-        //! A positioned appender already has an index view. Asking its public accessor here bypasses
-        //! the internal path used by #1746 and rejects writes through a context listener's supplied writer.
-        //! The writesContextBeforeDataAndAllowsRetainingWriter case in ContextListenerCoreTest fails in that combination.
-        //! WrappedSequenceLookupTest covers the separate unpositioned-tailer fallback below.
+        // A positioned appender already has an index view; calling its public accessor here
+        // bypasses the internal path and rejects writes via a context listener's supplied writer.
         if (!sequence.verifyWritePosition || ec instanceof StoreAppender || ec.wireForIndex() != null)
             return indexing.lastSequenceNumber(ec);
 
