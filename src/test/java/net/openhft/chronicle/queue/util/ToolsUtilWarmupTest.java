@@ -8,6 +8,7 @@ import net.openhft.chronicle.core.Jvm;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.junit.Assume;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -48,6 +49,29 @@ public class ToolsUtilWarmupTest {
         runChild("deferred");
     }
 
+    @Test
+    public void deleteFailureWarnsOnceWithoutThrowing() throws Exception {
+        assumeReadOnlyEnforced();
+        runChild("delete-failure");
+    }
+
+    @Test
+    public void warmupFailureFollowedByDeleteFailurePreservesPrimary() throws Exception {
+        assumeReadOnlyEnforced();
+        runChild("warmup-and-delete-failure");
+    }
+
+    private void assumeReadOnlyEnforced() throws Exception {
+        File probe = temporary.newFolder("permission-probe");
+        try {
+            Assume.assumeTrue("Cannot clear write permission on probe directory", probe.setWritable(false, false));
+            Assume.assumeFalse("Running as root or filesystem ignores read-only directories",
+                    Files.isWritable(probe.toPath()));
+        } finally {
+            probe.setWritable(true, false);
+        }
+    }
+
     private void runChild(String mode) throws Exception {
         Path scratch = temporary.getRoot().toPath().resolve("scratch");
         Path output = temporary.getRoot().toPath().resolve("child.log");
@@ -76,7 +100,45 @@ public class ToolsUtilWarmupTest {
     public static class Child {
         public static void main(String[] args) throws Exception {
             Path scratch = Paths.get(System.getProperty("java.io.tmpdir"));
-            if ("failure".equals(args[0])) {
+            if ("delete-failure".equals(args[0]) || "warmup-and-delete-failure".equals(args[0])) {
+                boolean failWarmup = "warmup-and-delete-failure".equals(args[0]);
+                Files.createDirectories(scratch);
+                List<Throwable> warningFailures = new ArrayList<>();
+                List<Path> createdDirs = new ArrayList<>();
+                Jvm.setWarnExceptionHandler((logger, message, failure) -> {
+                    if (ToolsUtil.class.getName().equals(logger.getName()) && failure != null)
+                        warningFailures.add(failure);
+                });
+                Jvm.setDebugExceptionHandler((logger, message, failure) -> {
+                    if (message != null && message.startsWith("Warming Queue indexing in ")) {
+                        Path created = Paths.get(message.substring("Warming Queue indexing in ".length()));
+                        createdDirs.add(created);
+                        if (failWarmup)
+                            assertTrue(created.toFile().setWritable(false, false));
+                        assertTrue(scratch.toFile().setWritable(false, false));
+                    }
+                });
+                try {
+                    ToolsUtil.warmup();
+                    assertEquals("Expected exactly one warning: " + warningFailures, 1, warningFailures.size());
+                    Throwable recorded = warningFailures.get(0);
+                    if (failWarmup) {
+                        assertTrue(String.valueOf(recorded.getMessage()),
+                                recorded.getMessage().contains("Unable to warm Queue indexing"));
+                        assertEquals("Expected cleanup failure as suppressed", 1, recorded.getSuppressed().length);
+                        assertTrue(String.valueOf(recorded.getSuppressed()[0].getMessage()),
+                                recorded.getSuppressed()[0].getMessage().contains("Unable to delete Queue warm-up files"));
+                    } else {
+                        assertTrue(String.valueOf(recorded.getMessage()),
+                                recorded.getMessage().contains("Unable to delete Queue warm-up files"));
+                    }
+                } finally {
+                    scratch.toFile().setWritable(true, false);
+                    for (Path created : createdDirs)
+                        created.toFile().setWritable(true, false);
+                    Jvm.resetExceptionHandlers();
+                }
+            } else if ("failure".equals(args[0])) {
                 AtomicInteger warnings = new AtomicInteger();
                 Jvm.setWarnExceptionHandler((logger, message, failure) -> {
                     if (ToolsUtil.class.getName().equals(logger.getName()) && failure != null)

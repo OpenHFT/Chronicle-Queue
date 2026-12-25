@@ -41,8 +41,9 @@ final class IndexWarmup {
                     // Closing the queue can enqueue mapped-file releases. Windows cannot
                     // delete those files until the releases have completed.
                     BackgroundResourceReleaser.releasePendingResources();
-                    IOTools.deleteDirWithFilesOrThrow(directory.toFile());
-                } catch (RuntimeException e) {
+                    if (!IOTools.deleteDirWithFiles(directory.toFile()) && Files.exists(directory))
+                        throw new IOException("Unable to delete directory " + directory);
+                } catch (IOException | RuntimeException e) {
                     failure = cleanupFailure(directory, failure, e);
                 }
             }
