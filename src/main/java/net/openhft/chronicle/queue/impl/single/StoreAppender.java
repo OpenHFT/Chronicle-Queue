@@ -1563,8 +1563,7 @@ class StoreAppender extends AbstractCloseable
         Jvm.warn().on(getClass(), "Exact-index duplicate differs from " + recordState + " content and was ignored: queue="
                 + queue.fileAbsolutePath() + ", cycle=" + cycle + ", index=0x" + Long.toHexString(index)
                 + ", existingLength=" + existingLength + ", suppliedLength=" + suppliedLength
-                + "\nexisting:\n" + existingBytes.toHexString(existingLength)
-                + "\nsupplied:\n" + toHexDump(suppliedBytes, suppliedLength));
+                + (existingLength == suppliedLength ? " (same length, different bytes)" : " (length mismatch)"));
     }
 
     private void warnUnableToComparePublishedEntry(final int cycle,
@@ -1574,22 +1573,7 @@ class StoreAppender extends AbstractCloseable
         final long index = queue.rollCycle().toIndex(cycle, sequenceNumber);
         Jvm.warn().on(getClass(), "Exact-index duplicate could not be compared and was ignored: queue="
                 + queue.fileAbsolutePath() + ", cycle=" + cycle + ", index=0x" + Long.toHexString(index)
-                + ", suppliedLength=" + suppliedBytes.readRemaining() + ", reason=" + reason
-                + "\nsupplied:\n" + toHexDump(suppliedBytes, suppliedBytes.readRemaining()));
-    }
-
-    private static String toHexDump(@NotNull final BytesStore<?, ?> bytesStore,
-                                    final long length) {
-        if (bytesStore instanceof Bytes)
-            return ((Bytes<?>) bytesStore).toHexString(length);
-
-        final Bytes<?> bytes = bytesStore.bytesForRead();
-        try {
-            bytes.readPosition(bytesStore.readPosition());
-            return bytes.toHexString(length);
-        } finally {
-            bytes.releaseLast();
-        }
+                + ", suppliedLength=" + suppliedBytes.readRemaining() + ", reason=" + reason);
     }
 
     private static final class WireExcerptContext implements ExcerptContext {

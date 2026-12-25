@@ -1421,25 +1421,12 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     }
 
     /**
-     * Returns a detached snapshot of committed named-tailer indexes collected by a single metadata
-     * scan. The result is not live: subsequent registrations and index changes are not reflected.
-     * This method allocates and locks the metadata file for one scan: writable stores take an
-     * exclusive lock and read-only stores take a shared lock. It is intended for periodic,
-     * off-critical-path maintenance or diagnostics rather than application polling. A read-only
-     * queue with no metadata file has no persisted named tailers and returns an empty snapshot.
-     * <p>
-     * For retention, the cycle a tailer is indexed to is {@code rollCycle().toCycle(index)}. Internal
-     * lock and version metadata entries are excluded; replicated named tailers are returned under
-     * their exact raw persisted ids. This differs from public named-tailer lookup, whose historical
-     * table-store key comparison is case-insensitive. Case-variant raw keys are reported separately
-     * so retention considers every persisted position. An index of {@code 0} means the tailer has
-     * never read, or has been parked, and should not be interpreted as a real roll-cycle position.
-     * Tailer ids ending in a metadata-shaped variant of {@code .lock} or {@code .version} are
-     * retained in the result when they can be distinguished from internal metadata, and a warning
-     * identifies each id that should be considered for migration. This is deliberately conservative
-     * for retention.
+     * Returns a detached, name-ordered snapshot of committed named-tailer indexes collected in a
+     * single locked metadata scan (exclusive for writable stores, shared for read-only stores).
+     * Replicated lock/version bookkeeping is excluded; distinguishable legacy ids with metadata-shaped
+     * suffixes are retained with a warning. Zero means never read or parked.
      *
-     * @return a name-ordered snapshot of named-tailer id to committed index (empty if none)
+     * @return a detached map of named-tailer id to committed index (empty if none)
      * @throws UnsupportedOperationException if the metadata store does not support locked key scans
      */
     public NavigableMap<String, Long> namedTailerIndexes() {
@@ -1508,30 +1495,14 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     }
 
     /**
-     * Parks a named tailer for retention purposes by resetting its committed index to {@code 0} - the
-     * same value a freshly created, never-read tailer has - so retention by named-tailer position
-     * treats it as not pinning any roll. Use this to retire a dead or over-lagging reader when free
-     * disk matters more than its unread backlog: the registration remains (there is no clean way to
-     * delete a table-store entry), but it stops blocking removal. On restart the persisted index
-     * remains {@code 0}; a tailer whose stored index is {@code 0} resumes from {@code firstIndex()}
-     * at its next read - the oldest roll still present - exactly as a freshly created, never-read
-     * tailer does. Consequently rolls deleted below that surviving floor are never replayed to the
-     * parked consumer: parking declares its unread backlog, up to the oldest surviving roll at next
-     * read, discardable. The owning consumer must be stopped and its tailer closed before parking;
-     * an active owner can publish a later position and undo the maintenance decision.
+     * Resets an existing non-replicated named tailer's committed index to {@code 0} so retention no
+     * longer pins rolls behind it. Park only while the queue is quiescent; an active owner can
+     * overwrite the reset. On restart the tailer resumes from {@code firstIndex()}, discarding
+     * any rolls deleted below that floor.
      * <p>
-     * Replicated named tailers (those whose id starts with the canonical lowercase
-     * {@link #REPLICATED_NAMED_TAILER_PREFIX}) are refused without change: their position is
-     * coordinated with sinks through version metadata, and a backward reset here would not bump
-     * that version, so parking one could desynchronise replication. A case variant of the prefix is
-     * invalid because table-store lookup is case-insensitive and could otherwise alias the
-     * canonical replicated tailer while bypassing its version lock. The result distinguishes the
-     * canonical safety refusal
-     * from an unknown name so operators can diagnose the outcome without duplicating Queue's
-     * metadata rules. Refusal is evaluated before metadata existence, so an unregistered id with a
-     * replicated-looking prefix also returns {@link NamedTailerParkResult#REFUSED_REPLICATED}. A
-     * {@code null} name or a reserved metadata suffix is a caller error rather than an operational
-     * outcome.
+     * Replicated ids (lowercase {@link #REPLICATED_NAMED_TAILER_PREFIX}) return
+     * {@link NamedTailerParkResult#REFUSED_REPLICATED} without change; reserved suffixes or
+     * non-canonical prefix casing throw {@link IllegalArgumentException}.
      *
      * @param name the named-tailer id to park
      * @return the outcome of the parking attempt
@@ -1554,10 +1525,6 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
         }
     }
 
-    private static boolean isReservedNamedTailerId(String id) {
-        return hasMetadataShapedSuffix(id);
-    }
-
     private static boolean hasMetadataShapedSuffix(String value) {
         return endsWithIgnoreCase(value, ".lock") || endsWithIgnoreCase(value, ".version");
     }
@@ -1575,7 +1542,7 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     }
 
     private static void validateParkableNamedTailerId(String id) {
-        if (isReservedNamedTailerId(id))
+        if (hasMetadataShapedSuffix(id))
             throw reservedNamedTailerIdException(id);
         if (startsWithIgnoreCase(id, REPLICATED_NAMED_TAILER_PREFIX)
                 && !id.startsWith(REPLICATED_NAMED_TAILER_PREFIX))
@@ -1645,9 +1612,9 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                         if (longValue == null) {
                             return null;
                         }
-                        int length = key.length();
+                        int length = Math.toIntExact(keyBytes.readRemaining());
                         HeapBytesStore<byte[]> key2 = HeapBytesStore.wrap(new byte[length]);
-                        key2.write(0, keyBytes, 0, length);
+                        key2.write(0, keyBytes, keyBytes.readPosition(), length);
                         metaStoreMap.put(key2, longValue);
                         return longValue;
                     }

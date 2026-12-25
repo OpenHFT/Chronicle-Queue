@@ -47,7 +47,8 @@ A published
 index is authoritative. An exact write for that index compares the supplied
 payload with the stored record without overwriting it or throwing: equal
 content is reported at debug level, while different content produces a warning
-with hex dumps of both versions and the supplied message is ignored. A ready
+identifying the queue, cycle, index and lengths (omitting both payloads) and
+the supplied message is ignored. A ready
 first-writer record left beyond write-position publication is compared using
 the same diagnostic policy and adopted without overwriting its payload.
 Equal retries are silent when debug logging is disabled, whether the existing
@@ -70,9 +71,10 @@ declared `maxMessagesPerCycle()` range. Extending physical sequences beyond the
 sparse-index capacity, including non-indexed continuation and linear lookup,
 is separate future work.
 
-EOF recovery is implemented in Queue by validating the exact index and then
-performing the aligned header compare-and-swap while holding Queue's write
-lock. It does not depend on a Wire EOF-recovery operation.
+Exact-index writes stop before changing the roll, recovery cursor, EOF or
+write position when they encounter an EOF marker or an incomplete terminal
+header, throwing `ExactWriteBoundaryException`. Queue does not recover past
+EOF during an exact write.
 
 The set of hosts onto which the queue is replicated, is defined as a `cluster`.
 The configuration for a cluster is as follows:
