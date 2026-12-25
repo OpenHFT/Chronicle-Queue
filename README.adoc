@@ -489,10 +489,8 @@ queue.dump();
 
 * Cleanup
 
-Chronicle Queue stores its data off-heap, and it is recommended that you call `close()` once you have finished working with Chronicle Queue, to free resources.
-
-NOTE: No data will be lost if you do this.
-This is only to clean up resources that were used.
+Finish all reads and writes before calling `close()` to release the queue's off-heap resources.
+If other threads use the queue, join them first or use <<queue-workers,cooperative shutdown>>.
 
 [source,java]
 ----
@@ -524,6 +522,42 @@ try (ChronicleQueue queue = SingleChronicleQueueBuilder.single("queue-dir").buil
 === Detailed Guide
 You can configure a Chronicle Queue using its configuration parameters or system properties.
 In addition, there are different ways of writing/reading into/from a queue such as the use of proxies and using `MethodReader` and `MethodWriter`.
+
+[[queue-workers]]
+==== Cooperative shutdown
+
+If you cannot join all queue users directly, share one `QueueWorkerGroup` and give it sole responsibility for closing the queue.
+Use `tryRun` once per worker loop or finite batch. It runs synchronously on the calling thread.
+Create and close all handles inside the callback.
+
+[source,java]
+----
+QueueWorkerGroup workers = new QueueWorkerGroup(queue);
+
+Thread reader = new Thread(() -> workers.tryRun(q -> {
+    try (ExcerptTailer tailer = q.createTailer()) {
+        while (!workers.isStopping()) {
+            String message = tailer.readText();
+            if (message != null)
+                System.out.println(message);
+        }
+    }
+}));
+reader.start();
+
+// Later, on the shutdown thread
+if (!workers.tryClose(5, TimeUnit.SECONDS))
+    System.err.println("Queue shutdown incomplete. Retry from the coordinator.");
+----
+
+Once shutdown starts, `tryRun` returns `false` for new callbacks.
+An admitted batch can still start documents until it returns. Pollers should check `isStopping()` even on empty polls.
+The timeout bounds the wait for workers and other closers. The underlying queue close can take additional time.
+
+If `tryClose` returns `false`, arrange a retry from outside the worker.
+An interrupted waiter keeps its interrupt status. A worker calling `tryClose` requests shutdown and returns `false` immediately.
+Do not close the queue independently, including via an outer try-with-resources block.
+The group cannot protect work that escapes the callback or a handle closed by another thread.
 
 ==== Queue configuration
 
