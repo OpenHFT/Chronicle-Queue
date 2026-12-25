@@ -6,6 +6,7 @@ package net.openhft.chronicle.queue.impl.single;
 import net.openhft.chronicle.bytes.BytesStore;
 import net.openhft.chronicle.bytes.BytesUtil;
 import net.openhft.chronicle.bytes.MappedBytes;
+import net.openhft.chronicle.core.Jvm;
 import net.openhft.chronicle.core.io.IOTools;
 import net.openhft.chronicle.core.io.IORuntimeException;
 import net.openhft.chronicle.queue.RollCycle;
@@ -19,8 +20,16 @@ import static net.openhft.chronicle.wire.Wires.*;
 
 /** One source-side replay from a connected sink, starting at sequence zero of a recent roll. */
 public final class RecentRollBackfill {
-    /** Disabled by default. Enable before opening appenders and keep enabled through recovery, including restarts. */
+    /**
+     * Early-access fix (QUEUE-146): enabled by {@code -Dchronicle.ea=true} unless
+     * {@code -Dchronicle.queue.recoverSealedRollsFromSink=false}; disabled otherwise.
+     * Enable before opening appenders and keep enabled through recovery, including restarts.
+     */
     public static final String PROPERTY = "chronicle.queue.recoverSealedRollsFromSink";
+
+    static boolean isEnabled() {
+        return Jvm.getBoolean(PROPERTY, Jvm.getBoolean("chronicle.ea"));
+    }
     private final SingleChronicleQueue queue;
     private final StoreAppender appender;
     private final long firstIndex;

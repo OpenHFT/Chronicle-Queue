@@ -32,9 +32,11 @@ import static org.junit.Assume.assumeNotNull;
 public class RecentRollBackfillTest extends QueueTestCommon {
     private final SetTimeProvider time = new SetTimeProvider(0);
     private String original;
+    private String originalEa;
 
     @Before
     public void optIn() {
+        originalEa = System.clearProperty("chronicle.ea");
         original = System.getProperty(RecentRollBackfill.PROPERTY);
         System.setProperty(RecentRollBackfill.PROPERTY, "true");
     }
@@ -45,10 +47,24 @@ public class RecentRollBackfillTest extends QueueTestCommon {
             System.clearProperty(RecentRollBackfill.PROPERTY);
         else
             System.setProperty(RecentRollBackfill.PROPERTY, original);
+        if (originalEa == null)
+            System.clearProperty("chronicle.ea");
+        else
+            System.setProperty("chronicle.ea", originalEa);
     }
 
     private SingleChronicleQueue open(File dir) {
         return SingleChronicleQueueBuilder.binary(dir).rollCycle(TEST4_DAILY).timeProvider(time).build();
+    }
+
+    @Test
+    public void earlyAccessEnablesRecoveryUnlessExplicitlyDisabled() {
+        System.clearProperty(RecentRollBackfill.PROPERTY);
+        assertFalse(RecentRollBackfill.isEnabled());
+        System.setProperty("chronicle.ea", "true");
+        assertTrue(RecentRollBackfill.isEnabled());
+        System.setProperty(RecentRollBackfill.PROPERTY, "false");
+        assertFalse(RecentRollBackfill.isEnabled());
     }
 
     @Test
