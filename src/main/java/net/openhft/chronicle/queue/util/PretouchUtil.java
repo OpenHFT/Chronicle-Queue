@@ -3,7 +3,6 @@
  */
 package net.openhft.chronicle.queue.util;
 
-import net.openhft.chronicle.core.Jvm;
 import net.openhft.chronicle.core.threads.EventHandler;
 import net.openhft.chronicle.core.util.ObjectUtils;
 import net.openhft.chronicle.queue.ChronicleQueue;
@@ -11,7 +10,6 @@ import net.openhft.chronicle.queue.impl.single.Pretoucher;
 import net.openhft.chronicle.queue.impl.single.SingleChronicleQueue;
 import net.openhft.chronicle.queue.impl.single.SingleChronicleQueueBuilder;
 import org.jetbrains.annotations.NotNull;
-import org.jetbrains.annotations.Nullable;
 
 /**
  * Utility class for creating {@link Pretoucher} and {@link EventHandler} instances.
@@ -22,38 +20,19 @@ import org.jetbrains.annotations.Nullable;
  * {@link UnsupportedOperationException}.
  */
 public final class PretouchUtil {
-    static final String ENTERPRISE_PRETOUCH_UTIL = "software.chronicle.enterprise.queue.pretoucher.EnterprisePretouchUtil";
     private static final PretoucherFactory INSTANCE;
 
     static {
-        final PretoucherFactory instance = loadFactory(ENTERPRISE_PRETOUCH_UTIL);
-        if (instance instanceof PretouchFactoryEmpty) {
-            if (((PretouchFactoryEmpty) instance).cause == null)
-                SingleChronicleQueueBuilder.onlyAvailableInEnterprise("Pretoucher");
-        } else {
+        PretoucherFactory instance;
+        try {
+            final Class<?> clazz = Class.forName("software.chronicle.enterprise.queue.pretoucher.EnterprisePretouchUtil");
+            instance = (PretoucherFactory) ObjectUtils.newInstance(clazz);
             assert SingleChronicleQueueBuilder.areEnterpriseFeaturesAvailable();
+        } catch (Exception e) {
+            instance = new PretouchFactoryEmpty();
+            SingleChronicleQueueBuilder.onlyAvailableInEnterprise("Pretoucher");
         }
         INSTANCE = instance;
-    }
-
-    /**
-     * Loads the named {@link PretoucherFactory}, falling back to a factory that reports why pretouching is unavailable.
-     * An absent class means Chronicle Queue Enterprise is not on the classpath; any other failure means an
-     * incompatible Enterprise extension was found, and is reported with its cause.
-     *
-     * @param className the fully qualified name of the factory to load
-     * @return the loaded factory, or the open-source fallback
-     */
-    @NotNull
-    static PretoucherFactory loadFactory(@NotNull final String className) {
-        try {
-            return (PretoucherFactory) ObjectUtils.newInstance(Class.forName(className));
-        } catch (ClassNotFoundException absent) {
-            return new PretouchFactoryEmpty(null);
-        } catch (Exception | LinkageError incompatible) {
-            Jvm.warn().on(PretouchUtil.class, "Pretoucher factory " + className + " is present but could not be loaded; pretouching is unavailable", incompatible);
-            return new PretouchFactoryEmpty(incompatible);
-        }
     }
 
     /**
@@ -80,15 +59,10 @@ public final class PretouchUtil {
     /**
      * Fallback factory class for non-enterprise environments.
      * <p>
-     * Provides a no-op {@link EventHandler}; creating a {@link Pretoucher} is not supported.
+     * Provides basic implementations for creating {@link EventHandler} and {@link Pretoucher} when enterprise features
+     * are not available.
      */
-    static final class PretouchFactoryEmpty implements PretoucherFactory {
-        @Nullable
-        final Throwable cause;
-
-        PretouchFactoryEmpty(@Nullable final Throwable cause) {
-            this.cause = cause;
-        }
+    private static class PretouchFactoryEmpty implements PretoucherFactory {
 
         /**
          * Returns a no-op {@link EventHandler} that does nothing.
@@ -109,10 +83,8 @@ public final class PretouchUtil {
          */
         @Override
         public Pretoucher createPretoucher(@NotNull final SingleChronicleQueue queue) {
-            final String message = cause == null
-                    ? "Pretoucher requires Chronicle Queue Enterprise, which is not on the classpath"
-                    : "Pretoucher requires Chronicle Queue Enterprise; the Enterprise pretoucher on the classpath could not be loaded";
-            throw new UnsupportedOperationException(message, cause);
+            throw new UnsupportedOperationException(
+                    "Pretoucher requires Chronicle Queue Enterprise, which is not available");
         }
     }
 }

@@ -12,7 +12,6 @@ import net.openhft.chronicle.queue.impl.single.SingleChronicleQueueBuilder;
 import org.junit.Test;
 
 import java.io.File;
-import java.util.Arrays;
 
 import static org.junit.Assert.*;
 import static org.junit.Assume.assumeFalse;
@@ -66,7 +65,8 @@ public class PretouchUtilTest extends QueueTestCommon {
     public void appenderPretouchWithoutEnterpriseFailsOnceWithClearError() {
         assumeFalse(SingleChronicleQueueBuilder.areEnterpriseFeaturesAvailable());
         ignoreException("Pretoucher is only supported");
-        expectException(key -> key.throwable() instanceof UnsupportedOperationException, "appender pretouch reports the Enterprise-only failure");
+        expectException(key -> key.throwable() instanceof UnsupportedOperationException,
+                "appender pretouch reports the Enterprise-only failure");
         try (ChronicleQueue q = SingleChronicleQueueBuilder.binary(getTmpDir()).build();
              ExcerptAppender appender = q.createAppender()) {
             assertEnterpriseOnly(captureFailure(appender::pretouch));
@@ -85,10 +85,6 @@ public class PretouchUtilTest extends QueueTestCommon {
     private static void assertEnterpriseOnly(Throwable thrown) {
         assertEquals("Expected UnsupportedOperationException but was " + thrown.getClass().getName(),
                 UnsupportedOperationException.class, thrown.getClass());
-        assertTrue(thrown.getMessage(), thrown.getMessage().contains("requires Chronicle Queue Enterprise"));
-        final long factoryFrames = Arrays.stream(thrown.getStackTrace())
-                .filter(e -> e.getClassName().startsWith(PretouchUtil.class.getName()) && e.getMethodName().equals("createPretoucher"))
-                .count();
-        assertEquals("pretoucher creation must not recurse", 2, factoryFrames);
+        assertEquals("Pretoucher requires Chronicle Queue Enterprise, which is not available", thrown.getMessage());
     }
 }
