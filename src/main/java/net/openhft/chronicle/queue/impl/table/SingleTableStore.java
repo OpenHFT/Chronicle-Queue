@@ -122,31 +122,7 @@ public class SingleTableStore<T extends Metadata> extends AbstractCloseable impl
     public static <T, R> R doWithSharedLock(@NotNull final File file,
                                             @NotNull final Function<T, ? extends R> code,
                                             @NotNull final Supplier<T> target) {
-        return doWithLock(file, code, target, true, timeoutMS);
-    }
-
-    /**
-     * Executes a callback under a shared structural lock with a caller-supplied acquisition
-     * timeout. A zero timeout attempts acquisition once. The callback itself is not timed out
-     * or retried; its failures propagate after releasing the lock.
-     *
-     * @param file table-store file to lock
-     * @param timeoutMillis non-negative maximum acquisition wait in milliseconds
-     * @param code callback to execute while holding the lock
-     * @param target supplier of the callback target, invoked only after acquisition
-     * @param <T> target type
-     * @param <R> result type
-     * @return the callback result
-     * @throws IllegalArgumentException if the timeout is negative
-     * @throws IllegalStateException if the lock cannot be acquired
-     */
-    public static <T, R> R doWithSharedLock(@NotNull final File file,
-                                          final long timeoutMillis,
-                                          @NotNull final Function<T, ? extends R> code,
-                                          @NotNull final Supplier<T> target) {
-        if (timeoutMillis < 0)
-            throw new IllegalArgumentException("timeoutMillis must not be negative");
-        return doWithLock(file, code, target, true, timeoutMillis);
+        return doWithLock(file, code, target, true);
     }
 
     /**
@@ -162,7 +138,7 @@ public class SingleTableStore<T extends Metadata> extends AbstractCloseable impl
     public static <T, R> R doWithExclusiveLock(@NotNull final File file,
                                                @NotNull final Function<T, ? extends R> code,
                                                @NotNull final Supplier<T> target) {
-        return doWithLock(file, code, target, false, timeoutMS);
+        return doWithLock(file, code, target, false);
     }
 
     /**
@@ -172,7 +148,6 @@ public class SingleTableStore<T extends Metadata> extends AbstractCloseable impl
      * @param code    The function to execute.
      * @param target  The target supplier.
      * @param shared  Whether to use a shared lock.
-     * @param timeoutMillis Maximum acquisition wait in milliseconds.
      * @param <T>     Type of the target object.
      * @param <R>     Return type of the function.
      * @return The result of the function applied to the target.
@@ -180,12 +155,11 @@ public class SingleTableStore<T extends Metadata> extends AbstractCloseable impl
     private static <T, R> R doWithLock(@NotNull final File file,
                                        @NotNull final Function<T, ? extends R> code,
                                        @NotNull final Supplier<T> target,
-                                       final boolean shared,
-                                       final long timeoutMillis) {
+                                       final boolean shared) {
         final String type = shared ? "shared" : "exclusive";
         final StandardOpenOption readOrWrite = shared ? StandardOpenOption.READ : StandardOpenOption.WRITE;
 
-        final long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        final long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMS);
         final long startNanos = System.nanoTime();
         try (final FileChannel channel = FileChannel.open(file.toPath(), readOrWrite)) {
             for (int count = 1; ; count++) {
