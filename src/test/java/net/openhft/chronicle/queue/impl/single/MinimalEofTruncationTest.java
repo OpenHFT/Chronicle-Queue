@@ -34,9 +34,11 @@ import static org.junit.Assume.assumeFalse;
 public class MinimalEofTruncationTest {
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
     private String previous;
+    private String previousEa;
 
     @Before
     public void enableTruncation() {
+        previousEa = System.clearProperty("chronicle.ea");
         previous = System.setProperty(SingleChronicleQueueStore.TRUNCATE_COMPLETED_ROLLS, "true");
     }
 
@@ -46,6 +48,10 @@ public class MinimalEofTruncationTest {
             System.clearProperty(SingleChronicleQueueStore.TRUNCATE_COMPLETED_ROLLS);
         else
             System.setProperty(SingleChronicleQueueStore.TRUNCATE_COMPLETED_ROLLS, previous);
+        if (previousEa == null)
+            System.clearProperty("chronicle.ea");
+        else
+            System.setProperty("chronicle.ea", previousEa);
     }
 
     @Test public void saturatedReleaserSkipsInlineCleanupAndReleasesReservation() throws Exception {
@@ -226,6 +232,15 @@ public class MinimalEofTruncationTest {
     @Test public void completedRollsKeepTheirSizeWhenDisabled() throws Exception {
         System.setProperty(SingleChronicleQueueStore.TRUNCATE_COMPLETED_ROLLS, "false");
         checkTwoWritersRoll(false);
+    }
+
+    @Test public void earlyAccessEnablesTruncationUnlessExplicitlyDisabled() {
+        System.clearProperty(SingleChronicleQueueStore.TRUNCATE_COMPLETED_ROLLS);
+        assertFalse(SingleChronicleQueueStore.isTruncateCompletedRollsEnabled());
+        System.setProperty("chronicle.ea", "true");
+        assertTrue(SingleChronicleQueueStore.isTruncateCompletedRollsEnabled());
+        System.setProperty(SingleChronicleQueueStore.TRUNCATE_COMPLETED_ROLLS, "false");
+        assertFalse(SingleChronicleQueueStore.isTruncateCompletedRollsEnabled());
     }
 
     private void checkTwoWritersRoll(boolean expectTruncation) throws Exception {

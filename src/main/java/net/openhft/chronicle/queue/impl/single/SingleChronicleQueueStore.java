@@ -36,9 +36,13 @@ import java.util.concurrent.TimeUnit;
  * a queue and supports efficient roll cycles and indexing.
  */
 public class SingleChronicleQueueStore extends AbstractCloseable implements WireStore {
-    // TODO QUEUE-168: Enable eligible non-Windows roll truncation by default in 2027.x only after
-    // mixed-version readers, writers and pretouchers are qualified against shortened files.
+    // Early-access fix (QUEUE-168): enabled by -Dchronicle.ea=true unless -Dchronicle.queue.truncateCompletedRolls=false.
+    // Enable only after mixed-version readers, writers and pretouchers support shortened files.
     static final String TRUNCATE_COMPLETED_ROLLS = "chronicle.queue.truncateCompletedRolls";
+
+    static boolean isTruncateCompletedRollsEnabled() {
+        return Jvm.getBoolean(TRUNCATE_COMPLETED_ROLLS, Jvm.getBoolean("chronicle.ea"));
+    }
 
 
     static {
@@ -552,7 +556,7 @@ public class SingleChronicleQueueStore extends AbstractCloseable implements Wire
     // Best-effort cleanup must report even Errors without terminating the shared background releaser.
     @SuppressWarnings("java:S1181")
     static void truncateIfEOF(Wire wire, MappedFile file) {
-        if (!Jvm.getBoolean(TRUNCATE_COMPLETED_ROLLS))
+        if (!isTruncateCompletedRollsEnabled())
             return;
         final long end = wire.bytes().writePosition();
         // BinaryWire: END_OF_DATA then C3 'E' 'O' 'F', just written by this thread.
