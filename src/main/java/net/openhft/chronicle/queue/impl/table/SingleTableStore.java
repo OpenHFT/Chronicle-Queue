@@ -21,6 +21,7 @@ import net.openhft.chronicle.wire.*;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import java.io.Closeable;
 import java.io.EOFException;
 import java.io.File;
 import java.io.IOException;
@@ -54,6 +55,7 @@ public class SingleTableStore<T extends Metadata> extends AbstractCloseable impl
 
     private static final long timeoutMS = Jvm.getLong("chronicle.table.store.timeoutMS", 10_000L);
     private static final ConcurrentMap<String, RefCountedLock> PROCESS_FILE_LOCKS = new ConcurrentHashMap<>();
+    static volatile Runnable afterUnlockBeforeCloseHook;
     @NotNull
     private final WireType wireType;
     @NotNull
@@ -181,6 +183,7 @@ public class SingleTableStore<T extends Metadata> extends AbstractCloseable impl
                 throw new IllegalStateException("Unable to claim exclusive " + type + " lock on file " + file);
             locked = true;
             try (FileChannel channel = FileChannel.open(file.toPath(), readOrWrite);
+                 Closeable afterUnlock = SingleTableStore::runAfterUnlockBeforeCloseHook;
                  FileLock lock = awaitLock(channel, shared, file, startNanos, timeoutNanos)) {
                 return code.apply(target.get());
             } catch (IOException e) {
@@ -194,6 +197,12 @@ public class SingleTableStore<T extends Metadata> extends AbstractCloseable impl
                 releaseProcessFileLock(key, jvmLock);
             }
         }
+    }
+
+    private static void runAfterUnlockBeforeCloseHook() {
+        Runnable hook = afterUnlockBeforeCloseHook;
+        if (hook != null)
+            hook.run();
     }
 
     private static String canonicalLockKey(@NotNull final File file) {
