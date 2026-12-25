@@ -28,7 +28,7 @@ public interface InternalAppender extends ExcerptAppender {
      *     <dt>Less than or equal to the last index published before this call</dt>
      *     <dd>The supplied payload is compared with the authoritative published record and is
      *     never written. Equal content produces a debug message; different content produces a
-     *     warning with both payloads as hex.</dd>
+     *     warning identifying the queue, cycle, index and lengths without either payload.</dd>
      *
      *     <dt>A ready record beyond the write-position publication boundary</dt>
      *     <dd>The requested ready record is compared using the same diagnostic policy and adopted
