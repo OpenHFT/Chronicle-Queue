@@ -65,6 +65,8 @@ final class CycleFileEnd {
         return Integer.BYTES + (long) length;
     }
 
+    // Keep Buffer cast for Java 8 binary compatibility when compiled on JDK 11+.
+    @SuppressWarnings("java:S1905")
     private static long retainedEnd(FileChannel channel, long end, long size) throws IOException {
         if (size - end < 4)
             return -1;

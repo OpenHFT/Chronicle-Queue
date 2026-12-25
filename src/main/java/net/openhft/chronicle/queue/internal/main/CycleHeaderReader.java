@@ -17,12 +17,16 @@ final class CycleHeaderReader {
     private final ByteBuffer buffer = ByteBuffer.allocate(64 * 1024).order(ByteOrder.LITTLE_ENDIAN);
     private long start = -1;
 
+    // Keep Buffer cast for Java 8 binary compatibility when compiled on JDK 11+.
+    @SuppressWarnings("java:S1905")
     CycleHeaderReader(FileChannel channel, long size) {
         this.channel = channel;
         this.size = size;
         ((Buffer) buffer).limit(0);
     }
 
+    // Keep Buffer casts for Java 8 binary compatibility when compiled on JDK 11+.
+    @SuppressWarnings("java:S1905")
     int integer(long position) throws IOException {
         if (position < 0 || position > size - Integer.BYTES)
             throw new StreamCorruptedException("Header outside cycle file: " + position);
