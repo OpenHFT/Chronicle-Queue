@@ -756,7 +756,7 @@ class StoreAppender extends AbstractCloseable
                 throw new AssertionError(message);
             }
         } catch (Exception e) {
-            // TODO FIX
+            // Log and rethrow unexpected failures while validating the header number.
             Jvm.warn().on(getClass(), e);
             throw Jvm.rethrow(e);
         }
