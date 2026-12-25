@@ -127,7 +127,8 @@ public class ToolsUtilWarmupTest {
                                 recorded.getMessage().contains("Unable to warm Queue indexing"));
                         assertEquals("Expected cleanup failure as suppressed", 1, recorded.getSuppressed().length);
                         assertTrue(String.valueOf(recorded.getSuppressed()[0].getMessage()),
-                                recorded.getSuppressed()[0].getMessage().contains("Unable to delete Queue warm-up files"));
+                                recorded.getSuppressed()[0].getMessage().contains("Unable to delete directory")
+                                        && recorded.getSuppressed()[0].getMessage().contains(createdDirs.get(0).toString()));
                     } else {
                         assertTrue(String.valueOf(recorded.getMessage()),
                                 recorded.getMessage().contains("Unable to delete Queue warm-up files"));
