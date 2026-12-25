@@ -79,6 +79,7 @@ public class HistoricalGapContinuityTest extends QueueTestCommon {
             assertEquals("2-b", tailer.readText());
             assertNull(tailer.readText());
         }
+        assertEquals(1, countRecordedWarnings("Skipped historical gap index range"));
         assertTrue("deleted roll must stay deleted", Files.notExists(fixture.rolls[1]));
     }
 
@@ -211,6 +212,7 @@ public class HistoricalGapContinuityTest extends QueueTestCommon {
             assertEquals(resumeIndex, named.lastReadIndex());
             assertNull(named.readText());
         }
+        assertEquals(1, countRecordedWarnings("Skipped historical gap index range"));
         final File[] rolls = dir.listFiles((parent, name) -> name.endsWith(SingleChronicleQueue.SUFFIX));
         assertNotNull(rolls);
         assertEquals("Only the original and successor rolls should exist", 2, rolls.length);
