@@ -299,14 +299,19 @@ public final class AppenderFileHandleLeakTest extends QueueTestCommon {
     }
 
     @Override
-    public void assertReferencesReleased() {
-        threadPool.shutdownNow();
+    protected void preAfter() {
+        boolean interrupted = false;
         try {
-            assertTrue(threadPool.awaitTermination(5L, SECONDS));
-        } catch (InterruptedException e) {
-            throw new AssertionError(e);
+            interrupted = BufferedDocumentTestResources.shutdownAndAwait(
+                    threadPool, SECONDS.toNanos(5L), "Appender test workers did not terminate within 5 seconds");
+        } finally {
+            try {
+                BackgroundResourceReleaser.releasePendingResources();
+            } finally {
+                if (interrupted)
+                    Thread.currentThread().interrupt();
+            }
         }
-        super.assertReferencesReleased();
     }
 
     private boolean queueFilesAreAllClosed() {
