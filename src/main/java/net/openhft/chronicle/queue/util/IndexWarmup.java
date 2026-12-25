@@ -4,6 +4,7 @@
 package net.openhft.chronicle.queue.util;
 
 import net.openhft.chronicle.core.io.BackgroundResourceReleaser;
+import net.openhft.chronicle.core.io.IOTools;
 import net.openhft.chronicle.core.Jvm;
 
 import net.openhft.chronicle.queue.ChronicleQueue;
@@ -17,11 +18,8 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.nio.file.SimpleFileVisitor;
-import java.nio.file.FileVisitResult;
-import java.nio.file.attribute.BasicFileAttributes;
 
-/** Disposable, synchronous work for the lazy initialization holder in {@link ToolsUtil}. */
+/** Disposable, synchronous warm-up work invoked once by {@link ToolsUtil#warmup()}. */
 final class IndexWarmup {
     private IndexWarmup() {
     }
@@ -43,8 +41,8 @@ final class IndexWarmup {
                     // Closing the queue can enqueue mapped-file releases. Windows cannot
                     // delete those files until the releases have completed.
                     BackgroundResourceReleaser.releasePendingResources();
-                    deleteDirectory(directory);
-                } catch (IOException | RuntimeException e) {
+                    IOTools.deleteDirWithFilesOrThrow(directory.toFile());
+                } catch (RuntimeException e) {
                     failure = cleanupFailure(directory, failure, e);
                 }
             }
@@ -77,24 +75,6 @@ final class IndexWarmup {
                 }
             }
         }
-    }
-
-    private static void deleteDirectory(Path directory) throws IOException {
-        Files.walkFileTree(directory, new SimpleFileVisitor<Path>() {
-            @Override
-            public FileVisitResult visitFile(Path file, BasicFileAttributes attributes) throws IOException {
-                Files.delete(file);
-                return FileVisitResult.CONTINUE;
-            }
-
-            @Override
-            public FileVisitResult postVisitDirectory(Path dir, IOException exception) throws IOException {
-                if (exception != null)
-                    throw exception;
-                Files.delete(dir);
-                return FileVisitResult.CONTINUE;
-            }
-        });
     }
 
 }
