@@ -43,6 +43,7 @@ import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
 import java.util.function.*;
@@ -77,7 +78,9 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
 
     private static final boolean SHOULD_CHECK_CYCLE = Jvm.getBoolean("chronicle.queue.checkrollcycle");
     static final int WARN_SLOW_APPENDER_MS = Jvm.getInteger("chronicle.queue.warnSlowAppenderMs", 100);
-    private static final Map<String, Thread> ACTIVE_CONTEXT_LISTENER_CALLBACKS = new ConcurrentHashMap<>();
+    private static final AtomicInteger ACTIVE_CALLBACK_DEPTH = new AtomicInteger();
+    private static final ThreadLocal<Set<String>> ACTIVE_CONTEXT_LISTENER_CALLBACKS =
+            ThreadLocal.withInitial(HashSet::new);
 
     @NotNull
     protected final EventLoop eventLoop;
@@ -673,21 +676,27 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     }
 
     void enterContextListenerCallback() {
-        final Thread currentThread = Thread.currentThread();
         final String callbackKey = contextListenerCallbackKey();
-        final Thread existing = ACTIVE_CONTEXT_LISTENER_CALLBACKS.putIfAbsent(
-                callbackKey, currentThread);
-        if (existing != null)
+        final Set<String> active = ACTIVE_CONTEXT_LISTENER_CALLBACKS.get();
+        if (!active.add(callbackKey))
             throw new IllegalStateException("A Queue context listener callback is already active for " +
-                    callbackKey + " on thread " + existing.getName());
+                    callbackKey + " on thread " + Thread.currentThread().getName());
+        ACTIVE_CALLBACK_DEPTH.incrementAndGet();
     }
 
     void exitContextListenerCallback() {
-        ACTIVE_CONTEXT_LISTENER_CALLBACKS.remove(contextListenerCallbackKey(), Thread.currentThread());
+        final Set<String> active = ACTIVE_CONTEXT_LISTENER_CALLBACKS.get();
+        if (active.remove(contextListenerCallbackKey())) {
+            ACTIVE_CALLBACK_DEPTH.decrementAndGet();
+            if (active.isEmpty())
+                ACTIVE_CONTEXT_LISTENER_CALLBACKS.remove();
+        }
     }
 
     void throwIfContextListenerCallbackActive() {
-        if (ACTIVE_CONTEXT_LISTENER_CALLBACKS.containsKey(contextListenerCallbackKey()))
+        if (ACTIVE_CALLBACK_DEPTH.get() == 0)
+            return;
+        if (ACTIVE_CONTEXT_LISTENER_CALLBACKS.get().contains(contextListenerCallbackKey()))
             throw new IllegalStateException("Cannot enter a Queue appender from a context listener callback; " +
                     "write through the supplied method writer instead");
     }
@@ -1051,7 +1060,8 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     @Override
     protected void assertCloseable() {
         final String callbackKey = contextListenerCallbackKey;
-        if (callbackKey != null && ACTIVE_CONTEXT_LISTENER_CALLBACKS.containsKey(callbackKey))
+        if (callbackKey != null && ACTIVE_CALLBACK_DEPTH.get() != 0
+                && ACTIVE_CONTEXT_LISTENER_CALLBACKS.get().contains(callbackKey))
             throw new IllegalStateException(
                     "Cannot close a Queue from a context listener callback; return from the callback first");
         super.assertCloseable();

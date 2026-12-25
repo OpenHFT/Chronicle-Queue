@@ -997,12 +997,13 @@ public class ContextListenerCoreTest extends QueueTestCommon {
     }
 
     @Test(timeout = 5_000)
-    public void otherThreadUsingSamePathFailsImmediatelyDuringCallback() throws Exception {
-        // Pins JVM-wide path isolation rather than a thread-local-only callback guard.
+    public void otherThreadUsingSamePathWaitsForCallbackAndSucceeds() throws Exception {
+        // Callback re-entrancy rejection is same-thread only; other threads wait on the write lock.
         File path = getTmpDir();
         CountDownLatch callbackStarted = new CountDownLatch(1);
         CountDownLatch releaseCallback = new CountDownLatch(1);
-        ExecutorService executor = Executors.newSingleThreadExecutor();
+        CountDownLatch secondWriteFinished = new CountDownLatch(1);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
 
         try (SingleChronicleQueue first = builder(path)
                 .contextListener(Events.class, writer -> {
@@ -1021,13 +1022,16 @@ public class ContextListenerCoreTest extends QueueTestCommon {
                     first.createAppender().writeMessage("message", "first"));
             assertTrue(callbackStarted.await(3, TimeUnit.SECONDS));
 
-            IllegalStateException failure = assertThrows(IllegalStateException.class,
-                    () -> second.createAppender().writeMessage("message", "blocked"));
-            assertTrue(failure.getMessage().contains("supplied method writer"));
+            Future<?> secondWrite = executor.submit(() -> {
+                second.createAppender().writeMessage("message", "after-callback");
+                secondWriteFinished.countDown();
+            });
+            assertFalse("Other thread must wait for the write lock while callback runs",
+                    secondWriteFinished.await(150, TimeUnit.MILLISECONDS));
 
             releaseCallback.countDown();
             firstWrite.get(3, TimeUnit.SECONDS);
-            second.createAppender().writeMessage("message", "after-callback");
+            secondWrite.get(3, TimeUnit.SECONDS);
         } finally {
             releaseCallback.countDown();
             executor.shutdownNow();
