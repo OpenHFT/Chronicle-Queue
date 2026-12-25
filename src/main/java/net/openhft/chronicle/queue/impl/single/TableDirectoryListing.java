@@ -92,21 +92,29 @@ class TableDirectoryListing extends AbstractCloseable implements DirectoryListin
     /**
      * Acquires the necessary LongValues (maxCycle, minCycle, modCount) from the table store.
      */
+    // Metadata keys become visible incrementally to the read-only retry loop.
+    // Hold acquisitions in locals until all three succeed so retries do not overwrite and leak
+    // partial bindings, and close them in finally on any Throwable without masking the failure.
     protected void initLongValues() {
-        // Acquire all values before assigning any, to avoid leak if acquire fails
         LongValue max = null;
         LongValue min = null;
+        LongValue count;
+        boolean failed = true;
         try {
             max = tableStore.acquireValueFor(HIGHEST_CREATED_CYCLE);
             min = tableStore.acquireValueFor(LOWEST_CREATED_CYCLE);
-            final LongValue mod = tableStore.acquireValueFor(MOD_COUNT);
-            maxCycleValue = max;
-            minCycleValue = min;
-            modCount = mod;
-        } catch (RuntimeException e) {
-            Closeable.closeQuietly(max, min);
-            throw e;
+            count = tableStore.acquireValueFor(MOD_COUNT);
+            failed = false;
+        } finally {
+            if (failed) {
+                // A read-only listing can retry while metadata is being published.
+                // Release partial bindings before that retry can replace them.
+                Closeable.closeQuietly(min, max);
+            }
         }
+        maxCycleValue = max;
+        minCycleValue = min;
+        modCount = count;
     }
 
     /**
