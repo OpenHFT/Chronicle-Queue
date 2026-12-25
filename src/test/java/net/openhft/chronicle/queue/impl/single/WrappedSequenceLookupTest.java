@@ -36,6 +36,7 @@ class WrappedSequenceLookupTest extends QueueTestCommon {
     private StoreAppender appender;
     private StoreTailer tailer;
     private final String previousSetting = System.getProperty(RollCycleEncodeSequence.VERIFY_WRITE_POSITION);
+    private final String previousEa = System.getProperty("chronicle.ea");
 
     @AfterEach
     void closeQueue() {
@@ -45,14 +46,19 @@ class WrappedSequenceLookupTest extends QueueTestCommon {
             BackgroundResourceReleaser.releasePendingResources();
         } finally {
             setVerification(previousSetting);
+            setProperty("chronicle.ea", previousEa);
         }
     }
 
     private void setVerification(String value) {
+        setProperty(RollCycleEncodeSequence.VERIFY_WRITE_POSITION, value);
+    }
+
+    private static void setProperty(String key, String value) {
         if (value == null)
-            System.clearProperty(RollCycleEncodeSequence.VERIFY_WRITE_POSITION);
+            System.clearProperty(key);
         else
-            System.setProperty(RollCycleEncodeSequence.VERIFY_WRITE_POSITION, value);
+            System.setProperty(key, value);
     }
 
     private void leaveTrackerOnPreviousRecord(String setting) {
@@ -79,7 +85,23 @@ class WrappedSequenceLookupTest extends QueueTestCommon {
     @NullSource
     @ValueSource(strings = "false")
     void disabledLookupUsesThePackedTracker(String setting) {
+        System.clearProperty("chronicle.ea");
         leaveTrackerOnPreviousRecord(setting);
+        assertEquals(appender.lastIndexAppended() - 1, queue.lastIndex());
+    }
+
+    @Test
+    void earlyAccessEnablesVerification() {
+        System.setProperty("chronicle.ea", "true");
+        assertTrue(RollCycleEncodeSequence.defaultVerifyWritePosition());
+        leaveTrackerOnPreviousRecord(null);
+        assertEquals(appender.lastIndexAppended(), queue.lastIndex());
+    }
+
+    @Test
+    void explicitFalseOverridesEarlyAccess() {
+        System.setProperty("chronicle.ea", "true");
+        leaveTrackerOnPreviousRecord("false");
         assertEquals(appender.lastIndexAppended() - 1, queue.lastIndex());
     }
 
