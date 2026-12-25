@@ -1075,11 +1075,11 @@ public class StoreAppenderTest extends QueueTestCommon {
         if (!matching) {
             final String warning = warningMessages.get(0);
             assertTrue(warning.contains("duplicate differs from ready content and was ignored"));
-            assertTrue(warning.contains("\nexisting:\n"));
-            assertTrue(warning.contains("\nsupplied:\n"));
-            final String normalisedHex = warning.replaceAll("\\s+", " ");
-            assertTrue(normalisedHex.contains("68 65 6c 6c 6f 20 77 6f"));
-            assertTrue(normalisedHex.contains("48 45 4c 4c 4f 20 57 4f"));
+            assertTrue(warning.contains("existingLength=11, suppliedLength=11 (same length, different bytes)"));
+            assertFalse(warning.contains("existing:\n"));
+            assertFalse(warning.contains("supplied:\n"));
+            assertFalse(warning.contains("68 65 6c 6c"));
+            assertFalse(warning.contains("48 45 4c 4c"));
         }
     }
 

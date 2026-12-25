@@ -305,10 +305,11 @@ public class InternalAppenderWriteBytesTest extends QueueTestCommon {
         assertEquals(1, duplicateWarningMessages.size());
         final String warning = duplicateWarningMessages.get(0);
         Assert.assertTrue(warning.contains("duplicate differs from published content and was ignored"));
-        Assert.assertTrue(warning.contains("\nexisting:\n"));
-        Assert.assertTrue(warning.contains("68 65 6c 6c  6f 20 77 6f"));
-        Assert.assertTrue(warning.contains("\nsupplied:\n"));
-        Assert.assertTrue(warning.contains("48 45 4c 4c 4f 20 57 4f"));
+        Assert.assertTrue(warning.contains("existingLength=11, suppliedLength=11 (same length, different bytes)"));
+        Assert.assertFalse(warning.contains("existing:\n"));
+        Assert.assertFalse(warning.contains("supplied:\n"));
+        Assert.assertFalse(warning.contains("68 65 6c 6c"));
+        Assert.assertFalse(warning.contains("48 45 4c 4c"));
     }
 
     @Test(expected = IllegalIndexException.class)
