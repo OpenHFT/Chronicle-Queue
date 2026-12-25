@@ -521,6 +521,8 @@ class TailLookupConcurrencyStressTest extends QueueTestCommon {
         BinaryTwoLongReference ref = new BinaryTwoLongReference();
         ref.bytesStore(backing, 0, 16);
 
+        ThreadMXBean threadBean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
+        boolean enabled = threadBean.isThreadAllocatedMemoryEnabled();
         try {
             // 1. Default disabled mode: 0 bytes allocated even across 10,000 period crossings!
             System.clearProperty(RollCycleEncodeSequence.VERIFY_WRITE_POSITION);
@@ -534,9 +536,15 @@ class TailLookupConcurrencyStressTest extends QueueTestCommon {
                 disabledSeq.setSequence(i, pos);
                 sum += disabledSeq.getSequenceAt(pos);
             }
-            ThreadMXBean threadBean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-            threadBean.setThreadAllocatedMemoryEnabled(true);
+            if (!enabled)
+                threadBean.setThreadAllocatedMemoryEnabled(true);
+            @SuppressWarnings("deprecation") // threadId() is unavailable on Java 8.
             long threadId = Thread.currentThread().getId();
+            // Some VMs allocate when reading the counter. Measure one empty interval.
+            threadBean.getThreadAllocatedBytes(threadId);
+            long start = threadBean.getThreadAllocatedBytes(threadId);
+            long counterCost = threadBean.getThreadAllocatedBytes(threadId) - start;
+            assertTrue(start >= 0 && counterCost >= 0);
             long b0 = threadBean.getThreadAllocatedBytes(threadId);
             for (int i = 5_001; i <= 15_000; i++) {
                 pos += 70_000L;
@@ -545,7 +553,7 @@ class TailLookupConcurrencyStressTest extends QueueTestCommon {
                 sum += disabledSeq.getSequenceAt(pos);
             }
             long disabledAlloc = threadBean.getThreadAllocatedBytes(threadId) - b0;
-            assertEquals(0L, disabledAlloc, "Disabled lookup mode must allocate 0 bytes across wraps");
+            assertEquals(counterCost, disabledAlloc, "Disabled lookup mode must allocate 0 bytes across wraps");
 
             // 2. Reader mode steady-state within half-period window: 0 bytes allocated across 10,000 writes!
             System.setProperty(RollCycleEncodeSequence.VERIFY_WRITE_POSITION, "true");
@@ -573,9 +581,11 @@ class TailLookupConcurrencyStressTest extends QueueTestCommon {
             }
             long withinWindowAlloc = threadBean.getThreadAllocatedBytes(threadId) - b1;
             assertTrue(sum > 0);
-            assertEquals(0L, withinWindowAlloc,
-                    "Reader mode within half-period window must allocate 0 bytes, allocated " + withinWindowAlloc);
+            assertEquals(counterCost, withinWindowAlloc,
+                    "Reader mode within half-period window must allocate 0 bytes");
         } finally {
+            if (!enabled)
+                threadBean.setThreadAllocatedMemoryEnabled(false);
             Closeable.closeQuietly(ref, backing, mappedFile);
         }
     }
