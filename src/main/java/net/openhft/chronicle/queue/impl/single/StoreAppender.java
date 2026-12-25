@@ -80,7 +80,7 @@ class StoreAppender extends AbstractCloseable
 
     private long positionOfHeader = 0;
     private long lastIndex = Long.MIN_VALUE;
-    private final boolean recoverSealedRolls = Jvm.getBoolean(RecentRollBackfill.PROPERTY);
+    private final boolean recoverSealedRolls = RecentRollBackfill.isEnabled();
     private SingleChronicleQueueStore lastExactStore;
     private Object lastExactFileKey;
     private long lastExactIndex;
@@ -1309,7 +1309,7 @@ class StoreAppender extends AbstractCloseable
     @Override
     public RecentRollBackfill recentRollBackfill() {
         throwExceptionIfClosed();
-        if (!recoverSealedRolls || !Jvm.getBoolean(RecentRollBackfill.PROPERTY))
+        if (!recoverSealedRolls || !RecentRollBackfill.isEnabled())
             throw new IllegalStateException("Recent roll backfill requires " + RecentRollBackfill.PROPERTY);
         return new RecentRollBackfill(queue, this);
     }
