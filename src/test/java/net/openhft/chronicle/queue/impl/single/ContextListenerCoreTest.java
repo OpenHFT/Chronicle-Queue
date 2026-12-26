@@ -1440,6 +1440,77 @@ public class ContextListenerCoreTest extends QueueTestCommon {
         }
     }
 
+    @Test
+    public void crossThreadCloseWaitsForActiveContextListenerCallbackAndPreservesInterrupt() throws Exception {
+        File path = getTmpDir();
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch proceed = new CountDownLatch(1);
+        AtomicBoolean callbackCompleted = new AtomicBoolean();
+        AtomicBoolean closedBeforeCallbackFinished = new AtomicBoolean();
+        AtomicBoolean waiterInterrupted = new AtomicBoolean();
+
+        SingleChronicleQueue queue = builder(path)
+                .contextListener(Events.class, writer -> {
+                    entered.countDown();
+                    try {
+                        assertTrue(proceed.await(5, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError("Interrupted while awaiting proceed", e);
+                    }
+                    writer.context(new ServiceContext("queue"));
+                    callbackCompleted.set(true);
+                })
+                .build();
+
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<?> writerFuture = pool.submit(() -> {
+                Events events = queue.methodWriter(Events.class);
+                events.message(new Message("one"));
+            });
+            assertTrue("listener should enter callback", entered.await(5, TimeUnit.SECONDS));
+
+            CountDownLatch closeStarted = new CountDownLatch(1);
+            CountDownLatch closeFinished = new CountDownLatch(1);
+            AtomicReference<Thread> closerThread = new AtomicReference<>();
+            Future<?> closeFuture = pool.submit(() -> {
+                closerThread.set(Thread.currentThread());
+                closeStarted.countDown();
+                queue.close();
+                waiterInterrupted.set(Thread.currentThread().isInterrupted());
+                closedBeforeCallbackFinished.set(!callbackCompleted.get());
+                closeFinished.countDown();
+            });
+            assertTrue("closer should start", closeStarted.await(5, TimeUnit.SECONDS));
+            assertFalse("close() must wait while callback is active", closeFinished.await(150, TimeUnit.MILLISECONDS));
+            assertFalse("queue must remain open while callback is active", queue.isClosed());
+
+            closerThread.get().interrupt();
+            assertFalse("interrupted close() must still wait for active callback",
+                    closeFinished.await(100, TimeUnit.MILLISECONDS));
+
+            proceed.countDown();
+            writerFuture.get(5, TimeUnit.SECONDS);
+            closeFuture.get(5, TimeUnit.SECONDS);
+
+            assertTrue("callback should complete before close returns", callbackCompleted.get());
+            assertFalse("close must not finish before callback", closedBeforeCallbackFinished.get());
+            assertTrue("interrupt flag must be preserved on waiting closer", waiterInterrupted.get());
+            assertTrue("queue must be closed after close() returns", queue.isClosed());
+        } finally {
+            proceed.countDown();
+            pool.shutdownNow();
+            pool.awaitTermination(5, TimeUnit.SECONDS);
+            if (!queue.isClosed())
+                queue.close();
+        }
+
+        String dumped = dump(path);
+        assertTrue(dumped, dumped.contains("name: queue"));
+        assertTrue(dumped, dumped.contains("text: one"));
+    }
+
     private String dump(File path) {
         return dump(path, WireType.BINARY);
     }

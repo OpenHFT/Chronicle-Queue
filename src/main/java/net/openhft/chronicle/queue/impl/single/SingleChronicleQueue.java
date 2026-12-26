@@ -81,6 +81,9 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     private static final AtomicInteger ACTIVE_CALLBACK_DEPTH = new AtomicInteger();
     private static final ThreadLocal<Set<String>> ACTIVE_CONTEXT_LISTENER_CALLBACKS =
             ThreadLocal.withInitial(HashSet::new);
+    private final Object callbackCloseLock = new Object();
+    private int activeInstanceCallbacks;
+    private boolean closingAfterCallbacks;
 
     @NotNull
     protected final EventLoop eventLoop;
@@ -681,6 +684,16 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
         if (!active.add(callbackKey))
             throw new IllegalStateException("A Queue context listener callback is already active for " +
                     callbackKey + " on thread " + Thread.currentThread().getName());
+        synchronized (callbackCloseLock) {
+            if (closingAfterCallbacks || isClosing()) {
+                active.remove(callbackKey);
+                if (active.isEmpty())
+                    ACTIVE_CONTEXT_LISTENER_CALLBACKS.remove();
+                throw new ClosedIllegalStateException(getClass().getName() + " closed for "
+                        + Thread.currentThread().getName());
+            }
+            activeInstanceCallbacks++;
+        }
         ACTIVE_CALLBACK_DEPTH.incrementAndGet();
     }
 
@@ -690,6 +703,12 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
             ACTIVE_CALLBACK_DEPTH.decrementAndGet();
             if (active.isEmpty())
                 ACTIVE_CONTEXT_LISTENER_CALLBACKS.remove();
+            synchronized (callbackCloseLock) {
+                if (--activeInstanceCallbacks <= 0) {
+                    activeInstanceCallbacks = 0;
+                    callbackCloseLock.notifyAll();
+                }
+            }
         }
     }
 
@@ -1064,7 +1083,23 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                 && ACTIVE_CONTEXT_LISTENER_CALLBACKS.get().contains(callbackKey))
             throw new IllegalStateException(
                     "Cannot close a Queue from a context listener callback; return from the callback first");
-        super.assertCloseable();
+        boolean interrupted = false;
+        synchronized (callbackCloseLock) {
+            try {
+                while (activeInstanceCallbacks > 0) {
+                    try {
+                        callbackCloseLock.wait();
+                    } catch (InterruptedException e) {
+                        interrupted = true;
+                    }
+                }
+                super.assertCloseable();
+                closingAfterCallbacks = true;
+            } finally {
+                if (interrupted)
+                    Thread.currentThread().interrupt();
+            }
+        }
     }
 
     @Override
