@@ -75,6 +75,8 @@ class StoreAppender extends AbstractCloseable
     private Pretoucher pretoucher = null;
     private MicroToucher microtoucher = null;
     private Wire bufferWire = null;
+    @Nullable
+    private StoreTailer existingIndexReader = null;
     private int count = 0;
 
     /**
@@ -249,6 +251,11 @@ class StoreAppender extends AbstractCloseable
 
         if (pretoucher != null)
             pretoucher.close();
+
+        if (existingIndexReader != null) {
+            existingIndexReader.close();
+            existingIndexReader = null;
+        }
 
         if (store != null) {
             storePool.closeStore(store);
@@ -843,44 +850,79 @@ class StoreAppender extends AbstractCloseable
      *
      * @param index Index to append at
      * @param bytes The excerpt bytes
-     * @throws IndexOutOfBoundsException when the index specified is not after the end of the queue
+     * @throws IllegalIndexException if the index skips the next entry in the cycle
      */
     protected void writeBytesInternal(final long index, @NotNull final BytesStore<?, ?> bytes) {
         checkAppendLock(true);
 
         final int cycle = queue.rollCycle().toCycle(index);
+        // Use a tailer to check an earlier cycle so the appender stays on the current one.
+        if (cycle < this.cycle && handleExistingIndex(index, bytes))
+            return;
 
         if (wire == null)
             setWireIfNull(cycle);
 
-        /// if the header number has changed then we will have roll
         if (this.cycle != cycle)
             rollCycleTo(cycle, this.cycle > cycle);
 
-        // in case our cached headerNumber is incorrect.
+        // Another appender may have published this index since our last write.
         resetPosition();
-
-        long headerNumber = wire.headerNumber();
-
-        boolean isNextIndex = index == headerNumber + 1;
-        if (!isNextIndex) {
-            if (index > headerNumber + 1)
-                throw new IllegalIndexException(index, headerNumber);
-
-            // this can happen when using queue replication when we are back filling from a number of sinks at them same time
-            // its normal behaviour in the is use case so should not be a WARN
-            if (Jvm.isDebugEnabled(getClass()))
-                Jvm.debug().on(getClass(), "Trying to overwrite index " + Long.toHexString(index) + " which is before the end of the queue");
+        final long last = wire.headerNumber();
+        if (index > last + 1)
+            throw new IllegalIndexException(index, last);
+        if (index <= last) {
+            if (!handleExistingIndex(index, bytes))
+                Jvm.warn().on(getClass(), "Ignoring write to unverifiable index=0x" + Long.toHexString(index)
+                        + " in queue=" + queue.fileAbsolutePath());
             return;
         }
 
         writeBytesInternal(bytes, false);
-        //assert !QueueSystemProperties.CHECK_INDEX || checkWritePositionHeaderNumber();
+        if (wire.headerNumber() != index)
+            throw new IllegalStateException("index: " + index + ", header: " + wire.headerNumber());
+    }
 
-        headerNumber = wire.headerNumber();
-        boolean isIndex = index == headerNumber;
-        if (!isIndex) {
-            throw new IllegalStateException("index: " + index + ", header: " + headerNumber);
+    @Override
+    public void singleThreadedCheckDisabled(boolean singleThreadedCheckDisabled) {
+        super.singleThreadedCheckDisabled(singleThreadedCheckDisabled);
+        if (existingIndexReader != null)
+            existingIndexReader.singleThreadedCheckDisabled(singleThreadedCheckDisabled);
+    }
+
+    @Override
+    public void singleThreadedCheckReset() {
+        super.singleThreadedCheckReset();
+        if (existingIndexReader != null)
+            existingIndexReader.singleThreadedCheckReset();
+    }
+
+    // A missing record in an earlier cycle still needs the normal gap and EOF checks.
+    private boolean handleExistingIndex(long index, BytesStore<?, ?> supplied) {
+        if (existingIndexReader == null) {
+            existingIndexReader = (StoreTailer) queue.createTailer();
+            if (singleThreadedCheckDisabled())
+                existingIndexReader.singleThreadedCheckDisabled(true);
+        }
+        try {
+            if (!existingIndexReader.moveToIndex(index))
+                return false;
+            try (DocumentContext dc = existingIndexReader.readingDocument()) {
+                if (!dc.isPresent() || dc.index() != index)
+                    return false;
+                // Several sinks can backfill the same index, so identical retries are routine.
+                final Bytes<?> stored = dc.wire().bytes();
+                final long length = stored.readRemaining();
+                final long suppliedLength = supplied.readRemaining();
+                if (length != suppliedLength || !stored.equalBytes(supplied, length))
+                    Jvm.warn().on(getClass(), "Ignoring conflicting write to queue=" + queue.fileAbsolutePath()
+                            + ", index=0x" + Long.toHexString(index) + ", existing length=" + length
+                            + ", supplied length=" + suppliedLength
+                            + (length == suppliedLength ? " (same length, different bytes)" : " (length mismatch)"));
+                return true;
+            }
+        } finally {
+            existingIndexReader.releaseCurrentStore();
         }
     }
 

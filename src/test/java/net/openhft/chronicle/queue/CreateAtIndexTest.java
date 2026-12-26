@@ -52,26 +52,13 @@ public class CreateAtIndexTest extends QueueTestCommon {
             assertEquals(cleanDump(before), cleanDump(after));
         }
 
-/*
-        TODO FIX
-        if (Jvm.isAssertEnabled()) {
-            try (ChronicleQueue queue = single(tmp)
-                    .testBlockSize()
-                    .build()) {
-                InternalAppender appender = (InternalAppender) queue.acquireAppender();
-
-                String before = queue.dump();
-                try {
-                    appender.writeBytes(0x421d00000000L, Bytes.from("hellooooo world"));
-                    fail();
-                } catch (IllegalStateException e) {
-                    // expected
-                }
-                String after = queue.dump();
-                assertEquals(before, after);
-            }
+        try (ChronicleQueue queue = single(tmp).testBlockSize().build();
+             InternalAppender appender = (InternalAppender) queue.createAppender()) {
+            String before = queue.dump();
+            expectException("index=0x421d00000000, existing length=11, supplied length=15");
+            appender.writeBytes(0x421d00000000L, Bytes.from("hellooooo world"));
+            assertEquals(cleanDump(before), cleanDump(queue.dump()));
         }
-        */
 
         // try too far
         try (ChronicleQueue queue = single(tmp)
