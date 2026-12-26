@@ -25,6 +25,7 @@ import net.openhft.chronicle.queue.*;
 import net.openhft.chronicle.queue.impl.*;
 import net.openhft.chronicle.queue.impl.single.namedtailer.IndexUpdater;
 import net.openhft.chronicle.queue.impl.single.namedtailer.IndexUpdaterFactory;
+import net.openhft.chronicle.queue.impl.table.ReadonlyTableStore;
 import net.openhft.chronicle.queue.impl.table.SingleTableStore;
 import net.openhft.chronicle.queue.internal.AnalyticsHolder;
 import net.openhft.chronicle.threads.DiskSpaceMonitor;
@@ -192,7 +193,7 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
             readOnly = builder.readOnly();
             appenderListener = builder.appenderListener();
 
-            if (metaStore.readOnly()) {
+            if (metaStore instanceof ReadonlyTableStore) {
                 this.directoryListing = new FileSystemDirectoryListing(path, fileNameToCycleFunction(), time);
             } else {
                 this.directoryListing = readOnly
@@ -1296,6 +1297,20 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     }
 
     /**
+     * Parses the numeric cycle represented by a roll filename using this Queue's persisted roll
+     * geometry. Callers must not infer cycle order from lexical filename order.
+     *
+     * @param file a {@code .cq4} roll file
+     * @return the numeric cycle encoded by the filename
+     */
+    public int cycleForFile(@NotNull File file) {
+        final String name = file.getName();
+        if (!name.endsWith(SUFFIX))
+            throw new IllegalArgumentException("Not a Queue roll file: " + file);
+        return fileNameToCycleFunction().applyAsInt(name);
+    }
+
+    /**
      * Removes the specified {@link StoreTailer} from the close listeners.
      *
      * @param storeTailer the StoreTailer to remove
@@ -1313,6 +1328,144 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
      */
     public TableStore<SCQMeta> metaStore() {
         return metaStore;
+    }
+
+    /**
+     * Returns a detached, name-ordered snapshot of committed named-tailer indexes collected in a
+     * single locked metadata scan (exclusive for writable stores, shared for read-only stores).
+     * Replicated lock/version bookkeeping is excluded; distinguishable legacy ids with metadata-shaped
+     * suffixes are retained with a warning. Zero means never read or parked.
+     *
+     * @return a detached map of named-tailer id to committed index (empty if none)
+     * @throws UnsupportedOperationException if the metadata store does not support locked key scans
+     */
+    public NavigableMap<String, Long> namedTailerIndexes() {
+        if (!metaStore.readOnly())
+            return metaStore.doWithExclusiveLock(SingleChronicleQueue::scanNamedTailerIndexes);
+        if (!(metaStore instanceof SingleTableStore))
+            return new TreeMap<>();
+        File metadataFile = new File(path, QUEUE_METADATA_FILE);
+        return SingleTableStore.doWithSharedLock(metadataFile,
+                SingleChronicleQueue::scanNamedTailerIndexes, () -> metaStore);
+    }
+
+    private static NavigableMap<String, Long> scanNamedTailerIndexes(TableStore<SCQMeta> tableStore) {
+        final NavigableMap<String, Long> metadataIndexes = new TreeMap<>();
+        tableStore.forEachKey(metadataIndexes, (acc, key, value) -> {
+            final String k = key.toString();
+            if (k.startsWith("index."))
+                acc.put(k.substring("index.".length()), value.int64());
+        });
+
+        return selectNamedTailerIndexes(metadataIndexes);
+    }
+
+    static NavigableMap<String, Long> selectNamedTailerIndexes(Map<String, Long> metadataIndexes) {
+        final NavigableMap<String, Long> result = new TreeMap<>();
+        metadataIndexes.forEach((namedTailer, index) -> {
+            if (isInternalNamedTailerMetadata(metadataIndexes, namedTailer))
+                return;
+            result.put(namedTailer, index);
+            if (hasMetadataShapedSuffix(namedTailer))
+                Jvm.warn().on(SingleChronicleQueue.class,
+                        "Named tailer id '" + namedTailer + "' uses a metadata-shaped suffix "
+                                + "'.lock' or '.version'. It remains in this snapshot for safe retention; "
+                                + "consider migrating its committed position to an unambiguous id.");
+        });
+        return result;
+    }
+
+    private static boolean isInternalNamedTailerMetadata(Map<String, Long> metadataIndexes,
+                                                          String candidate) {
+        final String suffix;
+        if (candidate.endsWith(".lock"))
+            suffix = ".lock";
+        else if (candidate.endsWith(".version"))
+            suffix = ".version";
+        else
+            return false;
+
+        final String owner = candidate.substring(0, candidate.length() - suffix.length());
+        if (!owner.startsWith(REPLICATED_NAMED_TAILER_PREFIX)
+                || !containsKeyIgnoreCase(metadataIndexes, owner))
+            return false;
+
+        // Older releases allowed a replicated tailer whose primary id collided with this record.
+        // Its own lock and version records make that legacy registration distinguishable.
+        return !containsKeyIgnoreCase(metadataIndexes, candidate + ".lock")
+                || !containsKeyIgnoreCase(metadataIndexes, candidate + ".version");
+    }
+
+    private static boolean containsKeyIgnoreCase(Map<String, Long> metadataIndexes, String candidate) {
+        for (String persistedKey : metadataIndexes.keySet()) {
+            if (persistedKey.equalsIgnoreCase(candidate))
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * Resets an existing non-replicated named tailer's committed index to {@code 0} so retention no
+     * longer pins rolls behind it. Park only while the queue is quiescent; an active owner can
+     * overwrite the reset. On restart the tailer resumes from {@code firstIndex()}, discarding
+     * any rolls deleted below that floor.
+     * <p>
+     * Replicated ids (lowercase {@link #REPLICATED_NAMED_TAILER_PREFIX}) return
+     * {@link NamedTailerParkResult#REFUSED_REPLICATED} without change; reserved suffixes or
+     * non-canonical prefix casing throw {@link IllegalArgumentException}.
+     *
+     * @param name the named-tailer id to park
+     * @return the outcome of the parking attempt
+     * @throws NullPointerException     if {@code name} is {@code null}
+     * @throws IllegalArgumentException if {@code name} has a reserved metadata suffix or a
+     *                                  non-canonical case variant of the replicated prefix
+     */
+    public NamedTailerParkResult parkNamedTailer(String name) {
+        Objects.requireNonNull(name, "name");
+        validateParkableNamedTailerId(name);
+        if (name.startsWith(REPLICATED_NAMED_TAILER_PREFIX))
+            return NamedTailerParkResult.REFUSED_REPLICATED;
+        try (final ScopedResource<Bytes<Void>> bytesTl = acquireBytesScoped()) {
+            Bytes<Void> bytes = bytesTl.get().clear().append("index.").append(name);
+            LongValue longValue = tableStoreAcquireOrGet(bytes, 0, false);
+            if (longValue == null)
+                return NamedTailerParkResult.NOT_FOUND;
+            longValue.setOrderedValue(0);
+            return NamedTailerParkResult.PARKED;
+        }
+    }
+
+    private static boolean hasMetadataShapedSuffix(String value) {
+        return endsWithIgnoreCase(value, ".lock") || endsWithIgnoreCase(value, ".version");
+    }
+
+    private static boolean endsWithIgnoreCase(String value, String suffix) {
+        return value != null
+                && value.length() >= suffix.length()
+                && value.regionMatches(true, value.length() - suffix.length(), suffix, 0, suffix.length());
+    }
+
+    private static boolean startsWithIgnoreCase(String value, String prefix) {
+        return value != null
+                && value.length() >= prefix.length()
+                && value.regionMatches(true, 0, prefix, 0, prefix.length());
+    }
+
+    private static void validateParkableNamedTailerId(String id) {
+        if (hasMetadataShapedSuffix(id))
+            throw reservedNamedTailerIdException(id);
+        if (startsWithIgnoreCase(id, REPLICATED_NAMED_TAILER_PREFIX)
+                && !id.startsWith(REPLICATED_NAMED_TAILER_PREFIX))
+            throw new IllegalArgumentException("Invalid named tailer id '" + id + "': replicated tailer ids "
+                    + "must use the canonical lowercase prefix '" + REPLICATED_NAMED_TAILER_PREFIX + "'");
+    }
+
+    private static IllegalArgumentException reservedNamedTailerIdException(String id) {
+        return new IllegalArgumentException("Invalid named tailer id '" + id + "': the suffixes "
+                + "'.lock' and '.version' are reserved in any letter case. Tailer state is kept under the metadata "
+                + "keys 'index.<id>', 'index.<id>.lock' and 'index.<id>.version', so this id "
+                + "would collide with the metadata of the tailer named '"
+                + id.substring(0, id.lastIndexOf('.')) + "'");
     }
 
     /**
@@ -1341,19 +1494,37 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
      */
     @Nullable
     protected LongValue tableStoreAcquire(CharSequence key, long defaultValue) {
+        return tableStoreAcquireOrGet(key, defaultValue, true);
+    }
+
+    /**
+     * Acquires or reads a {@link LongValue} from the queue metadata table.
+     *
+     * @param key            the table-store key
+     * @param defaultValue   the default value to use when creating a missing key
+     * @param createIfAbsent whether a missing key should be created
+     * @return the existing or newly-created {@link LongValue}, or {@code null} when the key is missing
+     * and {@code createIfAbsent} is {@code false}
+     */
+    protected LongValue tableStoreAcquireOrGet(CharSequence key, long defaultValue, boolean createIfAbsent) {
         try (final ScopedResource<Bytes<Void>> bytesTl = acquireBytesScoped()) {
             BytesStore<?, ?> keyBytes = asBytes(key, bytesTl.get());
             LongValue longValue = metaStoreMap.get(keyBytes);
-            if (longValue == null) {
+            if (longValue == null || longValue.isClosed()) {
                 synchronized (metaStoreMap) {
                     if (metaStoreMapClosed)
                         throw new ClosedIllegalStateException("Queue is closing: " + path);
                     longValue = metaStoreMap.get(keyBytes);
-                    if (longValue == null) {
-                        longValue = metaStore.acquireValueFor(key, defaultValue);
-                        int length = key.length();
+                    if (longValue == null || longValue.isClosed()) {
+                        longValue = createIfAbsent
+                                ? metaStore.acquireValueFor(key, defaultValue)
+                                : metaStore.getValueFor(key);
+                        if (longValue == null) {
+                            return null;
+                        }
+                        int length = Math.toIntExact(keyBytes.readRemaining());
                         HeapBytesStore<byte[]> key2 = HeapBytesStore.wrap(new byte[length]);
-                        key2.write(0, keyBytes, 0, length);
+                        key2.write(0, keyBytes, keyBytes.readPosition(), length);
                         metaStoreMap.put(key2, longValue);
                         return longValue;
                     }
@@ -1366,7 +1537,7 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     LongValue tableStoreAcquireWithExclusiveLock(CharSequence key, long defaultValue) {
         try (ScopedResource<Bytes<Void>> bytes = acquireBytesScoped()) {
             LongValue value = metaStoreMap.get(asBytes(key, bytes.get()));
-            if (value != null)
+            if (value != null && !value.isClosed())
                 return value;
         }
 
@@ -1377,8 +1548,9 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     }
 
     /**
-     * Gets the value for the given key from the table store. If the key does not exist,
-     * returns Long.MIN_VALUE.
+     * Gets the value for the given key from the table store, creating the key with
+     * {@link Long#MIN_VALUE} when it is absent. This preserves the historical get-or-create
+     * behaviour used by external callers.
      *
      * @param key the key for the entry in the table store
      * @return the value associated with the key, or Long.MIN_VALUE if not found
