@@ -16,7 +16,8 @@ import org.jetbrains.annotations.NotNull;
  * <p>
  * This class provides a factory-based mechanism to support both enterprise and non-enterprise pretoucher functionality.
  * If enterprise features are available, it attempts to load the enterprise implementation, otherwise, it falls back
- * to a basic implementation.
+ * to a basic implementation whose {@link #createPretoucher(ChronicleQueue)} throws
+ * {@link UnsupportedOperationException}.
  */
 public final class PretouchUtil {
     private static final PretoucherFactory INSTANCE;
@@ -49,6 +50,7 @@ public final class PretouchUtil {
      *
      * @param queue The {@link ChronicleQueue} instance
      * @return A new {@link Pretoucher} for the specified queue
+     * @throws UnsupportedOperationException if Chronicle Queue Enterprise is not available
      */
     public static Pretoucher createPretoucher(@NotNull final ChronicleQueue queue) {
         return INSTANCE.createPretoucher((SingleChronicleQueue) queue);
@@ -74,14 +76,15 @@ public final class PretouchUtil {
         }
 
         /**
-         * Creates a basic {@link Pretoucher} for the specified {@link SingleChronicleQueue}.
+         * Pretouching requires Chronicle Queue Enterprise.
          *
          * @param queue The {@link SingleChronicleQueue} instance
-         * @return A basic {@link Pretoucher} instance
+         * @throws UnsupportedOperationException always
          */
         @Override
         public Pretoucher createPretoucher(@NotNull final SingleChronicleQueue queue) {
-            return queue.createPretoucher();
+            throw new UnsupportedOperationException(
+                    "Pretoucher requires Chronicle Queue Enterprise, which is not available");
         }
     }
 }
