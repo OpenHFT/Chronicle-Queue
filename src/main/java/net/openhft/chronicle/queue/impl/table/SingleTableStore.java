@@ -235,13 +235,27 @@ public class SingleTableStore<T extends Metadata> extends AbstractCloseable impl
     }
 
     private static boolean tryAcquireJvmLock(@NotNull final ReentrantLock jvmLock, final long timeoutNanos) {
+        if (jvmLock.tryLock())
+            return true;
         if (timeoutNanos <= 0L)
-            return jvmLock.tryLock();
+            return false;
+        final long deadline = System.nanoTime() + timeoutNanos;
+        boolean interrupted = false;
         try {
-            return jvmLock.tryLock(timeoutNanos, TimeUnit.NANOSECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IllegalStateException("Interrupted while waiting for table store lock", e);
+            for (; ; ) {
+                final long remaining = deadline - System.nanoTime();
+                if (remaining <= 0L)
+                    return false;
+                try {
+                    if (jvmLock.tryLock(remaining, TimeUnit.NANOSECONDS))
+                        return true;
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+        } finally {
+            if (interrupted)
+                Thread.currentThread().interrupt();
         }
     }
 
