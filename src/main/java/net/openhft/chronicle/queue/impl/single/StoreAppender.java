@@ -14,7 +14,6 @@ import net.openhft.chronicle.core.threads.InterruptedRuntimeException;
 import net.openhft.chronicle.core.values.LongValue;
 import net.openhft.chronicle.queue.ChronicleQueue;
 import net.openhft.chronicle.queue.ExcerptAppender;
-import net.openhft.chronicle.queue.ExcerptTailer;
 import net.openhft.chronicle.queue.QueueSystemProperties;
 import net.openhft.chronicle.queue.impl.ExcerptContext;
 import net.openhft.chronicle.queue.impl.WireStorePool;
@@ -76,6 +75,8 @@ class StoreAppender extends AbstractCloseable
     private Pretoucher pretoucher = null;
     private MicroToucher microtoucher = null;
     private Wire bufferWire = null;
+    @Nullable
+    private StoreTailer existingIndexReader = null;
     private int count = 0;
 
     /**
@@ -250,6 +251,11 @@ class StoreAppender extends AbstractCloseable
 
         if (pretoucher != null)
             pretoucher.close();
+
+        if (existingIndexReader != null) {
+            existingIndexReader.close();
+            existingIndexReader = null;
+        }
 
         if (store != null) {
             storePool.closeStore(store);
@@ -877,12 +883,31 @@ class StoreAppender extends AbstractCloseable
             throw new IllegalStateException("index: " + index + ", header: " + wire.headerNumber());
     }
 
+    @Override
+    public void singleThreadedCheckDisabled(boolean singleThreadedCheckDisabled) {
+        super.singleThreadedCheckDisabled(singleThreadedCheckDisabled);
+        if (existingIndexReader != null)
+            existingIndexReader.singleThreadedCheckDisabled(singleThreadedCheckDisabled);
+    }
+
+    @Override
+    public void singleThreadedCheckReset() {
+        super.singleThreadedCheckReset();
+        if (existingIndexReader != null)
+            existingIndexReader.singleThreadedCheckReset();
+    }
+
     // A missing record in an earlier cycle still needs the normal gap and EOF checks.
     private boolean handleExistingIndex(long index, BytesStore<?, ?> supplied) {
-        try (ExcerptTailer reader = queue.createTailer()) {
-            if (!reader.moveToIndex(index))
+        if (existingIndexReader == null) {
+            existingIndexReader = (StoreTailer) queue.createTailer();
+            if (singleThreadedCheckDisabled())
+                existingIndexReader.singleThreadedCheckDisabled(true);
+        }
+        try {
+            if (!existingIndexReader.moveToIndex(index))
                 return false;
-            try (DocumentContext dc = reader.readingDocument()) {
+            try (DocumentContext dc = existingIndexReader.readingDocument()) {
                 if (!dc.isPresent() || dc.index() != index)
                     return false;
                 // Several sinks can backfill the same index, so identical retries are routine.
@@ -896,6 +921,8 @@ class StoreAppender extends AbstractCloseable
                             + (length == suppliedLength ? " (same length, different bytes)" : " (length mismatch)"));
                 return true;
             }
+        } finally {
+            existingIndexReader.releaseCurrentStore();
         }
     }
 
