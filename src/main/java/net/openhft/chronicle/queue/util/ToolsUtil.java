@@ -11,7 +11,30 @@ import net.openhft.chronicle.core.Jvm;
  */
 public final class ToolsUtil {
 
+    private static boolean warmupAttempted;
+
     private ToolsUtil() {
+    }
+
+    /**
+     * Exercises Queue's indexing code once per defining classloader, on the first caller's thread.
+     * Concurrent callers wait for completion. Other methods on this class do not trigger the warm-up.
+     * <p>A private queue under {@code java.io.tmpdir} uses 4 MiB blocks and 64,000 verified excerpts,
+     * then closes and deletes its files. Configure a suitable writable scratch directory before calling.
+     * No application queue is accessed. The finite work does not impose a filesystem time limit.
+     * <p>This encourages compilation of shared code; it does not guarantee a compilation tier or
+     * zero allocation. Application threads and stores still need their own warm-up, including after
+     * garbage collection or rolling. No explicit GC or global logging changes are performed.
+     * <p>This experimental operation drains JVM-wide deferred resource releases on the calling thread.
+     * An ordinary setup or cleanup failure produces one warning. Later calls return without retrying.
+     */
+    public static synchronized void warmup() {
+        if (warmupAttempted)
+            return;
+        warmupAttempted = true;
+        RuntimeException failure = IndexWarmup.run();
+        if (failure != null)
+            Jvm.warn().on(ToolsUtil.class, "Queue indexing warm-up failed", failure);
     }
 
     /**
