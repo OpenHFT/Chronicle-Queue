@@ -162,7 +162,7 @@ public class NamedTailerInspectionTest extends QueueTestCommon {
         raw.put(owner + ".lock.version", 5L);
         raw.put(owner + ".lock.lock", Long.MIN_VALUE);
         expectException("uses a metadata-shaped suffix");
-        NavigableMap<String, Long> selected = SingleChronicleQueue.selectNamedTailerIndexes(raw);
+        NavigableMap<String, Long> selected = NamedTailerMetadata.selectNamedTailerIndexes(raw);
         assertEquals(4, selected.size());
         assertEquals(Long.valueOf(7), selected.get("consumer"));
         assertEquals(Long.valueOf(9), selected.get("Consumer"));

@@ -334,14 +334,9 @@ public class SingleTableStore<T extends Metadata> extends AbstractCloseable impl
 
         } finally {
             try {
-                if (restoreState) {
-                    mappedBytes.readPosition(0);
-                    if (mappedBytes.writePosition() != previousWritePosition)
-                        mappedBytes.writePosition(previousWritePosition);
-                    mappedBytes.writeLimit(previousWriteLimit);
-                    mappedBytes.readLimit(previousReadLimit);
-                    mappedBytes.readPosition(previousReadPosition);
-                }
+                if (restoreState)
+                    restoreCursorState(previousReadPosition, previousReadLimit,
+                            previousWritePosition, previousWriteLimit);
             } finally {
                 mappedBytes.release(this);
             }
@@ -389,18 +384,22 @@ public class SingleTableStore<T extends Metadata> extends AbstractCloseable impl
 
         } finally {
             try {
-                mappedBytes.readPosition(0);
-                // Resetting an unchanged cursor at a mapping boundary can map/grow
-                // the next chunk while our caller still holds the structural lock.
-                if (mappedBytes.writePosition() != writePosition)
-                    mappedBytes.writePosition(writePosition);
-                mappedBytes.writeLimit(writeLimit);
-                mappedBytes.readLimit(readLimit);
-                mappedBytes.readPosition(readPosition);
+                restoreCursorState(readPosition, readLimit, writePosition, writeLimit);
             } finally {
                 mappedBytes.release(this);
             }
         }
+    }
+
+    private void restoreCursorState(long readPosition, long readLimit, long writePosition, long writeLimit) {
+        mappedBytes.readPosition(0);
+        // Resetting an unchanged cursor at a mapping boundary can map/grow
+        // the next chunk while our caller still holds the structural lock.
+        if (mappedBytes.writePosition() != writePosition)
+            mappedBytes.writePosition(writePosition);
+        mappedBytes.writeLimit(writeLimit);
+        mappedBytes.readLimit(readLimit);
+        mappedBytes.readPosition(readPosition);
     }
 
     @Override
