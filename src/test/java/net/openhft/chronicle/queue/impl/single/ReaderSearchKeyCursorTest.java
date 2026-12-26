@@ -3,187 +3,170 @@
  */
 package net.openhft.chronicle.queue.impl.single;
 
-import static net.openhft.chronicle.queue.rollcycles.TestRollCycles.TEST_SECONDLY;
-
-import static org.junit.Assert.*;
-
 import net.openhft.chronicle.bytes.Bytes;
 import net.openhft.chronicle.core.time.SetTimeProvider;
-import net.openhft.chronicle.queue.*;
+import net.openhft.chronicle.queue.ExcerptAppender;
+import net.openhft.chronicle.queue.ExcerptTailer;
+import net.openhft.chronicle.queue.QueueTestCommon;
 import net.openhft.chronicle.queue.reader.ChronicleReader;
+import net.openhft.chronicle.queue.reader.Reader;
 import net.openhft.chronicle.queue.reader.comparator.BinarySearchComparator;
-import net.openhft.chronicle.wire.*;
-
+import net.openhft.chronicle.wire.BinaryWire;
+import net.openhft.chronicle.wire.Wire;
+import org.junit.After;
 import org.junit.Test;
 
-import java.lang.reflect.*;
+import java.io.File;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+import static net.openhft.chronicle.queue.rollcycles.TestRollCycles.TEST_SECONDLY;
+import static org.junit.Assert.*;
 
 public class ReaderSearchKeyCursorTest extends QueueTestCommon {
 
-    private static class Comparing implements BinarySearchComparator {
-        final Wire key;
+    private static Wire activeKey;
+    private static RuntimeException failureToThrow;
+    private static boolean throwOnScan;
+    private static int compareCalls;
 
-        Comparing(Wire key) {
-            this.key = key;
+    @After
+    public void clearComparatorState() {
+        activeKey = null;
+        failureToThrow = null;
+        throwOnScan = false;
+        compareCalls = 0;
+    }
+
+    public static final class ConsumingKeyComparator implements BinarySearchComparator {
+        @Override
+        public void accept(Reader reader) {
+            // The test supplies its search key before invoking ChronicleReader.execute().
         }
 
-        public void accept(net.openhft.chronicle.queue.reader.Reader reader) {
-            // This comparator already owns its search key and needs no reader configuration.
-        }
-
+        @Override
         public Wire wireKey() {
-            return key;
+            return activeKey;
         }
 
+        @Override
         public int compare(Wire entry, Wire key) {
-            int value = entry.read("key").int32();
-            return Integer.compare(value, key.read("key").int32());
+            compareCalls++;
+            int result = Integer.compare(entry.read("key").int32(), key.read("key").int32());
+            // Fail on a scan call after BinarySearch.search() has returned the adjacent entry.
+            if (failureToThrow != null && (!throwOnScan || compareCalls > 2))
+                throw failureToThrow;
+            return result;
         }
     }
 
-    private void duplicates(boolean backwards, boolean checkKeyPosition) throws Exception {
+    @Test
+    public void duplicateSearchStartsAtFirstMatchInBothDirections() {
+        assertReaderSelection(new int[]{1, 4, 4, 4, 7}, false, Arrays.asList("id: 1", "id: 2", "id: 3", "id: 4"));
+        assertReaderSelection(new int[]{1, 4, 4, 4, 7}, true, Arrays.asList("id: 3", "id: 2", "id: 1", "id: 0"));
+    }
+
+    @Test
+    public void followingEntryScanStartsAtAdjacentMatchInBothDirections() {
+        assertReaderSelection(new int[]{1, 3, 5}, false, Arrays.asList("id: 2"));
+        assertReaderSelection(new int[]{1, 3, 5}, true, Arrays.asList("id: 1", "id: 0"));
+    }
+
+    @Test
+    public void failedComparisonRestoresKeyCursor() {
         Bytes<?> bytes = Bytes.allocateElasticOnHeap();
-        Wire key = new BinaryWire(bytes);
-        key.write("key").int32(4);
-        try (SingleChronicleQueue queue =
-                        SingleChronicleQueueBuilder.binary(getTmpDir())
-                                .testBlockSize()
-                                .rollCycle(TEST_SECONDLY)
-                                .build();
-                ExcerptAppender appender = queue.createAppender();
-                ExcerptTailer tailer = queue.createTailer()) {
-            long[] indexes = new long[3];
-            for (int i = 0; i < 3; i++) {
-                appender.writeDocument(w -> w.write("key").int32(4));
-                indexes[i] = appender.lastIndexAppended();
-            }
-            ChronicleReader reader = new ChronicleReader();
-            Field comparator = ChronicleReader.class.getDeclaredField("binarySearch");
-            comparator.setAccessible(true);
-            comparator.set(reader, new Comparing(key));
-            Field direction = ChronicleReader.class.getDeclaredField("tailerDirection");
-            direction.setAccessible(true);
-            direction.set(reader, backwards ? TailerDirection.BACKWARD : TailerDirection.FORWARD);
-            Method scan =
-                    ChronicleReader.class.getDeclaredMethod(
-                            "scanToFirstMatchingEntry",
-                            ExcerptTailer.class,
-                            Wire.class,
-                            long.class);
-            scan.setAccessible(true);
+        try {
+            File dir = writeEntries(new int[]{1, 3, 5});
+            activeKey = new BinaryWire(bytes);
+            activeKey.write("key").int32(4);
             long position = bytes.readPosition();
-            scan.invoke(reader, tailer, key, indexes[1]);
-            if (checkKeyPosition) assertEquals(position, bytes.readPosition());
-            else assertEquals(indexes[backwards ? 2 : 0], tailer.index());
+            failureToThrow = new IllegalStateException("comparison failed");
+            throwOnScan = true;
+
+            ChronicleReader reader = new ChronicleReader()
+                    .withBasePath(dir.toPath())
+                    .withBinarySearch(ConsumingKeyComparator.class.getName())
+                    .withMessageSink(ignored -> { });
+            assertSame(failureToThrow, assertThrows(IllegalStateException.class, reader::execute));
+            assertEquals(position, bytes.readPosition());
         } finally {
             bytes.releaseLast();
         }
     }
 
     @Test
-    public void duplicateSearchFindsFirstForwardMatch() throws Exception {
-        duplicates(false, false);
-    }
-
-    @Test
-    public void duplicateSearchFindsFirstBackwardMatch() throws Exception {
-        duplicates(true, false);
-    }
-
-    @Test
-    public void duplicateSearchPreservesKeyCursor() throws Exception {
-        duplicates(false, true);
-    }
-
-    @Test
-    public void crossCycleSearchRestoresConsumingComparatorKey() throws Exception {
+    public void crossCycleSearchRestoresConsumingComparatorKey() {
         Bytes<?> bytes = Bytes.allocateElasticOnHeap();
         Wire key = new BinaryWire(bytes);
         key.write("key").int32(2);
         SetTimeProvider time = new SetTimeProvider();
-        time.currentTimeMillis(100000);
-        try (SingleChronicleQueue queue =
-                        SingleChronicleQueueBuilder.binary(getTmpDir())
-                                .testBlockSize()
-                                .rollCycle(TEST_SECONDLY)
-                                .timeProvider(time)
-                                .build();
-                ExcerptAppender appender = queue.createAppender();
-                ExcerptTailer tailer = queue.createTailer()) {
+        time.currentTimeMillis(100_000);
+        try (SingleChronicleQueue queue = SingleChronicleQueueBuilder.binary(getTmpDir())
+                .testBlockSize().rollCycle(TEST_SECONDLY).timeProvider(time).build();
+             ExcerptAppender appender = queue.createAppender();
+             ExcerptTailer tailer = queue.createTailer()) {
             appender.writeDocument(w -> w.write("key").int32(1));
-            time.advanceMillis(2000);
+            time.advanceMillis(2_000);
             appender.writeDocument(w -> w.write("key").int32(2));
             long expected = appender.lastIndexAppended();
             long position = bytes.readPosition();
-            assertEquals(expected, BinarySearch.search(tailer, key, new Comparing(key)));
+            assertEquals(expected, BinarySearch.search(tailer, key, new ConsumingKeyComparator()));
             assertEquals(position, bytes.readPosition());
         } finally {
             bytes.releaseLast();
         }
     }
 
-    @Test
-    public void followingEntryScanRestoresKeyForForwardComparisons() throws Exception {
-        following(false, false);
-    }
-
-    @Test
-    public void followingEntryScanRestoresKeyForBackwardComparisons() throws Exception {
-        following(true, false);
-    }
-
-    @Test
-    public void failedComparisonRestoresKey() throws Exception {
-        following(false, true);
-    }
-
-    private void following(boolean backwards, boolean fail) throws Exception {
+    private void assertReaderSelection(int[] keys, boolean backwards, List<String> expectedIds) {
         Bytes<?> bytes = Bytes.allocateElasticOnHeap();
-        Wire key = new BinaryWire(bytes);
-        key.write("key").int32(4);
-        IllegalStateException failure = new IllegalStateException("comparison failed");
-        Comparing comparing = new Comparing(key) {
-            @Override
-            public int compare(Wire entry, Wire searchKey) {
-                int result = super.compare(entry, searchKey);
-                if (fail)
-                    throw failure;
-                return result;
-            }
-        };
-        try (SingleChronicleQueue queue = SingleChronicleQueueBuilder.binary(getTmpDir())
-                .testBlockSize().rollCycle(TEST_SECONDLY).build();
-             ExcerptAppender appender = queue.createAppender();
-             ExcerptTailer tailer = queue.createTailer()) {
-            long[] indexes = new long[3];
-            for (int i = 0; i < 3; i++) {
-                int value = 1 + i * 2;
-                appender.writeDocument(w -> w.write("key").int32(value));
-                indexes[i] = appender.lastIndexAppended();
-            }
-            ChronicleReader reader = new ChronicleReader();
-            Field comparator = ChronicleReader.class.getDeclaredField("binarySearch");
-            comparator.setAccessible(true);
-            comparator.set(reader, comparing);
-            Field direction = ChronicleReader.class.getDeclaredField("tailerDirection");
-            direction.setAccessible(true);
-            direction.set(reader, backwards ? TailerDirection.BACKWARD : TailerDirection.FORWARD);
-            Method scan = ChronicleReader.class.getDeclaredMethod("scanToFirstEntryFollowingMatch",
-                    ExcerptTailer.class, Wire.class, long.class);
-            scan.setAccessible(true);
+        try {
+            File dir = writeEntries(keys);
+            activeKey = new BinaryWire(bytes);
+            activeKey.write("key").int32(4);
             long position = bytes.readPosition();
-            long start = indexes[backwards ? 2 : 0];
-            if (fail) {
-                InvocationTargetException thrown = assertThrows(InvocationTargetException.class,
-                        () -> scan.invoke(reader, tailer, key, start));
-                assertSame(failure, thrown.getCause());
-            } else {
-                scan.invoke(reader, tailer, key, start);
-                assertEquals(indexes[backwards ? 1 : 2], tailer.index());
-            }
+            compareCalls = 0;
+
+            List<String> output = new ArrayList<>();
+            ChronicleReader reader = new ChronicleReader()
+                    .withBasePath(dir.toPath())
+                    .withBinarySearch(ConsumingKeyComparator.class.getName())
+                    .withMessageSink(output::add);
+            if (backwards)
+                reader.inReverseOrder();
+            reader.execute();
+
             assertEquals(position, bytes.readPosition());
+            List<String> actualIds = new ArrayList<>();
+            for (String line : output) {
+                for (String expectedId : expectedIds) {
+                    if (line.contains(expectedId))
+                        actualIds.add(expectedId);
+                }
+                // Detect unexpected entries emitted before/after the expected range.
+                if (line.contains("id: ") && expectedIds.stream().noneMatch(line::contains))
+                    fail("Unexpected entry in reader output: " + line);
+            }
+            assertEquals(expectedIds, actualIds);
         } finally {
             bytes.releaseLast();
         }
+    }
+
+    private File writeEntries(int[] keys) {
+        File dir = getTmpDir();
+        try (SingleChronicleQueue queue = SingleChronicleQueueBuilder.binary(dir)
+                .testBlockSize().rollCycle(TEST_SECONDLY).build();
+             ExcerptAppender appender = queue.createAppender()) {
+            for (int i = 0; i < keys.length; i++) {
+                int key = keys[i];
+                int id = i;
+                appender.writeDocument(w -> {
+                    w.write("key").int32(key);
+                    w.write("id").int32(id);
+                });
+            }
+        }
+        return dir;
     }
 }
