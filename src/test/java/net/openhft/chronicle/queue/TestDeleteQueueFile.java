@@ -13,6 +13,7 @@ import net.openhft.chronicle.queue.impl.StoreFileListener;
 import net.openhft.chronicle.queue.impl.single.SingleChronicleQueue;
 import net.openhft.chronicle.queue.impl.single.SingleChronicleQueueBuilder;
 import net.openhft.chronicle.wire.DocumentContext;
+import net.openhft.chronicle.queue.TailerState;
 import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.rules.Timeout;
@@ -101,7 +102,6 @@ public class TestDeleteQueueFile extends QueueTestCommon {
         }
     }
 
-    @Ignore("https://github.com/OpenHFT/Chronicle-Queue/issues/1151")
     @Test
     public void tailerToStartFromStartWorksInFaceOfDeletedStoreFile() throws IOException {
         assumeFalse(OS.isWindows());
@@ -175,6 +175,29 @@ public class TestDeleteQueueFile extends QueueTestCommon {
 
             // should be at correct index
             assertEquals(toHexString(secondCycle.lastIndex + 1), toHexString(tailer.toEnd().index()));
+        }
+    }
+
+    @Test
+    public void openTailerResetsWhenAllRollFilesAreDeleted() throws IOException {
+        assumeFalse(OS.isWindows());
+        // Exercises both !queueHasRollFiles() branches on develop. Once #1739 lands, writable
+        // refreshDirectoryListing() throws before reaching these branches when the highest roll vanishes.
+        try (QueueWithCycleDetails details = createQueueWithNRollCycles(2, null);
+             ExcerptTailer startTailer = details.queue.createTailer();
+             ExcerptTailer endTailer = details.queue.createTailer()) {
+            assertEquals(toHexString(details.rollCycles.get(0).firstIndex), toHexString(startTailer.toStart().index()));
+            assertEquals(toHexString(details.rollCycles.get(1).lastIndex + 1), toHexString(endTailer.toEnd().index()));
+            for (RollCycleDetails cycle : details.rollCycles)
+                Files.delete(Paths.get(cycle.filename));
+
+            assertEquals(0L, startTailer.toStart().index());
+            assertEquals(Integer.MIN_VALUE, startTailer.cycle());
+            assertEquals(TailerState.UNINITIALISED, startTailer.state());
+
+            assertEquals(0L, endTailer.toEnd().index());
+            assertEquals(Integer.MIN_VALUE, endTailer.cycle());
+            assertEquals(TailerState.UNINITIALISED, endTailer.state());
         }
     }
 
