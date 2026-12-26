@@ -5,6 +5,7 @@ package net.openhft.chronicle.queue.impl.table;
 
 import net.openhft.chronicle.bytes.MappedBytes;
 import net.openhft.chronicle.bytes.MappedFile;
+import net.openhft.chronicle.bytes.domestic.ReentrantFileLock;
 import net.openhft.chronicle.core.Jvm;
 import net.openhft.chronicle.core.StackTrace;
 import net.openhft.chronicle.core.annotation.UsedViaReflection;
@@ -20,6 +21,7 @@ import net.openhft.chronicle.wire.*;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import java.io.Closeable;
 import java.io.EOFException;
 import java.io.File;
 import java.io.IOException;
@@ -29,7 +31,10 @@ import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.StandardOpenOption;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -42,15 +47,15 @@ import java.util.function.Supplier;
  */
 public class SingleTableStore<T extends Metadata> extends AbstractCloseable implements TableStore<T> {
     public static final String SUFFIX = ".cq4t";
+    private static final String SHARED_LOCK_TYPE = "shared";
+    private static final String EXCLUSIVE_LOCK_TYPE = "exclusive";
+    // Shared readers still use the reserved byte, which overlaps both legacy writers and the reentrant whole-file lock.
     private static final int EXCLUSIVE_LOCK_SIZE = 1;
-    /**
-     * We need to be able to acquire an "exclusive" lock while fine-grained long-running locks are being held.
-     * For this reason the "exclusive" lock doesn't lock the whole file, but as long as everyone agrees
-     * on what section constitutes an "exclusive" lock this should be fine.
-     */
     private static final long EXCLUSIVE_LOCK_START = Long.MAX_VALUE - EXCLUSIVE_LOCK_SIZE;
 
     private static final long timeoutMS = Jvm.getLong("chronicle.table.store.timeoutMS", 10_000L);
+    private static final ConcurrentMap<String, RefCountedLock> PROCESS_FILE_LOCKS = new ConcurrentHashMap<>();
+    static volatile Runnable afterUnlockBeforeCloseHook;
     @NotNull
     private final WireType wireType;
     @NotNull
@@ -152,41 +157,120 @@ public class SingleTableStore<T extends Metadata> extends AbstractCloseable impl
      * @param <R>     Return type of the function.
      * @return The result of the function applied to the target.
      */
+    @SuppressWarnings("try") // Holding the acquired lock protects the callback until resource closure.
     private static <T, R> R doWithLock(@NotNull final File file,
                                        @NotNull final Function<T, ? extends R> code,
                                        @NotNull final Supplier<T> target,
                                        final boolean shared) {
-        final String type = shared ? "shared" : "exclusive";
+        // Closing a second channel can release the process's original lock on Unix. Reuse the lock held
+        // by this thread for both exclusive and nested shared calls.
+        if (ReentrantFileLock.isHeldByCurrentThread(file))
+            return code.apply(target.get());
+
+        final String type = shared ? SHARED_LOCK_TYPE : EXCLUSIVE_LOCK_TYPE;
         final StandardOpenOption readOrWrite = shared ? StandardOpenOption.READ : StandardOpenOption.WRITE;
 
+        // Retry only acquisition. Replaying a failing callback can repeat a committed update.
         final long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMS);
         final long startNanos = System.nanoTime();
-        try (final FileChannel channel = FileChannel.open(file.toPath(), readOrWrite)) {
-            for (int count = 1; ; count++) {
-                try (FileLock fileLock = tryLock(channel, shared, file, count, startNanos)) {
-                    if (fileLock != null) {
-                        return code.apply(target.get());
-                    }
-                }
-                final long remaining = timeoutNanos - (System.nanoTime() - startNanos);
-                if (remaining <= 0)
-                    break;
-                final long delay = Math.min(250L, (long) count * count);
-                Jvm.pause(Math.min(delay, TimeUnit.NANOSECONDS.toMillis(remaining)));
+        // Serialize threads within this JVM around opening and closing the FileChannel.
+        // On Unix, closing any channel on a file drops all POSIX locks held by the process on that inode.
+        final String key = canonicalLockKey(file);
+        final RefCountedLock jvmLock = acquireProcessFileLock(key);
+        boolean locked = false;
+        try {
+            if (!tryAcquireJvmLock(jvmLock.lock, timeoutNanos))
+                throw new IllegalStateException("Unable to claim exclusive " + type + " lock on file " + file);
+            locked = true;
+            try (FileChannel channel = FileChannel.open(file.toPath(), readOrWrite);
+                 Closeable afterUnlock = SingleTableStore::runAfterUnlockBeforeCloseHook;
+                 FileLock lock = awaitLock(channel, shared, file, startNanos, timeoutNanos)) {
+                return code.apply(target.get());
+            } catch (IOException e) {
+                throw new IllegalStateException("Couldn't perform operation with " + type + " file lock", e);
             }
-        } catch (IOException e) {
-            throw new IllegalStateException("Couldn't perform operation with " + type + " file lock", e);
+        } finally {
+            try {
+                if (locked)
+                    jvmLock.lock.unlock();
+            } finally {
+                releaseProcessFileLock(key, jvmLock);
+            }
         }
+    }
+
+    private static void runAfterUnlockBeforeCloseHook() {
+        Runnable hook = afterUnlockBeforeCloseHook;
+        if (hook != null)
+            hook.run();
+    }
+
+    private static String canonicalLockKey(@NotNull final File file) {
+        try {
+            return file.getCanonicalPath();
+        } catch (IOException e) {
+            return file.getAbsolutePath();
+        }
+    }
+
+    private static RefCountedLock acquireProcessFileLock(@NotNull final String key) {
+        return PROCESS_FILE_LOCKS.compute(key, (k, existing) -> {
+            RefCountedLock entry = existing != null ? existing : new RefCountedLock();
+            entry.refs++;
+            return entry;
+        });
+    }
+
+    private static void releaseProcessFileLock(@NotNull final String key, @NotNull final RefCountedLock entry) {
+        PROCESS_FILE_LOCKS.computeIfPresent(key, (k, current) -> {
+            if (current != entry)
+                return current;
+            return --current.refs == 0 ? null : current;
+        });
+    }
+
+    private static final class RefCountedLock {
+        final ReentrantLock lock = new ReentrantLock();
+        int refs;
+    }
+
+    private static boolean tryAcquireJvmLock(@NotNull final ReentrantLock jvmLock, final long timeoutNanos) {
+        if (timeoutNanos <= 0L)
+            return jvmLock.tryLock();
+        try {
+            return jvmLock.tryLock(timeoutNanos, TimeUnit.NANOSECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while waiting for table store lock", e);
+        }
+    }
+
+    private static FileLock awaitLock(FileChannel channel, boolean shared, File file,
+                                      long startNanos, long timeoutNanos) {
+        for (int count = 1; ; count++) {
+            FileLock lock = tryLock(channel, shared, file, count, startNanos);
+            if (lock != null)
+                return lock;
+            long remaining = timeoutNanos - (System.nanoTime() - startNanos);
+            if (remaining <= 0)
+                break;
+            long delay = Math.min(250L, (long) count * count);
+            Jvm.pause(Math.min(delay, TimeUnit.NANOSECONDS.toMillis(remaining)));
+        }
+        String type = shared ? SHARED_LOCK_TYPE : EXCLUSIVE_LOCK_TYPE;
         throw new IllegalStateException("Unable to claim exclusive " + type + " lock on file " + file);
     }
 
     private static FileLock tryLock(FileChannel channel, boolean shared, File file,
                                     int count, long startNanos) {
         try {
-            return channel.tryLock(EXCLUSIVE_LOCK_START, EXCLUSIVE_LOCK_SIZE, shared);
+            // Share the reentrant lock used by metadata growth while still excluding independent queues.
+            return shared
+                    ? channel.tryLock(EXCLUSIVE_LOCK_START, EXCLUSIVE_LOCK_SIZE, true)
+                    : ReentrantFileLock.tryLock(file, channel);
         } catch (IOException | OverlappingFileLockException unavailable) {
             if (count > 9 && Jvm.isDebugEnabled(SingleTableStore.class)) {
-                final String type = shared ? "shared" : "exclusive";
+                final String type = shared ? SHARED_LOCK_TYPE : EXCLUSIVE_LOCK_TYPE;
                 final long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
                 final String message = "Failed to acquire " + type + " lock on the table store file. Retrying, file="
                         + file.getAbsolutePath() + ", count=" + count + ", elapsed=" + elapsedMs + " ms";
