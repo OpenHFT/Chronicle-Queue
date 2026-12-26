@@ -740,7 +740,7 @@ class SCQIndexing extends AbstractCloseable implements Indexing, Demarshallable,
     long sequenceForPosition(@NotNull ExcerptContext ec,
                              final long position,
                              boolean inclusive) throws StreamCorruptedException {
-        return sequenceForPosition(ec.wireForIndex(), position, inclusive, true);
+        return sequenceForPosition(wireForIndex(ec), position, inclusive, true);
     }
 
     long sequenceForPositionWithoutSequenceShortcut(@NotNull Wire wire,
@@ -907,7 +907,7 @@ class SCQIndexing extends AbstractCloseable implements Indexing, Demarshallable,
             return;
         }
 
-        Wire wire = ec.wireForIndex();
+        Wire wire = wireForIndex(ec);
         Bytes<?> bytes = wire.bytes();
         if (position > bytes.capacity())
             throw new IllegalArgumentException("pos: " + position);
@@ -1005,7 +1005,7 @@ class SCQIndexing extends AbstractCloseable implements Indexing, Demarshallable,
                 if (sequence == Sequence.NOT_FOUND)
                     break;
                 try {
-                    Wire wireForIndex = ec.wireForIndex();
+                    Wire wireForIndex = wireForIndex(ec);
                     return wireForIndex == null ? sequence : linearScanByPosition(wireForIndex, Long.MAX_VALUE, sequence, address, true);
                 } catch (EOFException e) {
                     throw new UncheckedIOException(e);
@@ -1014,6 +1014,12 @@ class SCQIndexing extends AbstractCloseable implements Indexing, Demarshallable,
         }
 
         return sequenceForPosition(ec, Long.MAX_VALUE, false);
+    }
+
+    private static Wire wireForIndex(@NotNull ExcerptContext context) {
+        return context instanceof StoreAppender
+                ? ((StoreAppender) context).wireForIndexInternal()
+                : context.wireForIndex();
     }
 
     /**

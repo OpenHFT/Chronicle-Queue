@@ -82,6 +82,9 @@ class StoreAppender extends AbstractCloseable
     private Pretoucher pretoucher = null;
     private MicroToucher microtoucher = null;
     private Wire bufferWire = null;
+    @NotNull
+    private ContextListenerState contextListenerState;
+    private int lastOrdinaryContextCount = -1;
     private int count = 0;
 
     /**
@@ -101,6 +104,7 @@ class StoreAppender extends AbstractCloseable
         this.writeLock = queue.writeLock();
         this.appendLock = queue.appendLock();
         this.context = new StoreAppenderContext();
+        this.contextListenerState = queue.newContextListenerState(this, context);
         this.finalizer = Jvm.isResourceTracing() ? new Finalizer() : null;
 
         try {
@@ -287,6 +291,12 @@ class StoreAppender extends AbstractCloseable
         bufferWire = null;
     }
 
+    @Override
+    protected void assertCloseable() {
+        queue.throwIfContextListenerCallbackActive();
+        super.assertCloseable();
+    }
+
     /**
      * pretouch() has to be run on the same thread, as the thread that created the appender. If you want to use pretouch() in another thread, you must
      * first create or have an appender that was created on this thread, and then use this appender to call the pretouch()
@@ -294,6 +304,7 @@ class StoreAppender extends AbstractCloseable
     @Override
     public void pretouch() {
         throwExceptionIfClosed();
+        queue.throwIfContextListenerCallbackActive();
 
         try {
             if (pretoucher == null)
@@ -328,6 +339,7 @@ class StoreAppender extends AbstractCloseable
      */
     @Override
     public void bgMicroTouch() {
+        queue.throwIfContextListenerCallbackActive();
         if (isClosed())
             throw new ClosedIllegalStateException(getClass().getName() + " closed for " + Thread.currentThread().getName(), closedHere);
 
@@ -343,6 +355,7 @@ class StoreAppender extends AbstractCloseable
     @Nullable
     @Override
     public Wire wire() {
+        queue.throwIfContextListenerCallbackActive();
         return wire;
     }
 
@@ -352,6 +365,12 @@ class StoreAppender extends AbstractCloseable
     @Nullable
     @Override
     public Wire wireForIndex() {
+        queue.throwIfContextListenerCallbackActive();
+        return wireForIndex;
+    }
+
+    @Nullable
+    Wire wireForIndexInternal() {
         return wireForIndex;
     }
 
@@ -562,6 +581,27 @@ class StoreAppender extends AbstractCloseable
 
     @NotNull
     @Override
+    public <T> ExcerptAppender contextListener(@NotNull Class<T> writerType,
+                                                @NotNull MarshallableOut.ContextListener<? super T> listener) {
+        throwExceptionIfClosed();
+        queue.throwIfContextListenerCallbackActive();
+        queue.validateContextListenerCompatibility();
+        if (contextListenerState.started())
+            throw new IllegalStateException("Cannot change contextListener after this appender has written");
+        contextListenerState = ContextListenerState.forAppender(this, context, writerType, listener);
+        return this;
+    }
+
+    @Override
+    public int contextCount() {
+        if (queue.doubleBuffer)
+            throw new IndexNotAvailableException("Context count is unavailable when double buffering because "
+                    + "the target cycle is selected when the buffer is flushed");
+        return isClosed() ? -1 : lastOrdinaryContextCount;
+    }
+
+    @NotNull
+    @Override
     // throws UnrecoverableTimeoutException
     public DocumentContext writingDocument() {
         return writingDocument(false); // avoid overhead of a default method.
@@ -579,19 +619,28 @@ class StoreAppender extends AbstractCloseable
     // throws UnrecoverableTimeoutException
     public DocumentContext writingDocument(final boolean metaData) {
         throwExceptionIfClosed();
+        queue.throwIfContextListenerCallbackActive();
         // we allow the sink process to write metaData
         checkAppendLock(metaData);
         count++;
-        boolean prepared = false;
         try {
-            StoreAppenderContext writeContext = prepareAndReturnWriteContext(metaData);
-            prepared = true;
-            return writeContext;
-        } finally {
-            // Without a returned context, close() cannot balance the nesting count.
-            if (!prepared)
-                count--;
+            return prepareAndReturnWriteContext(metaData);
+        } catch (Throwable e) {
+            count--;
+            throw Jvm.rethrow(e);
         }
+    }
+
+    private ContextListenerState acceptContextListenerWriteAttempt(
+            boolean metaData, ContextListenerState state) {
+        // Metadata and exact-index recovery are listener-free and do not consume the ordinary
+        // output registration window.
+        if (metaData)
+            return state;
+        if (state == ContextListenerState.UNSET)
+            contextListenerState = state = ContextListenerState.NONE;
+        state.onWriteAttempt();
+        return state;
     }
 
     /**
@@ -603,8 +652,10 @@ class StoreAppender extends AbstractCloseable
      * @return the prepared {@link StoreAppenderContext} ready for writing
      */
     private StoreAppender.StoreAppenderContext prepareAndReturnWriteContext(boolean metaData) {
+        ContextListenerState listenerState = contextListenerState;
         if (count > 1) {
             assert metaData == context.metaData;
+            acceptContextListenerWriteAttempt(metaData, listenerState);
             return context;
         }
 
@@ -612,25 +663,34 @@ class StoreAppender extends AbstractCloseable
 
         if (shouldPrepareDoubleBuffer) {
             prepareDoubleBuffer();
+            acceptContextListenerWriteAttempt(metaData, listenerState);
         } else {
-            boolean prepared = false;
             writeLock.lock();
             try {
-                moveToCycleForAppend();
-
-                long safeLength = queue.overlapSize();
-                resetPosition();
-                assert !QueueSystemProperties.CHECK_INDEX || checkWritePositionHeaderNumber();
-
-                // If another writer sealed the published cycle, start this document in the next one.
-                openContext(metaData, safeLength, true);
+                final long safeLength = queue.overlapSize();
+                if (listenerState.requiresDestinationPreflight(metaData)) {
+                    resolveOrdinaryAppendDestination();
+                    acceptContextListenerWriteAttempt(false, listenerState);
+                    if (listenerState.beforeDocument(false, lastOrdinaryContextCount))
+                        resetPosition();
+                    assert !QueueSystemProperties.CHECK_INDEX || checkWritePositionHeaderNumber();
+                    openContext(metaData, safeLength, false);
+                } else {
+                    moveToCycleForAppend();
+                    resetPosition();
+                    assert !QueueSystemProperties.CHECK_INDEX || checkWritePositionHeaderNumber();
+                    openContext(metaData, safeLength, true);
+                    if (!metaData) {
+                        acceptContextListenerWriteAttempt(false, listenerState);
+                        lastOrdinaryContextCount = cycle;
+                    }
+                }
 
                 // Move readPosition to the start of the context. i.e. readRemaining() == 0
                 wire.bytes().readPosition(wire.bytes().writePosition());
-                prepared = true;
-            } finally {
-                if (!prepared)
-                    writeLock.unlock();
+            } catch (Throwable e) {
+                writeLock.unlock();
+                throw Jvm.rethrow(e);
             }
         }
 
@@ -662,6 +722,7 @@ class StoreAppender extends AbstractCloseable
      */
     @Override
     public DocumentContext acquireWritingDocument(boolean metaData) {
+        queue.throwIfContextListenerCallbackActive();
         if (!DISABLE_SINGLE_THREADED_CHECK)
             this.threadSafetyCheck(true);
         if (context.wire != null && context.isOpen() && context.chainedElement())
@@ -678,6 +739,7 @@ class StoreAppender extends AbstractCloseable
     }
 
     void normaliseEOFs(@Nullable Runnable afterCycleEnumeration) {
+        queue.throwIfContextListenerCallbackActive();
         long start = System.nanoTime();
         final WriteLock writeLock = queue.writeLock();
         writeLock.lock();
@@ -910,6 +972,38 @@ class StoreAppender extends AbstractCloseable
     }
 
     /**
+     * Selects the authoritative ordinary-write destination without opening an application header.
+     * QUEUE-144 invokes context listeners only after this method has fixed the actual cycle.
+     */
+    private void resolveOrdinaryAppendDestination() {
+        moveToCycleForAppend();
+        resetPosition();
+        int header = nextApplicationHeader();
+        if (header == END_OF_DATA) {
+            advanceOrdinaryAppendCycle();
+            resetPosition();
+            header = nextApplicationHeader();
+        }
+        if (header == END_OF_DATA)
+            throw new WriteAfterEOFException();
+        lastOrdinaryContextCount = cycle;
+    }
+
+    private int nextApplicationHeader() {
+        positionForNextHeader();
+        final Bytes<?> bytes = wire.bytes();
+        long position = bytes.writePosition();
+        for (; ; ) {
+            if (store.dataVersion() > 0)
+                position += BytesUtil.padOffset(position);
+            final int header = bytes.readVolatileInt(position);
+            if (!isReadyMetaData(header))
+                return header;
+            position += SPB_HEADER_SIZE + lengthOf(header);
+        }
+    }
+
+    /**
      * Writes a header for the current wire, ensuring the correct position and header number
      * is set for the next write operation.
      *
@@ -1037,6 +1131,38 @@ class StoreAppender extends AbstractCloseable
     }
 
     /**
+     * Opens a document for a context listener while this appender's write lock is already held.
+     *
+     * <p>This is package-private solely for {@link ContextListenerState}. Context
+     * listeners cannot use the regular appender entry points because those paths attempt to acquire
+     * the non-reentrant write lock again.</p>
+     *
+     * @param metaData whether the listener document contains metadata
+     */
+    void openContextForContextListener(boolean metaData) {
+        resetPosition();
+        openContext(metaData, queue.overlapSize(), false);
+    }
+
+    /**
+     * Closes the document written by a context listener without releasing the appender's write
+     * lock, which remains owned by the outer application write.
+     *
+     * <p>The temporary count prevents any nesting state from the application write from suppressing
+     * the listener document's commit. The original count is restored for the application document
+     * that follows.</p>
+     */
+    void closeContextForContextListener() {
+        int savedCount = count;
+        try {
+            count = 1;
+            context.close(false);
+        } finally {
+            count = savedCount;
+        }
+    }
+
+    /**
      * Checks if the current header number matches the expected sequence in the queue.
      * Throws an {@link AssertionError} if there is a mismatch.
      *
@@ -1091,12 +1217,23 @@ class StoreAppender extends AbstractCloseable
     @Override
     public void writeBytes(@NotNull final BytesStore<?, ?> bytes) {
         throwExceptionIfClosed();
+        queue.throwIfContextListenerCallbackActive();
         checkAppendLock();
+        ContextListenerState listenerState = contextListenerState;
         writeLock.lock();
         try {
-            moveToCycleForAppend();
-            // Sequential byte writes follow the same one-roll limit as ordinary documents.
-            this.positionOfHeader = writeHeaderForOrdinaryAppend((int) queue.overlapSize());
+            if (listenerState.requiresDestinationPreflight(false)) {
+                resolveOrdinaryAppendDestination();
+                acceptContextListenerWriteAttempt(false, listenerState);
+                if (listenerState.beforeRawDocument(lastOrdinaryContextCount))
+                    resetPosition();
+                this.positionOfHeader = writeHeader(queue.overlapSize());
+            } else {
+                moveToCycleForAppend();
+                this.positionOfHeader = writeHeaderForOrdinaryAppend(queue.overlapSize());
+                acceptContextListenerWriteAttempt(false, listenerState);
+                lastOrdinaryContextCount = cycle;
+            }
 
             assert isInsideHeader(wire);
             beforeAppend(wire, wire.headerNumber() + 1);
@@ -1141,6 +1278,7 @@ class StoreAppender extends AbstractCloseable
 
     private void writeAtIndex(long index, BytesStore<?, ?> bytes, boolean strict) {
         throwExceptionIfClosed();
+        queue.throwIfContextListenerCallbackActive();
         checkAppendLock();
         writeLock.lock();
         try {
@@ -1699,7 +1837,7 @@ class StoreAppender extends AbstractCloseable
             // If the sequence numbers don't match, log an error and perform a linear scan
             if (seq1 != seq2) {
                 final long seq3 = store.indexing
-                        .linearScanByPosition(wireForIndex(), position, 0, 0, true);
+                        .linearScanByPosition(wireForIndex, position, 0, 0, true);
                 Jvm.error().on(getClass(),
                         "Thread=" + Thread.currentThread().getName() +
                                 " pos: " + position +
@@ -1771,6 +1909,7 @@ class StoreAppender extends AbstractCloseable
     @SuppressWarnings("rawtypes")
     @Override
     public void sync() {
+        queue.throwIfContextListenerCallbackActive();
         if (store == null || wire == null)
             return;
 
@@ -1798,6 +1937,7 @@ class StoreAppender extends AbstractCloseable
      */
     @Override
     public void rollbackIfNotComplete() {
+        queue.throwIfContextListenerCallbackActive();
         context.rollbackIfNotComplete();
     }
 
@@ -2093,6 +2233,14 @@ class StoreAppender extends AbstractCloseable
                     throw e;
                 }
             }
+        }
+
+        @Override
+        public int contextCount() {
+            if (queue.doubleBuffer)
+                throw new IndexNotAvailableException("Context count is unavailable when double buffering because "
+                        + "the target cycle is selected when the buffer is flushed");
+            return isClosed ? -1 : StoreAppender.this.contextCount();
         }
 
         /**
