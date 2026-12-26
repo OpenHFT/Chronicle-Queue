@@ -41,6 +41,12 @@ import java.util.stream.Stream;
 import static net.openhft.chronicle.core.onoes.LogLevel.DEBUG;
 import static net.openhft.chronicle.core.onoes.LogLevel.PERF;
 
+/**
+ * Base fixture for Queue tests. Cleanup and global state reset always run for every outcome;
+ * closeable, reference, thread-dump and unexpected-warning assertions run only when JUnit reports
+ * that setup, body, teardown and inner rules succeeded (via the outer JUnit 4 {@link Verifier} or
+ * {@link JupiterLifecycle}). Subclasses no longer set {@code finishedNormally}.
+ */
 @ExtendWith(QueueTestCommon.JupiterLifecycle.class)
 public class QueueTestCommon {
     private static final Set<LogLevel> IGNORED_LOG_LEVELS = EnumSet.of(DEBUG, PERF);
