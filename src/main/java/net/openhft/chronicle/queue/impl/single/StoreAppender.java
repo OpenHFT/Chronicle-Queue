@@ -15,6 +15,7 @@ import net.openhft.chronicle.core.values.LongValue;
 import net.openhft.chronicle.queue.ChronicleQueue;
 import net.openhft.chronicle.queue.ExcerptAppender;
 import net.openhft.chronicle.queue.QueueSystemProperties;
+import net.openhft.chronicle.queue.RollCycle;
 import net.openhft.chronicle.queue.impl.ExcerptContext;
 import net.openhft.chronicle.queue.impl.WireStorePool;
 import net.openhft.chronicle.queue.impl.WireStoreSupplier;
@@ -30,6 +31,9 @@ import java.io.File;
 import java.io.IOException;
 import java.io.StreamCorruptedException;
 import java.nio.BufferOverflowException;
+import java.time.DateTimeException;
+import java.util.NavigableSet;
+import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
 
 import static net.openhft.chronicle.queue.impl.single.SingleChronicleQueue.WARN_SLOW_APPENDER_MS;
@@ -70,6 +74,8 @@ class StoreAppender extends AbstractCloseable
     private Wire wire;
     @Nullable
     private Wire wireForIndex;
+    private MappedBytes exactIndexPreflightBytes;
+
     private long positionOfHeader = 0;
     private long lastIndex = Long.MIN_VALUE;
     @Nullable
@@ -107,17 +113,26 @@ class StoreAppender extends AbstractCloseable
             try {
                 // Process cycles and handle EOF markers
                 if (firstCycle != UNSET_CYCLE) {
+                    final ExistingCycles range = enumerateExistingCycles();
+                    firstCycle = range.first;
+                    lastExistingCycle = range.last;
+                    final NavigableSet<Long> existingCycles = range.cycles;
                     // Backing down until EOF-ed cycle is encountered
-                    for (int eofCycle = lastExistingCycle; eofCycle >= firstCycle; eofCycle--) {
+                    for (long existingCycle : existingCycles.descendingSet()) {
+                        final int eofCycle = Math.toIntExact(existingCycle);
                         setCycle2(eofCycle, WireStoreSupplier.CreateStrategy.READ_ONLY);
+                        if (wire == null)
+                            break;
                         if (cycleHasEOF()) {
                             // Make sure all older cycles have EOF marker
                             if (eofCycle > firstCycle)
-                                normaliseEOFs0(eofCycle - 1);
+                                normaliseEOFs0(eofCycle);
 
                             // If first non-EOF file is in the past, it's possible it will be replicated/backfilled to
-                            if (eofCycle < lastExistingCycle)
-                                setCycle2(eofCycle + 1 /* TODO: Position on existing one? */, WireStoreSupplier.CreateStrategy.READ_ONLY);
+                            final Long nextExistingCycle = existingCycles.higher(existingCycle);
+                            if (nextExistingCycle != null)
+                                setCycle2(Math.toIntExact(nextExistingCycle),
+                                        WireStoreSupplier.CreateStrategy.READ_ONLY);
                             break;
                         }
                     }
@@ -166,6 +181,13 @@ class StoreAppender extends AbstractCloseable
         }
 
         return false;
+    }
+
+    private void releaseExactIndexPreflightBytes() {
+        if (exactIndexPreflightBytes != null) {
+            exactIndexPreflightBytes.releaseLast();
+            exactIndexPreflightBytes = null;
+        }
     }
 
     /**
@@ -244,6 +266,7 @@ class StoreAppender extends AbstractCloseable
      */
     @Override
     protected void performClose() {
+        releaseExactIndexPreflightBytes();
         releaseBytesFor(wireForIndex);
         releaseBytesFor(wire);
         releaseBytesFor(bufferWire);
@@ -375,6 +398,17 @@ class StoreAppender extends AbstractCloseable
      * @param createStrategy The strategy used to create a new store.
      */
     private void setCycle2(final int cycle, final WireStoreSupplier.CreateStrategy createStrategy) {
+        setCycle2(cycle, createStrategy, true);
+    }
+
+    private void setCycle2StrictExisting(final int cycle) {
+        queue.evictCachedCycleMapping(cycle);
+        setCycle2(cycle, WireStoreSupplier.CreateStrategy.REINITIALIZE_EXISTING, false);
+    }
+
+    private void setCycle2(final int cycle,
+                           final WireStoreSupplier.CreateStrategy createStrategy,
+                           final boolean reuseCurrentStore) {
         queue.throwExceptionIfClosed();
         if (cycle < 0)
             throw new IllegalArgumentException("You can not have a cycle that starts " +
@@ -384,7 +418,10 @@ class StoreAppender extends AbstractCloseable
 
         SingleChronicleQueueStore oldStore = this.store;
 
-        SingleChronicleQueueStore newStore = storePool.acquire(cycle, createStrategy, oldStore);
+        SingleChronicleQueueStore newStore = storePool.acquire(
+                cycle, createStrategy, reuseCurrentStore ? oldStore : null);
+        if (!reuseCurrentStore && newStore == null)
+            throw missingPhysicalCycle(cycle);
 
         // If the store has changed, update and close the old one
         if (newStore != oldStore) {
@@ -413,6 +450,7 @@ class StoreAppender extends AbstractCloseable
      * FD are dropped; nothing on disk changes.
      */
     private void releaseParkedStore() {
+        releaseExactIndexPreflightBytes();
         if (store == null)
             return;
 
@@ -433,6 +471,7 @@ class StoreAppender extends AbstractCloseable
      * @param queue The ChronicleQueue instance to reset wires for.
      */
     private void resetWires(@NotNull final ChronicleQueue queue) {
+        releaseExactIndexPreflightBytes();
         WireType wireType = queue.wireType();
         {
             Wire oldw = this.wire;
@@ -469,6 +508,18 @@ class StoreAppender extends AbstractCloseable
      * @throws UnrecoverableTimeoutException If a timeout occurs during the operation.
      */
     private boolean resetPosition() {
+        if (store == null || wire == null)
+            return false;
+        try {
+            final boolean changed = resetPosition(store.lastSequenceNumber(this));
+            assert !QueueSystemProperties.CHECK_INDEX || checkWritePositionHeaderNumber();
+            return changed;
+        } catch (StreamCorruptedException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private boolean resetPosition(long lastSequenceNumber) {
         long originalHeaderNumber = wire.headerNumber();
         long INVALID_HEADER_NUMBER = -1;
 
@@ -481,18 +532,15 @@ class StoreAppender extends AbstractCloseable
             Bytes<?> bytes = wire.bytes();
             assert !QueueSystemProperties.CHECK_INDEX || checkPositionOfHeader(bytes);
 
-            final long lastSequenceNumber = store.lastSequenceNumber(this);
             wire.headerNumber(queue.rollCycle().toIndex(cycle, lastSequenceNumber + 1) - 1);
 
             assert !QueueSystemProperties.CHECK_INDEX || wire.headerNumber() != INVALID_HEADER_NUMBER ||
                     checkIndex(wire.headerNumber(), positionOfHeader);
 
             bytes.writeLimit(bytes.capacity());
-
-            assert !QueueSystemProperties.CHECK_INDEX || checkWritePositionHeaderNumber();
             return originalHeaderNumber != wire.headerNumber();
 
-        } catch (@NotNull BufferOverflowException | StreamCorruptedException e) {
+        } catch (@NotNull BufferOverflowException e) {
             throw new AssertionError(e);
         }
     }
@@ -626,13 +674,21 @@ class StoreAppender extends AbstractCloseable
      * This method locks the writeLock and calls the internal {@link #normaliseEOFs0(int)} method for each cycle.
      */
     public void normaliseEOFs() {
+        normaliseEOFs(null);
+    }
+
+    void normaliseEOFs(@Nullable Runnable afterCycleEnumeration) {
         long start = System.nanoTime();
         final WriteLock writeLock = queue.writeLock();
         writeLock.lock();
         try {
-            // use the getter, not the raw field: after the construction-time back-scan releases its
-            // parked store the field is Integer.MIN_VALUE, and the getter resolves that to lastCycle
-            normaliseEOFs0(cycle());
+            // CQE retries failed backfills before completion. The shared cursor records the
+            // earliest cycle touched by those attempts; completion seals every such historical
+            // cycle without sealing the effective ordinary-write destination.
+            final int lastPublishedCycle = queue.lastPublishedCycle();
+            final int activeCycle = Math.max(queue.cycle(), lastPublishedCycle);
+            final int normaliseTo = (int) Math.min((long) lastPublishedCycle + 1, activeCycle);
+            normaliseEOFs0(normaliseTo, afterCycleEnumeration);
         } finally {
             writeLock.unlock();
             long tookMillis = (System.nanoTime() - start) / 1_000_000;
@@ -648,25 +704,138 @@ class StoreAppender extends AbstractCloseable
      * @param cycle the target cycle up to which EOF normalization should occur
      */
     private void normaliseEOFs0(int cycle) {
-        int first = queue.firstCycle();
+        normaliseEOFs0(cycle, null);
+    }
 
-        if (first == Integer.MAX_VALUE)
+    private void normaliseEOFs0(int cycle, @Nullable Runnable afterCycleEnumeration) {
+        final int publishedFirst = queue.firstPublishedCycleWithoutRefresh();
+        if (publishedFirst == UNSET_CYCLE)
             return;
+        final LongValue normalisedEOFsTo = queue.tableStoreAcquireWithExclusiveLock(
+                NORMALISED_EOFS_TO_TABLESTORE_KEY, publishedFirst);
+        final long storedNormalisedEOFsTo = normalisedEOFsTo.getVolatileValue();
+        if (storedNormalisedEOFsTo < 0 || storedNormalisedEOFsTo > Integer.MAX_VALUE)
+            throw new IllegalStateException("Invalid EOF normalisation cycle " + storedNormalisedEOFsTo
+                    + " for queue=" + queue.fileAbsolutePath());
 
-        final LongValue normalisedEOFsTo = queue.tableStoreAcquireWithExclusiveLock(NORMALISED_EOFS_TO_TABLESTORE_KEY, first);
-        int eofCycle = Math.max(first, (int) normalisedEOFsTo.getVolatileValue());
+        final ExistingCycles range = enumerateExistingCycles();
+        final int first = range.first;
+        if (range.isEmpty())
+            return;
+        final NavigableSet<Long> existingCycles = range.cycles;
+        final int eofCycle = Math.max(first, Math.toIntExact(storedNormalisedEOFsTo));
+        if (afterCycleEnumeration != null)
+            afterCycleEnumeration.run();
         if (Jvm.isDebugEnabled(StoreAppender.class)) {
             Jvm.debug().on(StoreAppender.class, "Normalising from cycle " + eofCycle);
         }
 
-        for (; eofCycle < Math.min(queue.cycle(), cycle); ++eofCycle) {
-            setCycle2(eofCycle, WireStoreSupplier.CreateStrategy.REINITIALIZE_EXISTING);
-            if (wire != null) {
-                assert queue.writeLock().locked();
-                store.writeEOF(wire, timeoutMS());
-                normalisedEOFsTo.setMaxValue(eofCycle);
-            }
+        final int activeCycle = Math.max(queue.cycle(), queue.lastPublishedCycle());
+        final int normaliseTo = Math.min(activeCycle, cycle);
+        for (long existingCycle : existingCycles) {
+            if (existingCycle < eofCycle)
+                continue;
+            if (existingCycle >= normaliseTo)
+                break;
+
+            final int cycleToNormalise = Math.toIntExact(existingCycle);
+            setCycle2StrictExisting(cycleToNormalise);
+            assert queue.writeLock().locked();
+            ensureEndOfData("Unable to normalise end-of-data: queue="
+                    + queue.fileAbsolutePath() + ", cycle=" + cycleToNormalise);
         }
+        // The directory enumeration proves that every skipped cycle is absent.
+        normalisedEOFsTo.setMaxValue(normaliseTo);
+    }
+
+    private ExistingCycles enumerateExistingCycles() {
+        RuntimeException initialFailure = null;
+        ExistingCycles range = null;
+        try {
+            range = enumerateExistingCycles0();
+        } catch (RuntimeException failure) {
+            initialFailure = failure;
+        }
+        if (range != null && range.hasBothBoundaries())
+            return range;
+
+        final boolean initiallyObservedPublishedBounds = range != null && !range.isEmpty();
+        try {
+            if (initialFailure == null)
+                queue.refreshDirectoryListing();
+            range = enumerateExistingCycles0();
+        } catch (RuntimeException refreshedFailure) {
+            if (initialFailure != null)
+                refreshedFailure.addSuppressed(initialFailure);
+            throw new IllegalStateException("Cannot enumerate physical roll generations after refresh: queue="
+                    + queue.fileAbsolutePath(), refreshedFailure);
+        }
+        requireConsistentRefreshedRange(initiallyObservedPublishedBounds, range,
+                queue.fileAbsolutePath(), initialFailure);
+        return range;
+    }
+
+    private ExistingCycles enumerateExistingCycles0() {
+        final int first = queue.firstPublishedCycleWithoutRefresh();
+        if (first == UNSET_CYCLE)
+            return ExistingCycles.empty();
+        final int last = queue.lastPublishedCycle();
+        try {
+            return new ExistingCycles(first, last, queue.listFreshPhysicalCycles());
+        } catch (DateTimeException incompatibleRollFilename) {
+            throw new IllegalStateException("Cannot enumerate all roll cycles with the persisted roll format: queue="
+                    + queue.fileAbsolutePath() + ", first=" + first + ", last=" + last,
+                    incompatibleRollFilename);
+        }
+    }
+
+    static void requireConsistentRefreshedRange(boolean initiallyObservedPublishedBounds,
+                                                ExistingCycles range,
+                                                String queuePath,
+                                                RuntimeException initialFailure) {
+        if (range.hasBothBoundaries()
+                && !(initiallyObservedPublishedBounds && range.isEmpty()))
+            return;
+        final IllegalStateException failure = new IllegalStateException(
+                "Directory bounds remained inconsistent after refresh: queue=" + queuePath
+                        + ", first=" + range.first + ", last=" + range.last
+                        + ", observedCycles=" + range.cycles);
+        if (initialFailure != null)
+            failure.addSuppressed(initialFailure);
+        throw failure;
+    }
+
+    static final class ExistingCycles {
+        private final int first;
+        private final int last;
+        private final NavigableSet<Long> cycles;
+
+        ExistingCycles(int first, int last, NavigableSet<Long> cycles) {
+            this.first = first;
+            this.last = last;
+            this.cycles = cycles;
+        }
+
+        private static ExistingCycles empty() {
+            return new ExistingCycles(UNSET_CYCLE, UNSET_CYCLE, new TreeSet<>());
+        }
+
+        private boolean hasBothBoundaries() {
+            return isEmpty()
+                    || (!cycles.isEmpty() && cycles.first() == first && cycles.last() == last);
+        }
+
+        private boolean isEmpty() {
+            return first == UNSET_CYCLE;
+        }
+    }
+
+    private void recordBackfillNormalisation(final int recoveredCycle) {
+        // Lower the shared cursor even when clock rollback makes this the active high-water cycle.
+        // normaliseEOFs0() excludes that active roll; retaining the lower bound lets a later
+        // completion seal it after a newer roll is published.
+        queue.tableStoreAcquire(NORMALISED_EOFS_TO_TABLESTORE_KEY, recoveredCycle)
+                .setMinValue(recoveredCycle);
     }
 
     /**
@@ -680,6 +849,9 @@ class StoreAppender extends AbstractCloseable
     }
 
     private void setWireIfNull(final int cycle, WireStoreSupplier.CreateStrategy createStrategy) {
+        if (createStrategy == WireStoreSupplier.CreateStrategy.REINITIALIZE_EXISTING
+                && !queue.cycleFileExists(cycle))
+            throw missingPublishedCycle(cycle);
         normaliseEOFs0(cycle);
 
         setCycle2(cycle, createStrategy);
@@ -732,6 +904,11 @@ class StoreAppender extends AbstractCloseable
                 + " disappeared while Queue metadata remains");
     }
 
+    private IllegalStateException missingPhysicalCycle(int missingCycle) {
+        return new IllegalStateException("Roll generation disappeared while normalising EOF: queue="
+                + queue.fileAbsolutePath() + ", cycle=" + missingCycle);
+    }
+
     /**
      * Writes a header for the current wire, ensuring the correct position and header number
      * is set for the next write operation.
@@ -740,11 +917,19 @@ class StoreAppender extends AbstractCloseable
      * @return the position of the written header
      */
     private long writeHeader(final long safeLength) {
+        positionForNextHeader();
+        return wire.enterHeader(safeLength);
+    }
+
+    /**
+     * Positions at the next physical header without opening it. Exact recovery must inspect that
+     * header so it can reject EOF or an incomplete record before opening the slot.
+     */
+    private void positionForNextHeader() {
         Bytes<?> bytes = wire.bytes();
         // writePosition points at the last record in the queue, so we can just skip it and we're ready for write
-        long pos = positionOfHeader;
         long lastPos = store.writePosition();
-        if (pos < lastPos) {
+        if (positionOfHeader < lastPos) {
             // queue moved since we last touched it - recalculate header number
 
             try {
@@ -753,11 +938,53 @@ class StoreAppender extends AbstractCloseable
                 Jvm.warn().on(getClass(), "Couldn't find last sequence", ex);
             }
         }
-        int header = bytes.readVolatileInt(lastPos);
+        final int header = bytes.readVolatileInt(lastPos);
         assert header != NOT_INITIALIZED;
-        lastPos += lengthOf(bytes.readVolatileInt(lastPos)) + SPB_HEADER_SIZE;
+        lastPos += lengthOf(header) + SPB_HEADER_SIZE;
         bytes.writePosition(lastPos);
-        return wire.enterHeader(safeLength);
+    }
+
+    /**
+     * Positions the wire at an unused exact-index slot, skipping ready metadata without changing it.
+     */
+    private void prepareExactIndexRecovery(final long recoveryIndex) {
+        assert writeLock.locked();
+
+        final int recoveryCycle = queue.rollCycle().toCycle(recoveryIndex);
+        final Bytes<?> bytes = wire.bytes();
+        positionForNextHeader();
+        long recoveryPosition = bytes.writePosition();
+        for (; ; ) {
+            // Exact-index recovery is rejected for legacy unpadded stores before this method.
+            recoveryPosition += BytesUtil.padOffset(recoveryPosition);
+            final int header = bytes.readVolatileInt(recoveryPosition);
+            if (header == NOT_INITIALIZED) {
+                recordBackfillNormalisation(recoveryCycle);
+                bytes.writePosition(recoveryPosition);
+                return;
+            }
+            // Recheck the physical word before handing the slot to Wire.
+            rejectSealedOrIncompleteHeader(header, recoveryIndex);
+            if (isReadyMetaData(header)) {
+                recoveryPosition += SPB_HEADER_SIZE + lengthOf(header);
+                continue;
+            }
+            if (isReadyData(header)) {
+                // publishUnpublishedRecords() runs before this scan while the write lock is
+                // held, so ready data beyond the published position indicates corruption.
+                throw new IllegalStateException("Ready data record after the published write position at "
+                        + recoveryPosition + " in " + queue.fileAbsolutePath());
+            }
+            throw new IllegalStateException("Unexpected recovery header 0x" + Integer.toHexString(header));
+        }
+    }
+
+    private void rejectSealedOrIncompleteHeader(int header, long index) {
+        if ((header & NOT_COMPLETE) != 0) {
+            String boundary = header == END_OF_DATA ? "sealed roll" : "incomplete header";
+            throw new ExactWriteBoundaryException("Exact-index write rejected at " + boundary
+                    + ": queue=" + queue.fileAbsolutePath() + ", index=0x" + Long.toHexString(index));
+        }
     }
 
     private void advanceOrdinaryAppendCycle() {
@@ -821,6 +1048,8 @@ class StoreAppender extends AbstractCloseable
 
         try {
             long pos = positionOfHeader;
+            if (pos == 0)
+                return true;
 
             long seq1 = queue.rollCycle().toSequenceNumber(wire.headerNumber() + 1) - 1;
             long seq2 = store.sequenceForPosition(this, pos, true);
@@ -874,10 +1103,7 @@ class StoreAppender extends AbstractCloseable
             Bytes<?> wireBytes = wire.bytes();
             wireBytes.write(bytes);
             wire.updateHeader(positionOfHeader, false, 0);
-            lastIndex(wire.headerNumber());
-            lastPosition = positionOfHeader;
-            store.writePosition(positionOfHeader);
-            writeIndexForPosition(lastIndex, positionOfHeader);
+            recordCommittedData(wire.headerNumber(), positionOfHeader);
         } catch (StreamCorruptedException e) {
             throw new AssertionError(e);
         } finally {
@@ -905,14 +1131,37 @@ class StoreAppender extends AbstractCloseable
      */
     @Override
     public void writeBytes(final long index, @NotNull final BytesStore<?, ?> bytes) {
+        writeAtIndex(index, bytes, false);
+    }
+
+    @Override
+    public void writeBytesStrict(final long index, @NotNull final BytesStore<?, ?> bytes) {
+        writeAtIndex(index, bytes, true);
+    }
+
+    private void writeAtIndex(long index, BytesStore<?, ?> bytes, boolean strict) {
         throwExceptionIfClosed();
         checkAppendLock();
         writeLock.lock();
         try {
-            writeBytesInternal(index, bytes);
+            if (strict)
+                writeBytesInternalStrict(index, bytes);
+            else
+                writeBytesInternal(index, bytes);
         } finally {
             writeLock.unlock();
         }
+    }
+
+    /** Used by replication when the caller already holds the write lock. */
+    protected void writeBytesInternalStrict(long index, @NotNull BytesStore<?, ?> bytes) {
+        writeAtIndexLocked(index, bytes, true);
+    }
+
+    void ensureEndOfData(final String failureMessage) {
+        if (store.writeEOF(wire, timeoutMS()) || cycleHasEOF())
+            return;
+        throw new IllegalStateException(failureMessage);
     }
 
     /**
@@ -924,9 +1173,44 @@ class StoreAppender extends AbstractCloseable
      * @throws IndexOutOfBoundsException when the index specified is not after the end of the queue
      */
     protected void writeBytesInternal(final long index, @NotNull final BytesStore<?, ?> bytes) {
+        writeAtIndexLocked(index, bytes, false);
+    }
+
+    private void writeAtIndexLocked(long index, BytesStore<?, ?> bytes, boolean strict) {
         checkAppendLock(true);
 
-        final int cycle = queue.rollCycle().toCycle(index);
+        final RollCycle rollCycle = queue.rollCycle();
+        final int cycle = rollCycle.toCycle(index);
+        final long sequenceNumber = rollCycle.toSequenceNumber(index);
+        if (sequenceNumber >= rollCycle.maxMessagesPerCycle())
+            throw new IllegalArgumentException("Exact-index sequence " + sequenceNumber
+                    + " is outside maxMessagesPerCycle=" + rollCycle.maxMessagesPerCycle()
+                    + " for index=0x" + Long.toHexString(index));
+
+        // Inspect the target before rolling the writer. A rejected retry must leave the active file untouched.
+        ExactIndexState exactIndexState = exactIndexStateWithoutMutation(
+                cycle, sequenceNumber, bytes, strict);
+        // Only sequence zero can initialise a file left with an incomplete first header.
+        if (!exactIndexState.targetExists && queue.cycleFileExists(cycle)) {
+            if (sequenceNumber != 0)
+                throw new IllegalIndexException(index, rollCycle.toIndex(cycle, 0) - 1);
+            try (SingleChronicleQueueStore recovered = storePool.acquire(
+                    cycle, WireStoreSupplier.CreateStrategy.REINITIALIZE_EXISTING, null)) {
+                if (recovered == null)
+                    throw missingPublishedCycle(cycle);
+            }
+            exactIndexState = exactIndexStateWithoutMutation(cycle, sequenceNumber, bytes, strict);
+        }
+        if (!exactIndexState.targetExists)
+            requireAbsentExactTargetCanBeCreated(cycle);
+        if (exactIndexState.hasPublishedIndex()
+                && index <= exactIndexState.publishedIndex(rollCycle, cycle))
+            return;
+
+        final long nextIndexInTarget = exactIndexState.nextPhysicalIndex(rollCycle, cycle);
+        rejectSealedOrIncompleteHeader(exactIndexState.terminalHeader, index);
+        if (index > nextIndexInTarget)
+            throw new IllegalIndexException(index, nextIndexInTarget - 1);
 
         if (wire == null)
             setWireIfNull(cycle);
@@ -935,22 +1219,24 @@ class StoreAppender extends AbstractCloseable
         if (this.cycle != cycle)
             rollCycleTo(cycle, this.cycle > cycle);
 
-        // in case our cached headerNumber is incorrect.
-        resetPosition();
+        requirePaddedExactStore(store, cycle);
+
+        resetPosition(exactIndexState.lastPublishedSequence);
+        // A crash can leave complete records beyond the published write position.
+        final long adoptedIndex = publishUnpublishedRecords(cycle, index, exactIndexState);
+        if (index == adoptedIndex)
+            return;
 
         long headerNumber = wire.headerNumber();
 
-        boolean isNextIndex = index == headerNumber + 1;
-        if (!isNextIndex) {
-            if (index > headerNumber + 1)
-                throw new IllegalIndexException(index, headerNumber);
-
-            // this can happen when using queue replication when we are back filling from a number of sinks at them same time
-            // its normal behaviour in the is use case so should not be a WARN
-            if (Jvm.isDebugEnabled(getClass()))
-                Jvm.debug().on(getClass(), "Trying to overwrite index " + Long.toHexString(index) + " which is before the end of the queue");
+        if (index > headerNumber + 1)
+            throw new IllegalIndexException(index, headerNumber);
+        if (index <= headerNumber) {
+            comparePublishedEntry(store, wire, cycle, sequenceNumber, bytes, strict);
             return;
         }
+
+        prepareExactIndexRecovery(index);
 
         writeBytesInternal(bytes, false);
         //assert !QueueSystemProperties.CHECK_INDEX || checkWritePositionHeaderNumber();
@@ -960,6 +1246,279 @@ class StoreAppender extends AbstractCloseable
         if (!isIndex) {
             throw new IllegalStateException("index: " + index + ", header: " + headerNumber);
         }
+
+    }
+
+    /**
+     * Publishes ready data left beyond the store write position when a writer stopped between
+     * making a header ready and {@link #recordCommittedData(long, long)}. Publication stops at the
+     * requested ready record, or at the final predecessor of an exact-next request, so replaying an
+     * older index cannot publish unrelated later data.
+     */
+    private long publishUnpublishedRecords(final int cycle,
+                                           final long requestedIndex,
+                                           final ExactIndexState exactIndexState) {
+        final RollCycle rollCycle = queue.rollCycle();
+        final long requestedSequence = rollCycle.toSequenceNumber(requestedIndex);
+        final long sequenceToPublish = Math.min(requestedSequence, exactIndexState.lastPhysicalSequence);
+        if (sequenceToPublish <= exactIndexState.lastPublishedSequence)
+            return Long.MIN_VALUE;
+
+        final Bytes<?> bytes = wire.bytes();
+        final long publishedPosition = store.writePosition();
+        if (publishedPosition != exactIndexState.publishedPosition)
+            throw new IllegalStateException("Exact-index target changed after preflight: queue="
+                    + queue.fileAbsolutePath() + ", cycle=" + cycle);
+        long position = publishedPosition
+                + lengthOf(bytes.readVolatileInt(publishedPosition)) + SPB_HEADER_SIZE;
+        long lastReadyDataPosition = -1;
+        long readySequence = exactIndexState.lastPublishedSequence;
+        for (; ; ) {
+            position += BytesUtil.padOffset(position);
+            final int header = bytes.readVolatileInt(position);
+            if (isReadyData(header)) {
+                lastReadyDataPosition = position;
+                if (++readySequence == sequenceToPublish)
+                    break;
+            } else if (!isReadyMetaData(header)) {
+                break;
+            }
+            position += SPB_HEADER_SIZE + lengthOf(header);
+        }
+        if (lastReadyDataPosition < 0 || readySequence != sequenceToPublish)
+            throw new IllegalStateException("Exact-index physical state changed after preflight: queue="
+                    + queue.fileAbsolutePath() + ", cycle=" + cycle);
+
+        final long lastIndex = rollCycle.toIndex(cycle, readySequence);
+        try {
+            recordBackfillNormalisation(cycle);
+            wire.headerNumber(lastIndex);
+            recordCommittedData(lastIndex, lastReadyDataPosition);
+            return lastIndex;
+        } catch (StreamCorruptedException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    /**
+     * Reads the publication boundary, contiguous physical records and terminal header through a
+     * private read-only view, so every duplicate or gap can be classified before this appender
+     * rolls, seals or publishes anything.
+     */
+    private ExactIndexState exactIndexStateWithoutMutation(final int cycle,
+                                                           final long requestedSequence,
+                                                           @NotNull final BytesStore<?, ?> suppliedBytes, boolean strict) {
+        final RollCycle rollCycle = queue.rollCycle();
+        final SingleChronicleQueueStore target = store != null && store.cycle() == cycle && !store.isClosed()
+                ? store : queue.storeForCycle(cycle, queue.epoch(), false, null);
+        final boolean borrowed = target == store;
+        try {
+            if (target == null)
+                return ExactIndexState.absent();
+            requirePaddedExactStore(target, cycle);
+            if (borrowed && exactIndexPreflightBytes == null)
+                exactIndexPreflightBytes = target.bytes();
+            final MappedBytes bytes = borrowed ? exactIndexPreflightBytes : target.bytes();
+            try {
+                bytes.clear();
+                final long publishedPosition = target.writePosition();
+                final Wire preflightWire = queue.wireType().apply(bytes);
+                preflightWire.usePadding(target.dataVersion() > 0);
+                final long lastPublishedSequence = target.lastPublishedSequenceNumber(preflightWire);
+                if (lastPublishedSequence < -1
+                        || lastPublishedSequence >= rollCycle.maxMessagesPerCycle())
+                    throw new IllegalStateException("Invalid published sequence " + lastPublishedSequence
+                            + " in cycle " + cycle + " for queue=" + queue.fileAbsolutePath());
+
+                if (requestedSequence <= lastPublishedSequence) {
+                    comparePublishedEntry(target, preflightWire, cycle, requestedSequence, suppliedBytes, strict);
+                    return new ExactIndexState(true, publishedPosition, lastPublishedSequence,
+                            lastPublishedSequence, NOT_INITIALIZED);
+                }
+
+                long lastPhysicalSequence = lastPublishedSequence;
+                long requestedReadyPosition = -1;
+                long position = publishedPosition
+                        + lengthOf(bytes.readVolatileInt(publishedPosition)) + SPB_HEADER_SIZE;
+                for (; ; ) {
+                    position += BytesUtil.padOffset(position);
+                    final int header = bytes.readVolatileInt(position);
+                    if (isReadyData(header)) {
+                        if (++lastPhysicalSequence >= rollCycle.maxMessagesPerCycle())
+                            throw new IllegalStateException("Physical sequence exceeds maxMessagesPerCycle in cycle "
+                                    + cycle + " for queue=" + queue.fileAbsolutePath());
+                        if (lastPhysicalSequence == requestedSequence)
+                            requestedReadyPosition = position;
+                    } else if (!isReadyMetaData(header)) {
+                        if (requestedReadyPosition >= 0) {
+                            bytes.readLimit(requestedReadyPosition + SPB_HEADER_SIZE
+                                    + lengthOf(bytes.readVolatileInt(requestedReadyPosition)));
+                            bytes.readPosition(requestedReadyPosition);
+                            compareExistingEntry(cycle, requestedSequence, bytes, suppliedBytes, "ready", strict);
+                        }
+                        return new ExactIndexState(true, publishedPosition, lastPublishedSequence,
+                                lastPhysicalSequence, header);
+                    }
+                    position += SPB_HEADER_SIZE + lengthOf(header);
+                }
+            } finally {
+                if (!borrowed)
+                    bytes.releaseLast();
+            }
+        } finally {
+            if (!borrowed && target != null)
+                target.close();
+        }
+    }
+
+    private void comparePublishedEntry(@NotNull final SingleChronicleQueueStore target,
+                                       @NotNull final Wire comparisonWire,
+                                       final int cycle,
+                                       final long sequenceNumber,
+                                       @NotNull final BytesStore<?, ?> suppliedBytes, boolean strict) {
+        final Bytes<?> existingBytes = comparisonWire.bytes();
+        final long savedReadPosition = existingBytes.readPosition();
+        final long savedReadLimit = existingBytes.readLimit();
+        try {
+            final ExcerptContext comparisonContext = new WireExcerptContext(comparisonWire, timeoutMS());
+            final ScanResult scanResult = target.moveToIndexForRead(comparisonContext, sequenceNumber);
+            if (scanResult != ScanResult.FOUND) {
+                if (strict)
+                    throw new DivergentQueueIndexException(queue.fileAbsolutePath(), queue.rollCycle().toIndex(cycle, sequenceNumber),
+                            -1, suppliedBytes.readRemaining(), "unverifiable(" + scanResult + ")");
+                warnUnableToComparePublishedEntry(cycle, sequenceNumber, suppliedBytes, scanResult);
+                return;
+            }
+            compareExistingEntry(cycle, sequenceNumber, existingBytes, suppliedBytes, "published", strict);
+
+        } finally {
+            existingBytes.readLimit(savedReadLimit);
+            existingBytes.readPosition(savedReadPosition);
+        }
+    }
+
+    private void compareExistingEntry(final int cycle,
+                                      final long sequenceNumber,
+                                      @NotNull final Bytes<?> existingBytes,
+                                      @NotNull final BytesStore<?, ?> suppliedBytes,
+                                      final String recordState, boolean strict) {
+        final int header = existingBytes.readVolatileInt();
+        if (strict && !isReadyData(header))
+            throw new DivergentQueueIndexException(queue.fileAbsolutePath(), queue.rollCycle().toIndex(cycle, sequenceNumber),
+                    -1, suppliedBytes.readRemaining(), "unverifiable");
+        assert isReadyData(header);
+        final int existingLength = lengthOf(header);
+        final long suppliedLength = suppliedBytes.readRemaining();
+        final long index = queue.rollCycle().toIndex(cycle, sequenceNumber);
+        if (existingLength == suppliedLength
+                && existingBytes.equalBytes(suppliedBytes, existingLength)) {
+            if (Jvm.isDebugEnabled(getClass()))
+                Jvm.debug().on(getClass(), "Exact-index duplicate matches " + recordState + " content and was ignored: queue="
+                        + queue.fileAbsolutePath() + ", cycle=" + cycle + ", index=0x" + Long.toHexString(index)
+                        + ", length=" + existingLength);
+            return;
+        }
+
+        if (strict)
+            throw new DivergentQueueIndexException(queue.fileAbsolutePath(), index, existingLength, suppliedLength, recordState);
+
+        Jvm.warn().on(getClass(), "Exact-index duplicate differs from " + recordState + " content and was ignored: queue="
+                + queue.fileAbsolutePath() + ", cycle=" + cycle + ", index=0x" + Long.toHexString(index)
+                + ", existingLength=" + existingLength + ", suppliedLength=" + suppliedLength
+                + (existingLength == suppliedLength ? " (same length, different bytes)" : " (length mismatch)"));
+    }
+
+    private void warnUnableToComparePublishedEntry(final int cycle,
+                                                   final long sequenceNumber,
+                                                   @NotNull final BytesStore<?, ?> suppliedBytes,
+                                                   @NotNull final ScanResult reason) {
+        final long index = queue.rollCycle().toIndex(cycle, sequenceNumber);
+        Jvm.warn().on(getClass(), "Exact-index duplicate could not be compared and was ignored: queue="
+                + queue.fileAbsolutePath() + ", cycle=" + cycle + ", index=0x" + Long.toHexString(index)
+                + ", suppliedLength=" + suppliedBytes.readRemaining() + ", reason=" + reason);
+    }
+
+    private static final class WireExcerptContext implements ExcerptContext {
+        @NotNull
+        private final Wire wire;
+        private final long timeoutMS;
+
+        private WireExcerptContext(@NotNull final Wire wire, final long timeoutMS) {
+            this.wire = wire;
+            this.timeoutMS = timeoutMS;
+        }
+
+        @Override
+        public Wire wire() {
+            return wire;
+        }
+
+        @Override
+        public Wire wireForIndex() {
+            return wire;
+        }
+
+        @Override
+        public long timeoutMS() {
+            return timeoutMS;
+        }
+    }
+
+    private static final class ExactIndexState {
+        private final boolean targetExists;
+        private final long publishedPosition;
+        private final long lastPublishedSequence;
+        private final long lastPhysicalSequence;
+        private final int terminalHeader;
+
+        private ExactIndexState(boolean targetExists,
+                                long publishedPosition,
+                                long lastPublishedSequence,
+                                long lastPhysicalSequence,
+                                int terminalHeader) {
+            this.targetExists = targetExists;
+            this.publishedPosition = publishedPosition;
+            this.lastPublishedSequence = lastPublishedSequence;
+            this.lastPhysicalSequence = lastPhysicalSequence;
+            this.terminalHeader = terminalHeader;
+        }
+
+        private static ExactIndexState absent() {
+            return new ExactIndexState(false, 0, -1, -1, NOT_INITIALIZED);
+        }
+
+        private boolean hasPublishedIndex() {
+            return lastPublishedSequence >= 0;
+        }
+
+        private long publishedIndex(RollCycle rollCycle, int cycle) {
+            return rollCycle.toIndex(cycle, lastPublishedSequence);
+        }
+
+        private long nextPhysicalIndex(RollCycle rollCycle, int cycle) {
+            return rollCycle.toIndex(cycle, lastPhysicalSequence + 1);
+        }
+    }
+
+    private void requireAbsentExactTargetCanBeCreated(final int targetCycle) {
+        final int publishedLast = queue.lastPublishedCycle();
+        if (publishedLast == UNSET_CYCLE)
+            return;
+        final int publishedFirst = queue.firstPublishedCycleWithoutRefresh();
+        if (targetCycle < publishedFirst || targetCycle > publishedLast)
+            return;
+        if (targetCycle == publishedLast)
+            throw missingPublishedCycle(targetCycle);
+        throw new IllegalStateException("Cannot create absent exact-index cycle " + targetCycle
+                + " within retained published range " + publishedFirst + ".." + publishedLast
+                + " for queue=" + queue.fileAbsolutePath());
+    }
+
+    private void requirePaddedExactStore(final SingleChronicleQueueStore target, final int cycle) {
+        if (target.dataVersion() == 0)
+            throw new UnsupportedOperationException("Exact-index recovery is not supported for "
+                    + "legacy unpadded queue stores: queue=" + queue.fileAbsolutePath()
+                    + ", cycle=" + cycle);
     }
 
     private void writeBytesInternal(@NotNull final BytesStore<?, ?> bytes, boolean metadata) {
@@ -967,7 +1526,6 @@ class StoreAppender extends AbstractCloseable
         try {
             int safeLength = (int) queue.overlapSize();
             assert count == 0 : "count=" + count;
-            // Rolling forward would write at a different index from the one the caller requested.
             openContext(metadata, safeLength, false);
 
             try {
@@ -1116,6 +1674,13 @@ class StoreAppender extends AbstractCloseable
     void writeIndexForPosition(final long index, final long position) throws StreamCorruptedException {
         long sequenceNumber = queue.rollCycle().toSequenceNumber(index);
         store.setPositionForSequenceNumber(this, sequenceNumber, position);
+    }
+
+    private void recordCommittedData(final long index, final long position) throws StreamCorruptedException {
+        lastPosition = position;
+        lastIndex(index);
+        store.writePosition(position);
+        writeIndexForPosition(index, position);
     }
 
     /**
@@ -1456,17 +2021,13 @@ class StoreAppender extends AbstractCloseable
                 throw e;
             }
 
-            lastPosition = positionOfHeader;
-
             if (!metaData) {
-                lastIndex(wire.headerNumber());
-                store.writePosition(positionOfHeader);
-                if (lastIndex != Long.MIN_VALUE) {
-                    writeIndexForPosition(lastIndex, positionOfHeader);
-                    if (queue.appenderListener != null) {
-                        callAppenderListener();
-                    }
+                recordCommittedData(wire.headerNumber(), positionOfHeader);
+                if (queue.appenderListener != null) {
+                    callAppenderListener();
                 }
+            } else {
+                lastPosition = positionOfHeader;
             }
         }
 

@@ -3,6 +3,8 @@
  */
 package net.openhft.chronicle.queue.impl.single;
 
+import net.openhft.chronicle.bytes.Bytes;
+import net.openhft.chronicle.bytes.BytesUtil;
 import net.openhft.chronicle.bytes.MappedBytes;
 import net.openhft.chronicle.bytes.MappedFile;
 import net.openhft.chronicle.core.Jvm;
@@ -392,6 +394,19 @@ public class SingleChronicleQueueStore extends AbstractCloseable implements Wire
         return indexing.lastSequenceNumber(ec);
     }
 
+    long lastPublishedSequenceNumber(Wire wire) {
+        throwExceptionIfClosedInSetter();
+        final long publishedPosition = writePosition.getVolatileValue();
+        if (publishedPosition == 0)
+            return -1;
+
+        try {
+            return indexing.sequenceForPositionWithoutSequenceShortcut(wire, publishedPosition, true);
+        } catch (StreamCorruptedException e) {
+            throw Jvm.rethrow(e);
+        }
+    }
+
     /**
      * Returns a string representation of the store's current state, including details about indexing,
      * write position, mapped file, and whether the store is closed.
@@ -518,6 +533,7 @@ public class SingleChronicleQueueStore extends AbstractCloseable implements Wire
         // If unable to reserve bytes, create a new instance of MappedBytes and try again
         try (MappedBytes bytes = MappedBytes.mappedBytes(mappedFile.file(), mappedFile.chunkSize())) {
             Wire wire0 = WireType.valueOf(wire).apply(bytes);
+            wire0.usePadding(dataVersion > 0);
             return writeEOFAndShrink(wire0, timeoutMS);
 
         } catch (Exception e) {
