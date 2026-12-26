@@ -26,6 +26,7 @@ import net.openhft.chronicle.queue.impl.*;
 import net.openhft.chronicle.queue.impl.single.namedtailer.IndexUpdater;
 import net.openhft.chronicle.queue.impl.single.namedtailer.IndexUpdaterFactory;
 import net.openhft.chronicle.queue.impl.table.SingleTableStore;
+import net.openhft.chronicle.queue.impl.table.ReadonlyTableStore;
 import net.openhft.chronicle.queue.internal.AnalyticsHolder;
 import net.openhft.chronicle.threads.DiskSpaceMonitor;
 import net.openhft.chronicle.threads.TimingPauser;
@@ -190,7 +191,7 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
             readOnly = builder.readOnly();
             appenderListener = builder.appenderListener();
 
-            if (metaStore.readOnly()) {
+            if (metaStore instanceof ReadonlyTableStore) {
                 this.directoryListing = new FileSystemDirectoryListing(path, fileNameToCycleFunction(), time);
             } else {
                 this.directoryListing = readOnly
@@ -765,7 +766,45 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     @Override
     @NotNull
     public LongValue indexForId(@NotNull String id) {
-        return this.metaStore.doWithExclusiveLock((ts) -> ts.acquireValueFor("index." + id, 0L));
+        return this.metaStore.doWithExclusiveLock(ts -> ts.acquireValueFor(NamedTailerMetadata.INDEX_PREFIX + id, 0L));
+    }
+
+    /**
+     * Returns detached committed named-tailer positions in raw name order without creating keys.
+     * Structural registration is locked during the scan; independently updated index values are
+     * not an atomic multi-tailer snapshot. Zero denotes a never-read or parked tailer.
+     * Replicated lock/version bookkeeping is excluded; distinguishable legacy ids are retained.
+     *
+     * @return a detached name-to-index map, empty when there is no metadata table
+     */
+    public NavigableMap<String, Long> namedTailerIndexes() {
+        throwExceptionIfClosed();
+        if (!metaStore.readOnly())
+            return metaStore.doWithExclusiveLock(SingleChronicleQueue::scanNamedTailerIndexes);
+        if (!(metaStore instanceof SingleTableStore))
+            return new TreeMap<>();
+        File metadataFile = new File(path, QUEUE_METADATA_FILE);
+        return SingleTableStore.doWithSharedLock(metadataFile,
+                SingleChronicleQueue::scanNamedTailerIndexes, () -> metaStore);
+    }
+
+    /**
+     * Reads detached named-tailer positions from an already opened metadata table, without opening roll files.
+     * The caller must hold the table's structural lock or exclusively own a stable copy. The scan does not
+     * create keys, change the table's cursor state or close the caller-owned table.
+     *
+     * @param tableStore the metadata table to inspect
+     * @return committed positions with replication bookkeeping excluded
+     */
+    public static NavigableMap<String, Long> scanNamedTailerIndexes(TableStore<?> tableStore) {
+        final NavigableMap<String, Long> metadataIndexes = new TreeMap<>();
+        tableStore.forEachKey(metadataIndexes, (acc, key, value) -> {
+            final String k = key.toString();
+            if (k.startsWith(NamedTailerMetadata.INDEX_PREFIX))
+                acc.put(k.substring(NamedTailerMetadata.INDEX_PREFIX.length()), value.int64());
+        });
+
+        return NamedTailerMetadata.selectNamedTailerIndexes(metadataIndexes);
     }
 
     /**
