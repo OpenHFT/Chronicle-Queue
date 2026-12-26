@@ -285,8 +285,17 @@ public class SingleChronicleQueueBuilder extends SelfDescribingMarshallable impl
                 queue.indexCount(),
                 queue.indexSpacing());
 
-        wire.writeEventName(MetaDataKeys.header).typedMarshallable(wireStore);
-        return wireStore;
+        // The builder owns the store until header serialization succeeds, so release it on any Throwable
+        // to avoid leaking reservations without closing a store returned to the caller.
+        boolean failed = true;
+        try {
+            wire.writeEventName(MetaDataKeys.header).typedMarshallable(wireStore);
+            failed = false;
+            return wireStore;
+        } finally {
+            if (failed)
+                Closeable.closeQuietly(wireStore);
+        }
     }
 
     /**

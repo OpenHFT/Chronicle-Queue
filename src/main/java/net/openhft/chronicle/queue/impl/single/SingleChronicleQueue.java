@@ -1428,6 +1428,8 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
             @NotNull final RollingResourcesCache.Resource dateValue = that
                     .dateCache.resourceFor(cycle);
             MappedBytes mappedBytes = null;
+            SingleChronicleQueueStore wireStore = null;
+            boolean failed = true;
             try {
                 File path = dateValue.path;
 
@@ -1436,6 +1438,7 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                         (cycle > directoryListing.getMaxCreatedCycle()
                                 || cycle < directoryListing.getMinCreatedCycle()
                                 || !path.exists())) {
+                    failed = false;
                     return null;
                 }
 
@@ -1464,7 +1467,6 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                 wire.pauser(pauserSupplier.get());
                 wire.headerNumber(rollCycle.toIndex(cycle, 0));
 
-                SingleChronicleQueueStore wireStore;
                 try {
                     if (!readOnly && createStrategy == CreateStrategy.CREATE && wire.writeFirstHeader()) {
                         // implicitly reserves the wireStore for this StoreSupplier
@@ -1478,6 +1480,7 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                             File cycleFile = mappedBytes.mappedFile().file();
 
                             mappedBytes.close();
+                            mappedBytes = null;
                             mappedFileCache.remove(path);
 
                             if (!readOnly && createStrategy != CreateStrategy.READ_ONLY && cycleFileRenamed != cycle) {
@@ -1486,39 +1489,57 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                                 if (acquired == null)
                                     throw e;
 
+                                failed = false;
                                 return acquired;
                             }
 
                             if (Jvm.debug().isEnabled(SingleChronicleQueue.class)) {
                                 Jvm.debug().on(SingleChronicleQueue.class, "Cycle file not ready: " + cycleFile.getAbsolutePath());
                             }
+                            failed = false;
                             return null;
                         }
 
                         final ValueIn valueIn = readWireStoreValue(wire);
-                        try {
-                            wireStore = valueIn.typedMarshallable();
-                        } catch (Throwable t) {
-                            mappedBytes.close();
-                            throw t;
-                        }
+                        wireStore = valueIn.typedMarshallable();
                     }
                 } catch (InternalError e) {
-                    long pos = Objects.requireNonNull(((Bytes<?>) mappedBytes).bytesStore()).addressForRead(0);
-                    String s = Long.toHexString(pos);
-                    System.err.println("pos=" + s);
-                    try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream("/proc/self/maps")))) {
-                        for (String line; (line = br.readLine()) != null; )
-                            if (line.contains(".cq4"))
-                                System.err.println(line);
-                    }
+                    printMappingDiagnostics(mappedBytes, e);
                     throw e;
                 }
+                failed = false;
                 return wireStore;
 
             } catch (@NotNull TimeoutException | IOException e) {
-                Closeable.closeQuietly(mappedBytes);
                 throw Jvm.rethrow(e);
+            } finally {
+                if (failed) {
+                    // A returned store holds reservations beyond its provisional mappedBytes, so close the store itself.
+                    if (wireStore != null)
+                        Closeable.closeQuietly(wireStore);
+                    else
+                        // If acquisition fails before returning a store, release the provisional mappedBytes here.
+                        Closeable.closeQuietly(mappedBytes);
+                }
+            }
+        }
+
+        private void printMappingDiagnostics(MappedBytes mappedBytes, InternalError failure) {
+            try {
+                if (mappedBytes.refCount() > 0 && ((Bytes<?>) mappedBytes).bytesStore() != null) {
+                    long pos = ((Bytes<?>) mappedBytes).bytesStore().addressForRead(0);
+                    Jvm.warn().on(SingleChronicleQueue.class, "Mapping diagnostic: pos=" + Long.toHexString(pos));
+                }
+                if (!OS.isLinux())
+                    return;
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream("/proc/self/maps")))) {
+                    for (String line; (line = br.readLine()) != null; )
+                        if (line.contains(".cq4"))
+                            Jvm.warn().on(SingleChronicleQueue.class, "Mapping diagnostic: " + line);
+                }
+            } catch (IOException | RuntimeException | InternalError diagnosticFailure) {
+                // Diagnostics must not hide the native failure or bypass acquisition cleanup.
+                failure.addSuppressed(diagnosticFailure);
             }
         }
 
