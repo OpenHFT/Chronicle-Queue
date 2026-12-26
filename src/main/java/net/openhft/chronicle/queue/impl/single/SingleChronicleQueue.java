@@ -1396,8 +1396,6 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
          * @throws IOException      in case of IO errors
          * @throws TimeoutException if acquiring the store times out
          */
-        // Failed native acquisition must release ownership even when it throws an Error.
-        @SuppressWarnings("java:S1181")
         @Override
         public SingleChronicleQueueStore acquire(int cycle, CreateStrategy createStrategy) {
             throwExceptionIfClosed();
@@ -1407,6 +1405,7 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                     .dateCache.resourceFor(cycle);
             MappedBytes mappedBytes = null;
             SingleChronicleQueueStore wireStore = null;
+            boolean failed = true;
             try {
                 File path = dateValue.path;
 
@@ -1415,6 +1414,7 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                         (cycle > directoryListing.getMaxCreatedCycle()
                                 || cycle < directoryListing.getMinCreatedCycle()
                                 || !path.exists())) {
+                    failed = false;
                     return null;
                 }
 
@@ -1456,6 +1456,7 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                             File cycleFile = mappedBytes.mappedFile().file();
 
                             mappedBytes.close();
+                            mappedBytes = null;
                             mappedFileCache.remove(path);
 
                             if (!readOnly && createStrategy != CreateStrategy.READ_ONLY && cycleFileRenamed != cycle) {
@@ -1464,40 +1465,38 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                                 if (acquired == null)
                                     throw e;
 
+                                failed = false;
                                 return acquired;
                             }
 
                             if (Jvm.debug().isEnabled(SingleChronicleQueue.class)) {
                                 Jvm.debug().on(SingleChronicleQueue.class, "Cycle file not ready: " + cycleFile.getAbsolutePath());
                             }
+                            failed = false;
                             return null;
                         }
 
                         final ValueIn valueIn = readWireStoreValue(wire);
-                        try {
-                            wireStore = valueIn.typedMarshallable();
-                        } catch (Throwable t) {
-                            mappedBytes.close();
-                            throw t;
-                        }
+                        wireStore = valueIn.typedMarshallable();
                     }
                 } catch (InternalError e) {
                     printMappingDiagnostics(mappedBytes, e);
                     throw e;
                 }
+                failed = false;
                 return wireStore;
 
             } catch (@NotNull TimeoutException | IOException e) {
-                Closeable.closeQuietly(mappedBytes);
                 throw Jvm.rethrow(e);
-            } catch (RuntimeException | Error e) {
-                // A returned store holds reservations beyond its provisional mappedBytes, so close the store itself.
-                if (wireStore != null)
-                    Closeable.closeQuietly(wireStore);
-                else
-                    // If acquisition fails before returning a store, release the provisional mappedBytes here.
-                    Closeable.closeQuietly(mappedBytes);
-                throw e;
+            } finally {
+                if (failed) {
+                    // A returned store holds reservations beyond its provisional mappedBytes, so close the store itself.
+                    if (wireStore != null)
+                        Closeable.closeQuietly(wireStore);
+                    else
+                        // If acquisition fails before returning a store, release the provisional mappedBytes here.
+                        Closeable.closeQuietly(mappedBytes);
+                }
             }
         }
 

@@ -21,11 +21,13 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
+import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import static net.openhft.chronicle.queue.impl.WireStoreSupplier.CreateStrategy.CREATE;
 import static net.openhft.chronicle.queue.rollcycles.TestRollCycles.TEST_DAILY;
@@ -93,6 +95,24 @@ public class StoreAcquisitionFailureTest extends QueueTestCommon {
     @Test
     public void indexFailuresReleaseBeforeQueueCloseAndAllowSuccessfulTransfer() {
         assertRepeatedFailureAndSuccessfulTransfer("index");
+    }
+
+    @Test
+    public void checkedFactoryFailuresReleaseProvisionalBytesBeforeQueueClose() {
+        Throwable failure = error ? new Throwable("injected factory") : new Exception("injected factory");
+        assertRepeatedFailureAndSuccessfulTransfer("factory", failure);
+    }
+
+    @Test
+    public void checkedIndexFailuresReleaseConstructedStoreBeforeQueueClose() {
+        Throwable failure = error ? new Throwable("injected index") : new Exception("injected index");
+        assertRepeatedFailureAndSuccessfulTransfer("index", failure);
+    }
+
+    @Test
+    public void ioAndTimeoutIndexFailuresReleaseConstructedStoreBeforeQueueClose() {
+        Exception failure = error ? new TimeoutException("injected index") : new IOException("injected index");
+        assertRepeatedFailureAndSuccessfulTransfer("index", failure);
     }
 
     @Test
