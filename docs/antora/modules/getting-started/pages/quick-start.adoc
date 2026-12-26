@@ -126,15 +126,16 @@ queue.dump();
 
 === Cleaning Up [[cleaning_up]]
 
-Chronicle Queue stores its data off-heap, therefore it is recommended that you call `.close()` once you have finished working with Chronicle Queue to free up resources.
+Finish all reads and writes before calling `close()` to release the queue's off-heap resources.
 
 [source,java]
 ----
 queue.close();
 ----
 
-IMPORTANT: No data will be lost when closing the queue.
-This procedure only cleans up resources that were used at runtime.
+If other threads use the queue, join them before closing it or share one `QueueWorkerGroup`.
+Run each loop or batch through `tryRun` and let the group close the queue through `tryClose`.
+A rejected shutdown attempt requires a retry outside the worker. Direct calls to `queue.close()` bypass the group.
 
 === Putting It All Together
 
