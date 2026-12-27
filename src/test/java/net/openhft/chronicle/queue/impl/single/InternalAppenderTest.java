@@ -29,7 +29,6 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
-import static org.junit.Assume.assumeFalse;
 
 public class InternalAppenderTest extends QueueTestCommon {
 
@@ -71,7 +70,6 @@ public class InternalAppenderTest extends QueueTestCommon {
 
     @Test
     public void comparisonReleasesOlderRollMappingAndClosesWithAppender() throws Exception {
-        assumeFalse(OS.isWindows());
         File dir = getTmpDir();
         SetTimeProvider time = new SetTimeProvider(1_700_000_000_000L);
         try (SingleChronicleQueue queue = SingleChronicleQueueBuilder.binary(dir)
@@ -98,14 +96,19 @@ public class InternalAppenderTest extends QueueTestCommon {
                 assertNotNull(cached);
                 assertFalse(cached.isClosed());
 
-                String maps = new String(Files.readAllBytes(Paths.get("/proc/self/maps")), StandardCharsets.UTF_8);
-                Set<String> mapped = new TreeSet<>();
-                for (String line : maps.split("\n")) {
-                    if (line.contains(dir.getAbsolutePath()))
-                        mapped.add(line.substring(line.lastIndexOf('/') + 1));
+                assertEquals("comparison tailer must release its cycle", Integer.MIN_VALUE, cached.cycle());
+                assertEquals(currentRollName, appender.currentFile().getName());
+                // Linux also exposes the actual mappings so we can check for leaked references.
+                if (OS.isLinux()) {
+                    String maps = new String(Files.readAllBytes(Paths.get("/proc/self/maps")), StandardCharsets.UTF_8);
+                    Set<String> mapped = new TreeSet<>();
+                    for (String line : maps.split("\n")) {
+                        if (line.contains(dir.getAbsolutePath()))
+                            mapped.add(line.substring(line.lastIndexOf('/') + 1));
+                    }
+                    assertTrue("expected current roll mapped: " + mapped, mapped.contains(currentRollName));
+                    assertFalse("older roll must be released after comparison: " + mapped, mapped.contains(oldRollName));
                 }
-                assertTrue("expected current roll mapped: " + mapped, mapped.contains(currentRollName));
-                assertFalse("older roll must be released after comparison: " + mapped, mapped.contains(oldRollName));
             } finally {
                 same.releaseLast();
             }
