@@ -5,8 +5,8 @@ package net.openhft.chronicle.queue.issue;
 
 import net.openhft.chronicle.bytes.Bytes;
 import net.openhft.chronicle.bytes.BytesStore;
+import net.openhft.chronicle.bytes.MappedBytes;
 import net.openhft.chronicle.bytes.MappedFile;
-import net.openhft.chronicle.core.Jvm;
 import net.openhft.chronicle.core.OS;
 import net.openhft.chronicle.core.io.BackgroundResourceReleaser;
 import net.openhft.chronicle.core.io.IOTools;
@@ -155,7 +155,7 @@ public class ReaderResizesFileTest {
                 }
                 assertNotSame(heldStore, appender.wire().bytes().bytesStore(), "Writer must cross a mapping boundary");
                 assertTrue(cycle.length() > originalLength, "The test must actually grow the file");
-                MappedFile mapped = Jvm.getValue(heldStore, "mappedFile");
+                MappedFile mapped = ((MappedBytes) tailerBytes).mappedFile();
                 assertTrue(mapped.chunkCount() >= 2, "At least two chunks must be mapped");
                 assertFalse(tailerReleased.get(), "The open document must retain its mapped-store ownership");
                 assertEquals(entries * 8L, tailerBytes.readRemaining());

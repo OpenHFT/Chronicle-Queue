@@ -20,7 +20,6 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 import java.lang.ref.WeakReference;
-import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
@@ -68,7 +67,7 @@ public class SCQIndexingHolderLifecycleTest {
                 long index = appender.lastIndexAppended() - 4;
                 assertTrue(tailer.moveToIndex(index));
                 assertEquals("m4", tailer.readText());
-                SCQIndexing indexing = Jvm.getValue(Jvm.getValue(appender, "store"), "indexing");
+                SCQIndexing indexing = ((StoreAppender) appender).store.indexing;
                 int reservations = indexing.closeables.size();
                 assertTrue("Both index views must have been created", reservations >= 2);
                 store = appender.wire().bytes().bytesStore();
@@ -102,8 +101,10 @@ public class SCQIndexingHolderLifecycleTest {
         }
         assertNull("GC control was not collected; the precondition was not established", control.get());
         // When this regression is run against the old source, prove its weak holders cleared.
-        for (String name : new String[]{"indexArray", "index2indexArray"}) {
-            Object cached = Jvm.<ThreadLocal<?>>getValue(indexing, name).get();
+        for (Object cached : new Object[]{
+                indexing.indexArrayHolderForTesting(),
+                indexing.index2IndexArrayHolderForTesting()
+        }) {
             if (cached instanceof WeakReference)
                 assertNull("Baseline holder must clear before the lookup", ((WeakReference<?>) cached).get());
         }
@@ -168,12 +169,8 @@ public class SCQIndexingHolderLifecycleTest {
         }
     }
 
-    private static void createViews(SCQIndexing indexing) throws Exception {
-        for (String name : new String[]{"getIndexArray", "getIndex2IndexArray"}) {
-            Method method = SCQIndexing.class.getDeclaredMethod(name);
-            method.setAccessible(true);
-            method.invoke(indexing);
-        }
+    private static void createViews(SCQIndexing indexing) {
+        indexing.createViewsForTesting();
         assertEquals(2, indexing.closeables.size());
     }
 }

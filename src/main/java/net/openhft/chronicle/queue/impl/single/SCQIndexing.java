@@ -190,6 +190,21 @@ class SCQIndexing extends AbstractCloseable implements Indexing, Demarshallable,
         return holder;
     }
 
+    @Nullable
+    Object indexArrayHolderForTesting() {
+        return indexArray.get();
+    }
+
+    @Nullable
+    Object index2IndexArrayHolderForTesting() {
+        return index2indexArray.get();
+    }
+
+    void createViewsForTesting() {
+        getIndexArray();
+        getIndex2IndexArray();
+    }
+
     /**
      * Serializes the indexing fields of this class to the provided {@link WireOut} object.
      * The fields include the index count, index spacing, and binding the {@code index2Index}
