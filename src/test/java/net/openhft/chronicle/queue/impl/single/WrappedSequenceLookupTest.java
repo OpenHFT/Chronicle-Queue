@@ -22,6 +22,7 @@ import java.io.StreamCorruptedException;
 import java.nio.file.Path;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -91,15 +92,25 @@ class WrappedSequenceLookupTest extends QueueTestCommon {
     }
 
     @Test
-    void earlyAccessEnablesVerification() {
+    void earlyAccessKeepsVerificationOptInUntilTailAnchorsLand() {
         System.setProperty("chronicle.ea", "true");
-        assertTrue(RollCycleEncodeSequence.defaultVerifyWritePosition());
+        System.clearProperty(RollCycleEncodeSequence.VERIFY_WRITE_POSITION);
+        assertFalse(RollCycleEncodeSequence.defaultVerifyWritePosition());
         leaveTrackerOnPreviousRecord(null);
+        assertEquals(appender.lastIndexAppended() - 1, queue.lastIndex());
+    }
+
+    @Test
+    void explicitTrueEnablesVerificationUnderEarlyAccess() {
+        System.setProperty("chronicle.ea", "true");
+        setVerification("true");
+        assertTrue(RollCycleEncodeSequence.defaultVerifyWritePosition());
+        leaveTrackerOnPreviousRecord("true");
         assertEquals(appender.lastIndexAppended(), queue.lastIndex());
     }
 
     @Test
-    void explicitFalseOverridesEarlyAccess() {
+    void explicitFalseRemainsDisabledUnderEarlyAccess() {
         System.setProperty("chronicle.ea", "true");
         leaveTrackerOnPreviousRecord("false");
         assertEquals(appender.lastIndexAppended() - 1, queue.lastIndex());

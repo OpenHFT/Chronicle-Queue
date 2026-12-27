@@ -14,12 +14,12 @@ import net.openhft.chronicle.wire.Sequence;
  * It is responsible for encoding the sequence and position, and handling sequence retrieval.
  */
 class RollCycleEncodeSequence implements Sequence {
-    // Early-access fix (QUEUE-190): enabled by -Dchronicle.ea=true unless -Dchronicle.queue.verifyWritePosition=false.
+    // QUEUE-190 keeps full write-position verification opt-in until bounded tail anchors (#1838) land.
     static final String VERIFY_WRITE_POSITION = "chronicle.queue.verifyWritePosition";
     final boolean verifyWritePosition = defaultVerifyWritePosition();
 
     static boolean defaultVerifyWritePosition() {
-        return Jvm.getBoolean(VERIFY_WRITE_POSITION, Jvm.getBoolean("chronicle.ea"));
+        return Jvm.getBoolean(VERIFY_WRITE_POSITION);
     }
     private final TwoLongValue writePositionAndSequence;
     private final int cycleShift;
