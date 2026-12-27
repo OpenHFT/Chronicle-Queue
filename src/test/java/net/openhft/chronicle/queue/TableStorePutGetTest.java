@@ -3,6 +3,7 @@
  */
 package net.openhft.chronicle.queue;
 
+import net.openhft.chronicle.bytes.Bytes;
 import net.openhft.chronicle.core.io.IOTools;
 import net.openhft.chronicle.core.time.SetTimeProvider;
 import net.openhft.chronicle.queue.impl.single.SingleChronicleQueue;
@@ -16,6 +17,53 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 public class TableStorePutGetTest extends QueueTestCommon {
+    @Test
+    public void longerKeyFirstSurvivesReopen() {
+        checkEncodedKeys("k\u00e9x", "k\u00e9");
+    }
+
+    @Test
+    public void shorterKeyFirstSurvivesReopen() {
+        checkEncodedKeys("k\u00e9", "k\u00e9x");
+    }
+
+    private static void checkEncodedKeys(String first, String second) {
+        File dir = DirectoryUtils.tempDir("encoded-keys");
+        try (SingleChronicleQueue queue = ChronicleQueue.singleBuilder(dir).testBlockSize().build()) {
+            queue.tableStorePut(first, 42);
+            assertEquals(Long.MIN_VALUE, queue.tableStoreGet(second));
+            queue.tableStorePut(second, 7);
+            queue.tableStorePut("ascii", 11);
+            assertEquals(42, queue.tableStoreGet(first));
+            assertEquals(7, queue.tableStoreGet(second));
+        }
+        try (SingleChronicleQueue queue = ChronicleQueue.singleBuilder(dir).testBlockSize().build()) {
+            assertEquals(42, queue.tableStoreGet(first));
+            assertEquals(7, queue.tableStoreGet(second));
+            queue.tableStorePut(first, 55);
+            assertEquals(55, queue.tableStoreGet(first));
+            assertEquals(7, queue.tableStoreGet(second));
+            assertEquals(11, queue.tableStoreGet("ascii"));
+        }
+    }
+
+    @Test
+    public void bytesKeyUsesOnlyItsReadableSuffix() {
+        File dir = DirectoryUtils.tempDir("positioned-key");
+        Bytes<?> key = Bytes.from("xxabc");
+        try (SingleChronicleQueue queue = ChronicleQueue.singleBuilder(dir).testBlockSize().build()) {
+            key.readPosition(2);
+            queue.tableStorePut(key, 42);
+            assertEquals(42, queue.tableStoreGet("abc"));
+            assertEquals(Long.MIN_VALUE, queue.tableStoreGet("xxa"));
+            queue.tableStorePut("xxa", 77);
+            assertEquals(42, queue.tableStoreGet(key));
+            assertEquals(2, key.readPosition());
+        } finally {
+            key.releaseLast();
+        }
+    }
+
     @Test
     public void indexEntry() {
         SetTimeProvider stp = new SetTimeProvider("2020/10/15T01:01:01");
