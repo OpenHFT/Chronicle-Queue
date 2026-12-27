@@ -24,7 +24,10 @@ import org.jetbrains.annotations.Nullable;
 
 import java.io.EOFException;
 import java.io.File;
+import java.io.IOException;
 import java.io.StreamCorruptedException;
+import java.nio.file.AccessMode;
+import java.nio.file.Path;
 import java.text.ParseException;
 
 import static net.openhft.chronicle.queue.TailerDirection.*;
@@ -45,9 +48,28 @@ class StoreTailer extends AbstractCloseable
     static final int INDEXING_LINEAR_SCAN_THRESHOLD = 70;
     static final ScopedResourcePool<StringBuilder> SBP = StringBuilderPool.createThreadLocal(1);
     static final EOFException EOF_EXCEPTION = new EOFException();
+    private static final AccessMode[] NO_ACCESS_MODES = new AccessMode[0];
 
-    private static boolean rollFileExists(File file) {
-        return file.exists();
+    private File cachedRollFile;
+    private Path cachedRollFilePath;
+
+    private boolean rollFileExists(final File file) {
+        if (file == null)
+            return false;
+        final Path path;
+        if (file == cachedRollFile) {
+            path = cachedRollFilePath;
+        } else {
+            path = file.toPath();
+            cachedRollFile = file;
+            cachedRollFilePath = path;
+        }
+        try {
+            path.getFileSystem().provider().checkAccess(path, NO_ACCESS_MODES);
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     @NotNull
@@ -1591,6 +1613,8 @@ class StoreTailer extends AbstractCloseable
             storePool.closeStore(store);
             store = null;
         }
+        cachedRollFile = null;
+        cachedRollFilePath = null;
         state = UNINITIALISED;
     }
 
