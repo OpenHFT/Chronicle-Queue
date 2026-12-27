@@ -194,11 +194,14 @@ public class SingleChronicleQueueBuilder extends SelfDescribingMarshallable impl
                 throw new IllegalArgumentException("Invalid file type: " + file.getName());
             }
 
+            File parentDirectory = file.getParentFile() != null
+                    ? file.getParentFile()
+                    : file.getAbsoluteFile().getParentFile();
             Jvm.warn().on(SingleChronicleQueueBuilder.class,
                     "Queues should be configured with the queue directory, not a specific filename. Actual file used: "
-                            + file.getParentFile());
+                            + parentDirectory);
 
-            result.path(file.getParentFile());
+            result.path(parentDirectory);
         } else {
             result.path(file);
         }
