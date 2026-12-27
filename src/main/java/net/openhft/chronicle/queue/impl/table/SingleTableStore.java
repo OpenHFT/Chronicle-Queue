@@ -179,13 +179,31 @@ public class SingleTableStore<T extends Metadata> extends AbstractCloseable impl
         final RefCountedLock jvmLock = acquireProcessFileLock(key);
         boolean locked = false;
         try {
+            if (jvmLock.lock.isHeldByCurrentThread()) {
+                if (jvmLock.exclusiveLockActive)
+                    return code.apply(target.get());
+                if (jvmLock.sharedLockActive) {
+                    if (shared)
+                        return code.apply(target.get());
+                    throw new IllegalStateException("Cannot upgrade shared lock to exclusive lock on file " + file);
+                }
+            }
             if (!tryAcquireJvmLock(jvmLock.lock, timeoutNanos))
                 throw new IllegalStateException("Unable to claim exclusive " + type + " lock on file " + file);
             locked = true;
             try (FileChannel channel = FileChannel.open(file.toPath(), readOrWrite);
                  Closeable afterUnlock = SingleTableStore::runAfterUnlockBeforeCloseHook;
                  FileLock lock = awaitLock(channel, shared, file, startNanos, timeoutNanos)) {
-                return code.apply(target.get());
+                if (shared)
+                    jvmLock.sharedLockActive = true;
+                else
+                    jvmLock.exclusiveLockActive = true;
+                try {
+                    return code.apply(target.get());
+                } finally {
+                    jvmLock.sharedLockActive = false;
+                    jvmLock.exclusiveLockActive = false;
+                }
             } catch (IOException e) {
                 throw new IllegalStateException("Couldn't perform operation with " + type + " file lock", e);
             }
@@ -231,6 +249,8 @@ public class SingleTableStore<T extends Metadata> extends AbstractCloseable impl
 
     private static final class RefCountedLock {
         final ReentrantLock lock = new ReentrantLock();
+        boolean sharedLockActive;
+        boolean exclusiveLockActive;
         int refs;
     }
 
