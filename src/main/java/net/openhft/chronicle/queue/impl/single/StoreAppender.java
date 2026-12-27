@@ -230,11 +230,15 @@ class StoreAppender extends AbstractCloseable
         try (DocumentContext dc = writingDocument()) {
             Bytes<?> bytes = dc.wire().bytes();
             long wp = bytes.writePosition();
-            marshallable.writeMarshallable(bytes);
-
-            // Rollback if no data was written
-            if (wp == bytes.writePosition())
-                dc.rollbackOnClose();
+            boolean failed = true;
+            try {
+                marshallable.writeMarshallable(bytes);
+                failed = false;
+            } finally {
+                // Roll back if the encoder failed or wrote no data
+                if (failed || wp == bytes.writePosition())
+                    dc.rollbackOnClose();
+            }
         }
     }
 
@@ -402,6 +406,9 @@ class StoreAppender extends AbstractCloseable
         wire.parent(this);
         wire.pauser(queue.pauserSupplier.get());
         resetPosition();
+        // Rollback and micro-touch must use a position from this store, even if
+        // its first encoder fails before publishing a document.
+        lastPosition = store.writePosition();
         queue.onRoll(cycle);
     }
 
@@ -706,7 +713,15 @@ class StoreAppender extends AbstractCloseable
         assert header != NOT_INITIALIZED;
         lastPos += lengthOf(bytes.readVolatileInt(lastPos)) + SPB_HEADER_SIZE;
         bytes.writePosition(lastPos);
-        return wire.enterHeader(safeLength);
+        boolean failed = true;
+        try {
+            long headerPosition = wire.enterHeader(safeLength);
+            failed = false;
+            return headerPosition;
+        } finally {
+            if (failed)
+                ((InternalWire) wire).forceNotInsideHeader();
+        }
     }
 
     /**
@@ -781,6 +796,9 @@ class StoreAppender extends AbstractCloseable
         throwExceptionIfClosed();
         checkAppendLock();
         writeLock.lock();
+        boolean prepared = false;
+        boolean failed = true;
+        long previousLimit = 0;
         try {
             int cycle = queue.cycle();
             if (wire == null)
@@ -789,13 +807,16 @@ class StoreAppender extends AbstractCloseable
             if (this.cycle != cycle)
                 rollCycleTo(cycle);
 
+            previousLimit = wire.bytes().writeLimit();
             this.positionOfHeader = writeHeader(wire, (int) queue.overlapSize()); // writeHeader sets wire.byte().writePosition
+            prepared = true;
 
             assert isInsideHeader(wire);
             beforeAppend(wire, wire.headerNumber() + 1);
             Bytes<?> wireBytes = wire.bytes();
             wireBytes.write(bytes);
             wire.updateHeader(positionOfHeader, false, 0);
+            failed = false;
             lastIndex(wire.headerNumber());
             lastPosition = positionOfHeader;
             store.writePosition(positionOfHeader);
@@ -803,7 +824,36 @@ class StoreAppender extends AbstractCloseable
         } catch (StreamCorruptedException e) {
             throw new AssertionError(e);
         } finally {
-            writeLock.unlock();
+            try {
+                if (prepared && failed)
+                    rollbackUncommittedHeader(previousLimit);
+            } finally {
+                writeLock.unlock();
+            }
+        }
+    }
+
+    private void rollbackUncommittedHeader(final long previousLimit) {
+        final Wire currentWire = this.wire;
+        if (currentWire == null)
+            return;
+        final Bytes<?> wireBytes = currentWire.bytes();
+        try {
+            long end = wireBytes.writePosition();
+            wireBytes.writeLimit(Math.max(wireBytes.writeLimit(), previousLimit));
+            for (long i = positionOfHeader; i <= end; i++)
+                wireBytes.writeByte(i, (byte) 0);
+            long resetPos = store != null ? store.writePosition() : this.lastPosition;
+            position0(resetPos, resetPos, wireBytes);
+            wireBytes.writeLimit(previousLimit);
+        } catch (BufferOverflowException | IllegalStateException e) {
+            if ((wireBytes instanceof MappedBytes && ((MappedBytes) wireBytes).isClosed())
+                    || (store != null && store.isClosed()))
+                Jvm.warn().on(getClass(), "Unable to roll back excerpt as it is closed.");
+            else
+                throw e;
+        } finally {
+            ((InternalWire) currentWire).forceNotInsideHeader();
         }
     }
 
