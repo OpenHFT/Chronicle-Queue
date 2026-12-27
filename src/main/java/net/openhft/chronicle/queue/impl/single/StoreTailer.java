@@ -1561,6 +1561,20 @@ class StoreTailer extends AbstractCloseable
     }
 
     /**
+     * Releases any mapped roll store and cached wires without closing this tailer.
+     */
+    void releaseCurrentStore() {
+        context.wire(null);
+        final Wire w0 = wireForIndex;
+        if (w0 != null)
+            w0.bytes().release(INIT);
+        wireForIndex = null;
+        releaseStore();
+        setCycle(Integer.MIN_VALUE);
+        moveToState.reset();
+    }
+
+    /**
      * Enables or disables reading after replica acknowledgment.
      *
      * @param readAfterReplicaAcknowledged True to enable reading after acknowledgment, false otherwise.
