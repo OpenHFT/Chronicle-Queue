@@ -114,7 +114,7 @@ public interface Reader {
     /**
      * Sets the maximum number of history records to read from the queue.
      *
-     * @param maxHistoryRecords The maximum number of history records.
+     * @param maxHistoryRecords The maximum number of history records. Zero skips existing records.
      * @return The current instance of {@link Reader}
      */
     Reader historyRecords(final long maxHistoryRecords);

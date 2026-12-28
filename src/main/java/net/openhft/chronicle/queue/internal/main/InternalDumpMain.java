@@ -16,6 +16,7 @@ import org.jetbrains.annotations.NotNull;
 import java.io.*;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
+import java.util.function.IntConsumer;
 
 import static java.lang.System.err;
 
@@ -29,6 +30,7 @@ public class InternalDumpMain {
     private static final boolean SKIP_TABLE_STORE = Jvm.getBoolean("skipTableStoreDump");
     private static final boolean UNALIGNED = Jvm.getBoolean("dumpUnaligned");
     private static final int LENGTH = ", 0".length();
+    static volatile IntConsumer exitHandler = System::exit;
 
     static {
         SingleChronicleQueueBuilder.addAliases();
@@ -41,7 +43,38 @@ public class InternalDumpMain {
      * @throws FileNotFoundException if the provided file path is invalid
      */
     public static void main(String[] args) throws FileNotFoundException {
+        new InternalDumpMain().run(args);
+    }
+
+    /**
+     * Executes the dump command with the supplied arguments, writing usage or input diagnostics
+     * to {@link System#err} and signalling exit status {@code 1} via {@link #exit(int)} on invalid input.
+     *
+     * @param args Command-line arguments where the first argument is the path of the directory or file to be dumped
+     * @throws FileNotFoundException if the provided file path is invalid
+     */
+    protected void run(String[] args) throws FileNotFoundException {
+        if (args == null || args.length == 0) {
+            err.println("Usage: DumpMain <queue-directory | .cq4 file | .cq4t file>");
+            exit(1);
+            return;
+        }
+        File path = new File(args[0]);
+        if (!path.exists() || !(path.isDirectory() || path.isFile() && isDumpFile(path))) {
+            err.println((path.exists() ? "Unsupported dump input: " : "Path not found: ") + path);
+            exit(1);
+            return;
+        }
         dump(args[0]);
+    }
+
+    /**
+     * Overridable termination seam for CLI exit status handling.
+     *
+     * @param status process exit code
+     */
+    protected void exit(int status) {
+        exitHandler.accept(status);
     }
 
     /**
@@ -75,7 +108,8 @@ public class InternalDumpMain {
             File[] files = path.listFiles(filter);
             if (files == null) {
                 err.println("Directory not found " + path);
-                System.exit(1);
+                exitHandler.accept(1);
+                return;
             }
 
             Arrays.sort(files);
@@ -84,9 +118,14 @@ public class InternalDumpMain {
                 dumpFile(file, out, upperLimit);
             }
 
-        } else if (path.getName().endsWith(SingleChronicleQueue.SUFFIX) || path.getName().endsWith(SingleTableStore.SUFFIX)) {
+        } else if (isDumpFile(path)) {
             dumpFile(path, out, upperLimit);
         }
+    }
+
+    private static boolean isDumpFile(File path) {
+        String name = path.getName();
+        return name.endsWith(SingleChronicleQueue.SUFFIX) || name.endsWith(SingleTableStore.SUFFIX);
     }
 
     /**
