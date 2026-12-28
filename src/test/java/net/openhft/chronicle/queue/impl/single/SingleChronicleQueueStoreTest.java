@@ -35,13 +35,20 @@ public class SingleChronicleQueueStoreTest extends QueueTestCommon {
             final SCQIndexing indexing = wireStore.indexing;
             for (int i = 0; i < RECORD_COUNT; i++) {
                 final int startLinearScanCount = indexing.linearScanCount;
-                final ScanResult scanResult = indexing.moveToIndex(tailer, indices[i]);
+                long sequence = queue.rollCycle().toSequenceNumber(indices[i]);
+                final ScanResult scanResult = indexing.moveToIndex(tailer, sequence);
                 assertEquals(expectedScanResult, scanResult);
 
                 if (shouldBeIndexed.apply(i)) {
                     assertEquals(startLinearScanCount, indexing.linearScanCount);
                 } else {
                     assertEquals(startLinearScanCount + 1, indexing.linearScanCount);
+                }
+            }
+            for (int i = 0; i < RECORD_COUNT; i++) {
+                assertTrue(tailer.moveToIndex(indices[i]));
+                try (DocumentContext document = tailer.readingDocument()) {
+                    assertEquals(i, document.wire().getValueIn().int32());
                 }
             }
         }
