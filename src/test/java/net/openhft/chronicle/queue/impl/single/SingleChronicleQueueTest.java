@@ -3367,6 +3367,73 @@ public class SingleChronicleQueueTest extends QueueTestCommon {
     }
 
     @Test
+    public void writeBytesAndIndexFiveTimesWithOverwriteTest() {
+        try (final ChronicleQueue sourceQueue =
+                     builder(getTmpDir(), wireType).
+                             testBlockSize().build();
+             final ExcerptAppender excerptAppender = sourceQueue.createAppender()) {
+
+            for (int i = 0; i < 5; i++) {
+                try (DocumentContext dc = excerptAppender.writingDocument()) {
+                    dc.wire().write("hello").text("world" + i);
+                }
+            }
+
+            try (ExcerptTailer tailer = sourceQueue.createTailer(named ? "named" : null);
+                 ChronicleQueue queue =
+                         builder(getTmpDir(), wireType).testBlockSize().build();
+                 ExcerptAppender appender0 = queue.createAppender()) {
+
+                assumeTrue(appender0 instanceof InternalAppender);
+                InternalAppender appender = (InternalAppender) appender0;
+                assumeTrue(appender instanceof StoreAppender);
+
+                List<BytesWithIndex> bytesWithIndies = new ArrayList<>();
+                try {
+                    for (int i = 0; i < 5; i++) {
+                        bytesWithIndies.add(bytes(tailer));
+                    }
+
+                    // Copy the first four messages, then replay the same bytes without a warning.
+                    for (int i = 0; i < 4; i++) {
+                        BytesWithIndex b = bytesWithIndies.get(i);
+                        appender.writeBytes(b.index, b.bytes);
+                    }
+
+                    for (int i = 0; i < 4; i++) {
+                        BytesWithIndex b = bytesWithIndies.get(i);
+                        appender.writeBytes(b.index, b.bytes);
+                    }
+
+                    BytesWithIndex b = bytesWithIndies.get(4);
+                    appender.writeBytes(b.index, b.bytes);
+
+                    ((StoreAppender) appender).checkWritePositionHeaderNumber();
+                    appender0.writeText("goodbye");
+                } finally {
+                    closeQuietly(bytesWithIndies);
+                }
+
+                String dump = tidyDump(queue);
+                assertTrue(dump, dump.contains(
+                        "--- !!data #binary\n" +
+                                "hello: world0\n" +
+                                "--- !!data #binary\n" +
+                                "hello: world1\n" +
+                                "--- !!data #binary\n" +
+                                "hello: world2\n" +
+                                "--- !!data #binary\n" +
+                                "hello: world3\n" +
+                                "--- !!data #binary\n" +
+                                "hello: world4\n" +
+                                "--- !!data #binary\n" +
+                                "goodbye\n"));
+
+            }
+        }
+    }
+
+    @Test
     public void writeBytesAndIndexFiveTimesTest() {
         try (final ChronicleQueue sourceQueue =
                      builder(getTmpDir(), wireType).

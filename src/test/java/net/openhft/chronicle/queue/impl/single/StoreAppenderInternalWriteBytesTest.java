@@ -62,7 +62,8 @@ public class StoreAppenderInternalWriteBytesTest extends QueueTestCommon {
         final Path sourceDir = IOTools.createTempDirectory("sourceQueue");
         final Path destinationDir = IOTools.createTempDirectory("destinationQueue");
 
-        populateSourceQueue(sourceDir);
+        long firstIndex = populateSourceQueue(sourceDir);
+        expectException("index=0x" + Long.toHexString(firstIndex) + ", existingLength=13, suppliedLength=13 (same length, different bytes)");
 
         copySourceToDestination(numCopiers, concurrent, sourceDir, destinationDir);
 
@@ -113,7 +114,7 @@ public class StoreAppenderInternalWriteBytesTest extends QueueTestCommon {
                     assert destinationTailer.readBytes(destinationBuffer) : "Destination queue is shorter than expected";
                     final String s = destinationBuffer.toString();
                     assertEquals(format("Mismatch at index %s/%s was %s", Long.toHexString(sourceIndex), Long.toHexString(destinationIndex), s),
-                            sourceBuffer.toString(), s.replaceAll(" - .*", ""));
+                            sourceBuffer.toString(), i == 0 ? s.replaceAll(" - .*", "") : s);
                 }
             }
         }
@@ -140,6 +141,7 @@ public class StoreAppenderInternalWriteBytesTest extends QueueTestCommon {
                      final ExcerptAppender destinationAppender = destinationQueue.createAppender()) {
                     Bytes<?> buffer = Bytes.allocateElasticOnHeap(1024);
                     Bytes<?> prev = Bytes.allocateElasticOnHeap(1024);
+                    final long firstIndex = sourceQueue.firstIndex();
                     long index;
                     while (true) {
                         buffer.clear();
@@ -151,7 +153,9 @@ public class StoreAppenderInternalWriteBytesTest extends QueueTestCommon {
 
                         if (prev.contentEquals(buffer))
                             fail("duplicate " + buffer);
-                        buffer.append(" - ").append(copyId);
+                        // Compete with different content at one index. All subsequent retries must be silent.
+                        if (index == firstIndex)
+                            buffer.append(" - ").append(copyId);
                         ((InternalAppender) destinationAppender).writeBytes(index, buffer);
                         try (@NotNull DocumentContext dc = destinationTailer.readingDocument()) {
                             if (!dc.isPresent()) {
@@ -173,7 +177,7 @@ public class StoreAppenderInternalWriteBytesTest extends QueueTestCommon {
         }
     }
 
-    private void populateSourceQueue(Path queueDir) {
+    private long populateSourceQueue(Path queueDir) {
         Jvm.debug().on(getClass(), "Populating source queue...");
         try (final ChronicleQueue queue = createQueue(queueDir);
              final ExcerptAppender appender = queue.createAppender()) {
@@ -186,8 +190,8 @@ public class StoreAppenderInternalWriteBytesTest extends QueueTestCommon {
                 buffer.write(messageForIndex(i));
                 appender.writeBytes(buffer);
             }
+            return queue.firstIndex();
         }
-        Jvm.debug().on(getClass(), "Populated source queue");
     }
 
     private byte[] messageForIndex(long index) {

@@ -48,6 +48,13 @@ public class CreateAtIndexTest extends QueueTestCommon {
                     before, queue.dump());
         }
 
+        try (ChronicleQueue queue = single(tmp).testBlockSize().build();
+             InternalAppender appender = (InternalAppender) queue.createAppender()) {
+            String before = queue.dump();
+            expectException("index=0x421d00000000, existingLength=11, suppliedLength=15");
+            appender.writeBytes(0x421d00000000L, Bytes.from("hellooooo world"));
+            assertEquals(before, queue.dump());
+        }
         // try too far
         try (ChronicleQueue queue = single(tmp)
                 .testBlockSize()

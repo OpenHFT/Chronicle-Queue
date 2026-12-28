@@ -312,6 +312,114 @@ public class InternalAppenderWriteBytesTest extends QueueTestCommon {
         Assert.assertFalse(warning.contains("48 45 4c 4c"));
     }
 
+    @Test
+    public void cannotOverwriteExistingEntries_DifferentQueueInstance() {
+        @NotNull Bytes<byte[]> test = Bytes.from("hello world");
+        @NotNull Bytes<byte[]> test2 = Bytes.from("hello world2");
+        Bytes<?> result = Bytes.elasticHeapByteBuffer();
+        long index;
+        final File tmpDir = getTmpDir();
+        final String expected = "" +
+                "--- !!meta-data #binary\n" +
+                "header: !STStore {\n" +
+                "  wireType: !WireType BINARY_LIGHT,\n" +
+                "  metadata: !SCQMeta {\n" +
+                "    roll: !SCQSRoll { length: 86400000, format: yyyyMMdd'T4', epoch: 0 },\n" +
+                "    sourceId: 0\n" +
+                "  }\n" +
+                "}\n" +
+                "# position: 176, header: 0\n" +
+                "--- !!data #binary\n" +
+                "listing.highestCycle: 0\n" +
+                "# position: 216, header: 1\n" +
+                "--- !!data #binary\n" +
+                "listing.lowestCycle: 0\n" +
+                "# position: 256, header: 2\n" +
+                "--- !!data #binary\n" +
+                "listing.modCount: 1\n" +
+                "# position: 288, header: 3\n" +
+                "--- !!data #binary\n" +
+                "chronicle.write.lock: -9223372036854775808\n" +
+                "# position: 328, header: 4\n" +
+                "--- !!data #binary\n" +
+                "chronicle.append.lock: -9223372036854775808\n" +
+                "# position: 368, header: 5\n" +
+                "--- !!data #binary\n" +
+                "chronicle.lastIndexReplicated: -1\n" +
+                "# position: 416, header: 6\n" +
+                "--- !!data #binary\n" +
+                "chronicle.lastAcknowledgedIndexReplicated: -1\n" +
+                "...\n" +
+                "# 130596 bytes remaining\n" +
+                "--- !!meta-data #binary\n" +
+                "header: !SCQStore {\n" +
+                "  writePosition: [\n" +
+                "    792,\n" +
+                "    3401614098433\n" +
+                "  ],\n" +
+                "  indexing: !SCQSIndexing {\n" +
+                "    indexCount: 32,\n" +
+                "    indexSpacing: 4,\n" +
+                "    index2Index: 196,\n" +
+                "    lastIndex: 4\n" +
+                "  },\n" +
+                "  dataFormat: 1\n" +
+                "}\n" +
+                "# position: 196, header: -1\n" +
+                "--- !!meta-data #binary\n" +
+                "index2index: [\n" +
+                "  # length: 32, used: 1\n" +
+                "  488,\n" +
+                "  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0\n" +
+                "]\n" +
+                "# position: 488, header: -1\n" +
+                "--- !!meta-data #binary\n" +
+                "index: [\n" +
+                "  # length: 32, used: 1\n" +
+                "  776,\n" +
+                "  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0\n" +
+                "]\n" +
+                "# position: 776, header: 0\n" +
+                "--- !!data\n" +
+                "hello world\n" +
+                "# position: 792, header: 1\n" +
+                "--- !!data\n" +
+                "hello world2\n" +
+                "...\n" +
+                "# 130260 bytes remaining\n";
+        try (SingleChronicleQueue q = createQueue(tmpDir);
+             ExcerptAppender appender = q.createAppender()) {
+            appender.writeBytes(test);
+            appender.writeBytes(test2);
+            index = appender.lastIndexAppended();
+        }
+        assertEquals(1, index);
+
+        // has to be the same tmpDir
+        try (SingleChronicleQueue q = createQueue(tmpDir);
+             InternalAppender appender = (InternalAppender) q.createAppender()) {
+            expectException("index=0x0, existingLength=11, suppliedLength=11");
+            expectException("index=0x1, existingLength=12, suppliedLength=11");
+            appender.writeBytes(0, Bytes.from("HELLO WORLD"));
+            appender.writeBytes(1, Bytes.from("HELLO WORLD"));
+        }
+
+        try (SingleChronicleQueue q = createQueue(tmpDir);
+             ExcerptTailer tailer = q.createTailer()) {
+            Assert.assertTrue(tailer.readBytes(result));
+            assertEquals(test, result);
+            assertEquals(1, tailer.index());
+            Assert.assertTrue(tailer.readBytes(result.clear()));
+            assertEquals(test2, result);
+            Assert.assertFalse(tailer.readBytes(result.clear()));
+        }
+    }
+
+    @NotNull
+    private SingleChronicleQueue createQueue(File tmpDir) {
+        return SingleChronicleQueueBuilder.binary(tmpDir).timeProvider(() -> 0).testBlockSize().rollCycle(TEST4_DAILY).build();
+    }
+
     @Test(expected = IllegalIndexException.class)
     public void cannotAppendToExistingCycleIfNotNextIndex() {
         @NotNull Bytes<byte[]> test = Bytes.from("hello world");
@@ -387,6 +495,65 @@ public class InternalAppenderWriteBytesTest extends QueueTestCommon {
                 assertEquals("third", tailer.readText());
                 Assert.assertNull(tailer.readText());
             }
+        }
+    }
+
+    @Test
+    public void retryInAnEarlierCycleLeavesTheWriterOnTheActiveCycle() {
+        SetTimeProvider time = new SetTimeProvider(0);
+        try (SingleChronicleQueue q = binary(getTmpDir()).testBlockSize().timeProvider(time).rollCycle(TEST_HOURLY).build();
+             InternalAppender appender = (InternalAppender) q.createAppender()) {
+            long first = q.rollCycle().toIndex(q.cycle(), 0);
+            appender.writeBytes(first, Bytes.from("old"));
+            time.advanceMillis(TimeUnit.HOURS.toMillis(1));
+            long next = q.rollCycle().toIndex(q.cycle(), 0);
+            appender.writeBytes(next, Bytes.from("current"));
+
+            Bytes<?> retry = Bytes.from("xxold").readPosition(2);
+            appender.writeBytes(first, retry);
+            assertEquals(2, retry.readPosition());
+            assertEquals(q.cycle(), appender.cycle());
+
+            expectException("existingLength=3, suppliedLength=5 (length mismatch)");
+            appender.writeBytes(first, Bytes.from("other"));
+            assertEquals(q.cycle(), appender.cycle());
+            appender.writeBytes(next + 1, Bytes.from("last"));
+            assertEquals(3, q.entryCount());
+        }
+    }
+
+    @Test
+    public void firstWriteAfterReopeningCanRetryAnEarlierCycle() {
+        File dir = getTmpDir();
+        SetTimeProvider time = new SetTimeProvider(0);
+        long first;
+        long next;
+        try (SingleChronicleQueue q = binary(dir).testBlockSize().timeProvider(time).rollCycle(TEST_HOURLY).build();
+             InternalAppender appender = (InternalAppender) q.createAppender()) {
+            first = q.rollCycle().toIndex(q.cycle(), 0);
+            appender.writeBytes(first, Bytes.from("old"));
+            time.advanceMillis(TimeUnit.HOURS.toMillis(1));
+            next = q.rollCycle().toIndex(q.cycle(), 0);
+            appender.writeBytes(next, Bytes.from("current"));
+        }
+
+        // The new appender has no cycle open when the first retry arrives.
+        try (SingleChronicleQueue q = binary(dir).testBlockSize().timeProvider(time).rollCycle(TEST_HOURLY).build();
+             InternalAppender appender = (InternalAppender) q.createAppender();
+             ExcerptTailer tailer = q.createTailer()) {
+            appender.writeBytes(first, Bytes.from("old"));
+            expectException("index=0x" + Long.toHexString(first) + ", existingLength=3, suppliedLength=3 (same length, different bytes)");
+            appender.writeBytes(first, Bytes.from("bad"));
+            assertEquals(next, q.lastIndex());
+            appender.writeBytes(next + 1, Bytes.from("last"));
+            assertEquals(next + 1, q.lastIndex());
+
+            Bytes<?> result = Bytes.elasticHeapByteBuffer();
+            for (String expected : new String[]{"old", "current", "last"}) {
+                Assert.assertTrue(tailer.readBytes(result.clear()));
+                assertEquals(expected, result.toString());
+            }
+            Assert.assertFalse(tailer.readBytes(result.clear()));
         }
     }
 
