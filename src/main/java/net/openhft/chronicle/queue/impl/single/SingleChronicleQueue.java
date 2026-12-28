@@ -1704,34 +1704,45 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     protected LongValue tableStoreAcquireOrGet(CharSequence key, long defaultValue, boolean createIfAbsent) {
         try (final ScopedResource<Bytes<Void>> bytesTl = acquireBytesScoped()) {
             BytesStore<?, ?> keyBytes = asBytes(key, bytesTl.get());
-            LongValue longValue = metaStoreMap.get(keyBytes);
-            if (longValue == null || longValue.isClosed()) {
-                synchronized (metaStoreMap) {
-                    if (metaStoreMapClosed)
-                        throw new ClosedIllegalStateException("Queue is closing: " + path);
-                    longValue = metaStoreMap.get(keyBytes);
-                    if (longValue == null || longValue.isClosed()) {
-                        longValue = createIfAbsent
-                                ? metaStore.acquireValueFor(key, defaultValue)
-                                : metaStore.getValueFor(key);
-                        if (longValue == null) {
-                            return null;
-                        }
-                        int length = Math.toIntExact(keyBytes.readRemaining());
-                        HeapBytesStore<byte[]> key2 = HeapBytesStore.wrap(new byte[length]);
-                        key2.write(0, keyBytes, keyBytes.readPosition(), length);
-                        metaStoreMap.put(key2, longValue);
-                        return longValue;
-                    }
-                }
-            }
-            return longValue;
+            LongValue cached = metaStoreMap.get(keyBytes);
+            if (cached != null && !cached.isClosed())
+                return cached;
+
+            // Acquire the file lock before the cache monitor so a waiting writer cannot block the lock owner
+            // until timeout. Read-only mappings cannot acquire an exclusive write lock.
+            return readOnly
+                    ? bindTableStoreValue(key, keyBytes, defaultValue, createIfAbsent)
+                    : metaStore.doWithExclusiveLock(table -> bindTableStoreValue(key, keyBytes, defaultValue, createIfAbsent));
+        }
+    }
+
+    private LongValue bindTableStoreValue(CharSequence key, BytesStore<?, ?> keyBytes, long defaultValue, boolean createIfAbsent) {
+        synchronized (metaStoreMap) {
+            if (metaStoreMapClosed)
+                throw new ClosedIllegalStateException("Queue is closing: " + path);
+            // Recheck after waiting; a closed handle must be rebound to the persisted value rather than reused.
+            LongValue cached = metaStoreMap.get(keyBytes);
+            if (cached != null && !cached.isClosed())
+                return cached;
+
+            LongValue value = createIfAbsent
+                    ? metaStore.acquireValueFor(key, defaultValue)
+                    : metaStore.getValueFor(key);
+            if (value == null)
+                return null;
+            // Copy from readPosition() using byte length; char counts truncate encoded keys and offset 0 includes consumed bytes.
+            int length = Math.toIntExact(keyBytes.readRemaining());
+            HeapBytesStore<byte[]> copy = HeapBytesStore.wrap(new byte[length]);
+            copy.write(0, keyBytes, keyBytes.readPosition(), length);
+            metaStoreMap.put(copy, value);
+            return value;
         }
     }
 
     LongValue tableStoreAcquireWithExclusiveLock(CharSequence key, long defaultValue) {
         try (ScopedResource<Bytes<Void>> bytes = acquireBytesScoped()) {
             LongValue value = metaStoreMap.get(asBytes(key, bytes.get()));
+            // Treat a closed cached handle (e.g. EOF watermark) as a miss so it gets reacquired.
             if (value != null && !value.isClosed())
                 return value;
         }
@@ -1743,12 +1754,12 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     }
 
     /**
-     * Gets the value for the given key from the table store, creating the key with
-     * {@link Long#MIN_VALUE} when it is absent. This preserves the historical get-or-create
-     * behaviour used by external callers.
+     * Gets the stored value. A writable queue creates a missing key with the initial
+     * value {@link Long#MIN_VALUE}. A subsequent read-only reopen can read that value.
      *
-     * @param key the key for the entry in the table store
-     * @return the value associated with the key, or Long.MIN_VALUE if not found
+     * @param key the metadata entry to read
+     * @return the stored value, including {@link Long#MIN_VALUE} for a newly created key
+     * @throws IllegalStateException if an existing read-only metadata file has no such key
      */
     public long tableStoreGet(CharSequence key) {
         LongValue longValue = tableStoreAcquire(key, Long.MIN_VALUE);
