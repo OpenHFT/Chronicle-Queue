@@ -242,7 +242,7 @@ public interface ExcerptTailer extends ExcerptCommon<ExcerptTailer>, Marshallabl
     /**
      * Return the exact number of excerpts in a cycle available for reading.
      * <p>
-     * Calling this method may move ExcerptTailer to the specified cycle and release its store.
+     * An inspecting call leaves the current read position and direction unchanged.
      *
      * @return the exact number of excerpts in a cycle.
      */
