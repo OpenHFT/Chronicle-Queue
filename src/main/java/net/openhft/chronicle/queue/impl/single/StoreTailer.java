@@ -459,6 +459,9 @@ class StoreTailer extends AbstractCloseable
      * @return true if the next cycle was found and processed, otherwise false
      */
     private boolean endOfCycle() {
+        if (direction == BACKWARD)
+            return endOfCycleBackward();
+
         final long oldIndex = this.index();
         final int currentCycle = queue.rollCycle().toCycle(oldIndex);
         final long nextIndex = nextIndexWithNextAvailableCycle(currentCycle);
@@ -469,6 +472,19 @@ class StoreTailer extends AbstractCloseable
             state = END_OF_CYCLE;
         }
         return false;
+    }
+
+    /**
+     * Handles reading backwards from beyond the last excerpt of a cycle, e.g. from the index a tailer has after
+     * reading all of a cycle that has since rolled. Moves to the last excerpt of that cycle, or of the closest
+     * earlier cycle which has one.
+     *
+     * @return true if there is an earlier excerpt to read, otherwise false
+     */
+    private boolean endOfCycleBackward() {
+        // winding back starts with the cycle before the one given
+        windBackCycle(queue.rollCycle().toCycle(index()) + 1);
+        return state == FOUND_IN_CYCLE;
     }
 
     /**
