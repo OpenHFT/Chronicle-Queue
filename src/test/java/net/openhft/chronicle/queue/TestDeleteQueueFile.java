@@ -10,6 +10,7 @@ import net.openhft.chronicle.core.io.BackgroundResourceReleaser;
 import net.openhft.chronicle.core.io.Closeable;
 import net.openhft.chronicle.core.time.SetTimeProvider;
 import net.openhft.chronicle.queue.impl.StoreFileListener;
+import net.openhft.chronicle.queue.impl.single.MissingStoreFileException;
 import net.openhft.chronicle.queue.impl.single.SingleChronicleQueue;
 import net.openhft.chronicle.queue.impl.single.SingleChronicleQueueBuilder;
 import net.openhft.chronicle.wire.DocumentContext;
@@ -338,12 +339,14 @@ public class TestDeleteQueueFile extends QueueTestCommon {
                 Jvm.startup().on(TestDeleteQueueFile.class, "Deleting from " + deletedUpTo + " to " + (deletedUpTo + CYCLES_TO_DELETE_PER_ITERATION));
                 final int cyclesThisIteration = Math.min(CYCLES_TO_DELETE_PER_ITERATION,
                         queueWithCycleDetails.rollCycles.size() - 1);
-                for (int i = 0; i < cyclesThisIteration; i++) {
-                    final RollCycleDetails rollCycleDetails = queueWithCycleDetails.rollCycles.remove(0);
-                    Files.delete(Paths.get(rollCycleDetails.filename));
-                    deletedUpTo++;
+                synchronized (queueWithCycleDetails) {
+                    for (int i = 0; i < cyclesThisIteration; i++) {
+                        final RollCycleDetails rollCycleDetails = queueWithCycleDetails.rollCycles.remove(0);
+                        Files.delete(Paths.get(rollCycleDetails.filename));
+                        deletedUpTo++;
+                    }
+                    queueWithCycleDetails.queue.refreshDirectoryListing();
                 }
-                queueWithCycleDetails.queue.refreshDirectoryListing();
                 Jvm.pause(1_000);
             }
         } catch (IOException e) {
@@ -440,7 +443,15 @@ public class TestDeleteQueueFile extends QueueTestCommon {
                         if (direction == TailerDirection.BACKWARD) {
                             tailer.toEnd();
                         } else {
-                            tailer.toStart();
+                            try {
+                                tailer.toStart();
+                            } catch (MissingStoreFileException deletedDuringRefresh) {
+                                // A batch can unlink both the original first roll and its replacement.
+                                // Retry once after the batch refreshes the listing. Reads still race deletion.
+                                synchronized (queueWithCycleDetails) {
+                                    tailer.toStart();
+                                }
+                            }
                         }
                         logIterationStart(tailer);
                         int cyclesRead = 0;
