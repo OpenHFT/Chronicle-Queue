@@ -12,6 +12,9 @@ import net.openhft.chronicle.queue.ExcerptAppender;
 import net.openhft.chronicle.queue.ExcerptTailer;
 import net.openhft.chronicle.queue.RollCycle;
 import net.openhft.chronicle.queue.impl.TableStore;
+import net.openhft.chronicle.queue.impl.table.Metadata;
+import net.openhft.chronicle.queue.impl.table.SingleTableBuilder;
+import net.openhft.chronicle.threads.Pauser;
 import net.openhft.chronicle.wire.DocumentContext;
 import org.jetbrains.annotations.NotNull;
 
@@ -20,6 +23,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
+import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
@@ -33,6 +37,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Properties;
 import java.util.Set;
 import java.util.TreeMap;
@@ -78,9 +83,22 @@ public final class OfflineQueueForkRepairer {
             "chronicle.lastIndexMSynced"));
     /** Cycle cursors rewound to {@code <= toCycle(inclusiveForkIndex)} by default. */
     public static final List<String> DEFAULT_CYCLE_KEYS = Collections.singletonList("normalisedEOFsTo");
+    /** Canonical 64-bit FNV-1a offset basis used for prefix certification. */
+    public static final long FNV64_OFFSET = 0xcbf29ce484222325L;
+    /** Canonical 64-bit FNV-1a prime used for prefix certification. */
+    public static final long FNV64_PRIME = 0x100000001b3L;
 
+    private static final boolean NATIVE_BIG_ENDIAN = ByteOrder.nativeOrder() == ByteOrder.BIG_ENDIAN;
     private static final String STAGING_DIR = "staging";
     private static final String REPAIR_LOCK_FILE = "fork-repair.lock";
+    private static final String INTENT_FORMAT_VERSION = "2";
+    static volatile java.util.function.Consumer<Phase> afterPhasePersistedHook;
+
+    static {
+        // Ensure SCQMeta / SCQTRoll / SCQIndexing aliases are registered when OfflineQueueForkRepairer
+        // is invoked as the first entry point in a cold CLI JVM before SingleChronicleQueueBuilder loads.
+        SingleChronicleQueueBuilder.addAliases();
+    }
     private static final ThreadLocal<Boolean> ALLOW_PENDING_REPAIR_OPEN = ThreadLocal.withInitial(() -> Boolean.FALSE);
 
     static boolean isPendingRepairOpenAllowed() {
@@ -94,8 +112,18 @@ public final class OfflineQueueForkRepairer {
         LISTING_BOUNDS_REWRITTEN,
         FORK_CYCLE_STAGED,
         FORK_CYCLE_SWAPPED,
+        PREFIX_CERTIFIED,
         TABLE_KEYS_REWOUND,
         COMPLETE
+    }
+
+    /** Thrown when the queue prefix up to {@code inclusiveForkIndex} fails expected digest certification. */
+    public static final class PrefixMismatchException extends IllegalStateException {
+        private static final long serialVersionUID = 1L;
+
+        public PrefixMismatchException(String message) {
+            super(message);
+        }
     }
 
     /** Thrown by the test-only fault injector to emulate a process crash after a phase was persisted. */
@@ -192,6 +220,7 @@ public final class OfflineQueueForkRepairer {
         private final Set<String> cycleKeys = new LinkedHashSet<>(DEFAULT_CYCLE_KEYS);
         private final Set<String> clearKeys = new LinkedHashSet<>();
         private final Set<String> nextIndexPrefixes = new LinkedHashSet<>(Collections.singletonList(NAMED_TAILER_PREFIX));
+        private Long expectedPrefixDigest;
         private Phase crashAfter;
 
         Builder(File queueDir) {
@@ -218,13 +247,33 @@ public final class OfflineQueueForkRepairer {
 
         /** Additional metadata keys holding a queue index to rewind to {@code <= inclusiveForkIndex}. */
         public Builder rewindIndexKeys(String... keys) {
+            validateKeyNames("rewindIndexKeys", keys);
             indexKeys.addAll(Arrays.asList(keys));
             return this;
         }
 
         /** Metadata keys reset to {@code -1} on completion (for example a persisted divergence halt marker). */
         public Builder clearKeys(String... keys) {
+            validateKeyNames("clearKeys", keys);
             clearKeys.addAll(Arrays.asList(keys));
+            return this;
+        }
+
+        private static void validateKeyNames(String field, String... keys) {
+            if (keys == null)
+                throw new IllegalArgumentException(field + " must not be null");
+            for (String k : keys) {
+                if (k == null || k.isEmpty())
+                    throw new IllegalArgumentException(field + " entry must be non-null and non-empty");
+            }
+        }
+
+        /**
+         * Requires the retained prefix {@code [first .. inclusiveForkIndex]} to match {@code expectedPrefixDigest}
+         * both before recording the intent and after swapping the fork cycle, prior to clearing any halt markers.
+         */
+        public Builder expectedPrefixDigest(long expectedPrefixDigest) {
+            this.expectedPrefixDigest = expectedPrefixDigest;
             return this;
         }
 
@@ -243,17 +292,23 @@ public final class OfflineQueueForkRepairer {
                 if (intent.isFile()) {
                     final Intent pending = Intent.load(intent);
                     pending.queueDir = queueDir;
-                    if (pending.inclusiveForkIndex != inclusiveForkIndex || pending.termEpoch != termEpoch)
-                        throw new IllegalStateException("A different fork repair is pending for " + queueDir
-                                + " (forkIndex=0x" + Long.toHexString(pending.inclusiveForkIndex) + ", term="
-                                + pending.termEpoch + "); resume it first");
+                    final boolean needsRewrite = pending.legacyV1Uncertified
+                            || (pending.expectedPrefixDigest == null && expectedPrefixDigest != null);
+                    pending.validateCompatible(queueDir, inclusiveForkIndex, termEpoch, indexKeys, cycleKeys,
+                            clearKeys, nextIndexPrefixes, expectedPrefixDigest);
+                    if (needsRewrite) {
+                        pending.legacyV1Uncertified = false;
+                        pending.store(intent);
+                        fsyncDirectory(queueDir);
+                    }
                     return new OfflineQueueForkRepairer(pending, crashAfter, true).run();
                 }
                 final Intent fresh = Intent.plan(queueDir, inclusiveForkIndex, termEpoch, indexKeys, cycleKeys,
-                        clearKeys, nextIndexPrefixes);
+                        clearKeys, nextIndexPrefixes, expectedPrefixDigest);
                 fresh.store(intent);
                 fsyncDirectory(queueDir);
                 final OfflineQueueForkRepairer repairer = new OfflineQueueForkRepairer(fresh, crashAfter, false);
+                notifyPhasePersisted(Phase.INTENT_RECORDED);
                 repairer.maybeCrash(Phase.INTENT_RECORDED);
                 return repairer.run();
             });
@@ -301,6 +356,23 @@ public final class OfflineQueueForkRepairer {
             final Intent intent = Intent.load(intentFile);
             // Always operate on the caller-supplied directory so restored/relocated queues resume safely.
             intent.queueDir = absDir;
+            if (intent.legacyV1Uncertified) {
+                if (!intent.clearKeys.isEmpty()) {
+                    throw new IllegalStateException("Legacy v1 fork-repair.intent in " + intentFile
+                            + " requests clearing keys " + intent.clearKeys + " without a recorded prefix certificate; "
+                            + "refusing uncertified resume. Recovery: either re-run "
+                            + "OfflineQueueForkRepairer.forQueue(queueDir).inclusiveForkIndex(0x"
+                            + Long.toHexString(intent.inclusiveForkIndex) + ").termEpoch(" + intent.termEpoch
+                            + ").expectedPrefixDigest(<certifiedDigest>).clearKeys(...).repair() "
+                            + "(or CertifiedCommonPrefix.repairForFailback(...)), or inspect the quarantine directory "
+                            + quarantineDir(absDir, intent.termEpoch) + " offline and manually remove " + INTENT_FILE
+                            + " only after verifying the queue state.");
+                }
+                // Unambiguous v1 repair without halt/key clearing: migrate losslessly to v2 before continuing.
+                intent.legacyV1Uncertified = false;
+                intent.store(intentFile);
+                fsyncDirectory(absDir);
+            }
             return new OfflineQueueForkRepairer(intent, null, true).run();
         });
     }
@@ -333,9 +405,28 @@ public final class OfflineQueueForkRepairer {
                 throw new IllegalStateException("Another OfflineQueueForkRepairer holds " + lockFile);
             final Boolean prev = ALLOW_PENDING_REPAIR_OPEN.get();
             ALLOW_PENDING_REPAIR_OPEN.set(Boolean.TRUE);
+            TableStore<?> heldMeta = null;
+            NonStealingWriteLock heldWriteLock = null;
+            NonStealingWriteLock heldAppendLock = null;
+            boolean writeLocked = false;
+            boolean appendLocked = false;
             try {
+                final File metaFile = new File(queueDir, "metadata.cq4t");
+                if (!metaFile.isFile())
+                    throw new IllegalStateException("Queue metadata.cq4t is absent in " + queueDir
+                            + "; refusing offline fork repair without metadata store and queue locks");
+                heldMeta = SingleTableBuilder.binary(metaFile, Metadata.NoMeta.INSTANCE).build();
+                heldWriteLock = new NonStealingWriteLock(heldMeta, "chronicle.write.lock");
+                writeLocked = heldWriteLock.tryAcquireAfterDeadCleanup(queueDir, "write lock");
+                heldAppendLock = new NonStealingWriteLock(heldMeta, TableStoreWriteLock.APPEND_LOCK_KEY);
+                appendLocked = heldAppendLock.tryAcquireAfterDeadCleanup(queueDir, "append lock");
                 return action.run();
             } finally {
+                if (appendLocked && heldAppendLock != null)
+                    heldAppendLock.unlock();
+                if (writeLocked && heldWriteLock != null)
+                    heldWriteLock.unlock();
+                Closeable.closeQuietly(heldAppendLock, heldWriteLock, heldMeta);
                 ALLOW_PENDING_REPAIR_OPEN.set(prev);
             }
         } catch (IOException e) {
@@ -362,7 +453,7 @@ public final class OfflineQueueForkRepairer {
         }
 
         if (intent.phase.compareTo(Phase.LISTING_BOUNDS_REWRITTEN) < 0) {
-            withMetaStore(queueDir, metaStore -> {
+            withMetaStore(queueDir, intent.rollCycle, metaStore -> {
                 final TableDirectoryListing listing = new TableDirectoryListing(metaStore, queueDir.toPath(),
                         name -> {
                             throw new UnsupportedOperationException("offline repair does not scan");
@@ -407,9 +498,17 @@ public final class OfflineQueueForkRepairer {
             advance(intentFile, Phase.FORK_CYCLE_SWAPPED);
         }
 
+        if (intent.phase.compareTo(Phase.PREFIX_CERTIFIED) < 0) {
+            if (intent.expectedPrefixDigest != null)
+                verifyExpectedPrefix(queueDir, intent.rollCycle, intent.inclusiveForkIndex, intent.expectedPrefixDigest);
+            advance(intentFile, Phase.PREFIX_CERTIFIED);
+        } else if (intent.expectedPrefixDigest != null) {
+            verifyExpectedPrefix(queueDir, intent.rollCycle, intent.inclusiveForkIndex, intent.expectedPrefixDigest);
+        }
+
         final Map<String, Long> rewound = new TreeMap<>();
         if (intent.phase.compareTo(Phase.TABLE_KEYS_REWOUND) < 0) {
-            withMetaStore(queueDir, metaStore -> {
+            withMetaStore(queueDir, intent.rollCycle, metaStore -> {
                 rewindKeys(metaStore, rewound);
                 return null;
             });
@@ -444,22 +543,26 @@ public final class OfflineQueueForkRepairer {
         final RollCycle rollCycle = intent.rollCycle;
         final long firstIndex = rollCycle.toIndex(forkCycle, 0);
         long copied = 0;
-        try (SingleChronicleQueue source = SingleChronicleQueueBuilder.binary(queueDir).readOnly(true).build()) {
+        try (SingleChronicleQueue source = openReadOnlyWithCycle(queueDir, rollCycle)) {
             final int indexCount;
             final int indexSpacing;
+            final long sourceRollLength;
             try (SingleChronicleQueueStore store = source.storeForCycle(forkCycle, source.epoch(), false, null)) {
                 if (store == null)
                     throw new IllegalStateException("Fork cycle " + forkCycle + " is missing from " + queueDir);
                 indexCount = store.indexing.indexCount();
                 indexSpacing = store.indexing.indexSpacing();
+                sourceRollLength = store.file() != null ? store.file().length() : 0L;
             }
-            try (SingleChronicleQueue target = SingleChronicleQueueBuilder.binary(staging)
+            final SingleChronicleQueueBuilder targetBuilder = SingleChronicleQueueBuilder.binary(staging)
                     .rollCycle(source.rollCycle())
                     .epoch(source.epoch())
                     .wireType(source.wireType())
                     .indexCount(indexCount)
-                    .indexSpacing(indexSpacing)
-                    .build();
+                    .indexSpacing(indexSpacing);
+            if (sourceRollLength >= net.openhft.chronicle.core.OS.SAFE_PAGE_SIZE && sourceRollLength < targetBuilder.blockSize())
+                targetBuilder.blockSize(sourceRollLength);
+            try (SingleChronicleQueue target = targetBuilder.build();
                  ExcerptTailer tailer = source.createTailer();
                  ExcerptAppender appender = target.createAppender()) {
                 if (!tailer.moveToIndex(firstIndex))
@@ -485,8 +588,8 @@ public final class OfflineQueueForkRepairer {
 
     private String verifyStaged(File queueDir, File staging, long firstIndex, long forkIndex) {
         String stagedName = null;
-        try (SingleChronicleQueue source = SingleChronicleQueueBuilder.binary(queueDir).readOnly(true).build();
-             SingleChronicleQueue staged = SingleChronicleQueueBuilder.binary(staging).readOnly(true).build();
+        try (SingleChronicleQueue source = openReadOnlyWithCycle(queueDir, intent.rollCycle);
+             SingleChronicleQueue staged = openReadOnlyWithCycle(staging, intent.rollCycle);
              ExcerptTailer s = source.createTailer();
              ExcerptTailer t = staged.createTailer()) {
             final File[] files = staging.listFiles((d, n) -> n.endsWith(SingleChronicleQueue.SUFFIX));
@@ -563,9 +666,16 @@ public final class OfflineQueueForkRepairer {
         return false;
     }
 
+    private static void notifyPhasePersisted(Phase phase) {
+        final java.util.function.Consumer<Phase> hook = afterPhasePersistedHook;
+        if (hook != null)
+            hook.accept(phase);
+    }
+
     private void advance(File intentFile, Phase phase) {
         intent.phase = phase;
         intent.store(intentFile);
+        notifyPhasePersisted(phase);
         maybeCrash(phase);
     }
 
@@ -578,8 +688,10 @@ public final class OfflineQueueForkRepairer {
         R apply(TableStore<SCQMeta> metaStore);
     }
 
-    private static <R> R withMetaStore(File queueDir, MetaStoreAction<R> action) {
+    private static <R> R withMetaStore(File queueDir, RollCycle rollCycle, MetaStoreAction<R> action) {
         final SingleChronicleQueueBuilder builder = SingleChronicleQueueBuilder.binary(queueDir);
+        if (rollCycle != null)
+            builder.rollCycle(rollCycle);
         builder.initializeMetadata();
         final TableStore<SCQMeta> metaStore = builder.metaStore();
         try {
@@ -633,6 +745,133 @@ public final class OfflineQueueForkRepairer {
         }
     }
 
+    private static final class NonStealingWriteLock extends TableStoreWriteLock {
+        NonStealingWriteLock(TableStore<?> tableStore, String lockKey) {
+            super(tableStore, Pauser::balanced, 0L, lockKey);
+        }
+
+        boolean tryAcquireAfterDeadCleanup(File queueDir, String label) {
+            forceUnlockIfProcessIsDead();
+            if (!this.lock.compareAndSwapValue(UNLOCKED, PID))
+                throw new IllegalStateException("Queue " + queueDir + " is not quiesced: " + label + " is held by a live process");
+            return true;
+        }
+    }
+
+    private static SingleChronicleQueue openReadOnlyWithCycle(File dir, RollCycle rollCycle) {
+        final SingleChronicleQueueBuilder builder = SingleChronicleQueueBuilder.binary(dir).readOnly(true);
+        final RollCycle resolved = rollCycle != null ? rollCycle : readPersistedRollCycle(dir);
+        if (resolved != null)
+            builder.rollCycle(resolved);
+        return builder.build();
+    }
+
+    private static RollCycle readPersistedRollCycle(File queueDir) {
+        final File metaFile = new File(queueDir, "metadata.cq4t");
+        if (!metaFile.isFile())
+            return null;
+        final TableStore<?> store = SingleTableBuilder.binary(metaFile, Metadata.NoMeta.INSTANCE).readOnly(true).build();
+        try {
+            if (store.metadata() instanceof SCQMeta) {
+                final String fmt = ((SCQMeta) store.metadata()).roll().format();
+                for (RollCycle rc : net.openhft.chronicle.queue.RollCycles.all())
+                    if (rc.format().equals(fmt))
+                        return rc;
+            }
+            return null;
+        } finally {
+            Closeable.closeQuietly(store);
+        }
+    }
+
+    /** Computes the canonical 64-bit FNV-1a digest over {@code [first .. inclusiveForkIndex]}. */
+    public static long cumulativePrefixHash64(@NotNull SingleChronicleQueue queue, long inclusiveForkIndex) {
+        if (inclusiveForkIndex < 0)
+            return FNV64_OFFSET;
+        long hash = FNV64_OFFSET;
+        boolean reached = false;
+        try (ExcerptTailer tailer = queue.createTailer()) {
+            tailer.toStart();
+            for (; ; ) {
+                try (DocumentContext dc = tailer.readingDocument()) {
+                    if (!dc.isPresent())
+                        break;
+                    final long index = dc.index();
+                    if (index > inclusiveForkIndex)
+                        break;
+                    final Bytes<?> bytes = dc.wire().bytes();
+                    final long len = bytes.readRemaining();
+                    hash = fnvUpdateLongLe(hash, index);
+                    hash = fnvUpdateIntLe(hash, (int) len);
+                    hash = fnvUpdateBytes(hash, bytes, bytes.readPosition(), len);
+                    if (index == inclusiveForkIndex) {
+                        reached = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!reached)
+            throw new PrefixMismatchException("Prefix bound 0x" + Long.toHexString(inclusiveForkIndex)
+                    + " is not a committed/retained record of " + queue.fileAbsolutePath() + " (full reseed required)");
+        return hash;
+    }
+
+    private static void verifyExpectedPrefix(File queueDir, RollCycle rollCycle, long inclusiveForkIndex, long expectedDigest) {
+        try (SingleChronicleQueue queue = openReadOnlyWithCycle(queueDir, rollCycle)) {
+            verifyExpectedPrefixOnQueue(queueDir, queue, inclusiveForkIndex, expectedDigest);
+        }
+        net.openhft.chronicle.core.io.BackgroundResourceReleaser.releasePendingResources();
+    }
+
+    private static void verifyExpectedPrefixOnQueue(File queueDir, SingleChronicleQueue queue,
+                                                    long inclusiveForkIndex, long expectedDigest) {
+        if (inclusiveForkIndex >= 0 && queue.lastIndex() < inclusiveForkIndex)
+            throw new PrefixMismatchException("Local queue " + queueDir + " ends at 0x"
+                    + Long.toHexString(queue.lastIndex()) + " before certified fork index 0x"
+                    + Long.toHexString(inclusiveForkIndex) + "; preserve both directories and reseed");
+        final long local = cumulativePrefixHash64(queue, inclusiveForkIndex);
+        if (local != expectedDigest)
+            throw new PrefixMismatchException("Common-prefix digest mismatch at fork index 0x"
+                    + Long.toHexString(inclusiveForkIndex) + " for " + queueDir + ": local=0x" + Long.toHexString(local)
+                    + " certified=0x" + Long.toHexString(expectedDigest)
+                    + " (history diverged earlier; preserve both directories and reseed from the trusted primary)");
+    }
+
+    private static long fnvUpdateLongLe(long hash, long value) {
+        long h = hash;
+        for (int b = 0; b < 8; b++)
+            h = (h ^ ((value >>> (b * 8)) & 0xFF)) * FNV64_PRIME;
+        return h;
+    }
+
+    private static long fnvUpdateIntLe(long hash, int value) {
+        long h = hash;
+        for (int b = 0; b < 4; b++)
+            h = (h ^ ((value >>> (b * 8)) & 0xFF)) * FNV64_PRIME;
+        return h;
+    }
+
+    private static long fnvUpdateBytes(long hash, Bytes<?> bytes, long start, long len) {
+        long h = hash;
+        long pos = start;
+        final long bulkEnd = start + (len & ~7L);
+        while (pos < bulkEnd) {
+            long word = bytes.readLong(pos);
+            if (NATIVE_BIG_ENDIAN)
+                word = Long.reverseBytes(word);
+            for (int b = 0; b < 8; b++)
+                h = (h ^ ((word >>> (b * 8)) & 0xFF)) * FNV64_PRIME;
+            pos += 8;
+        }
+        final long end = start + len;
+        while (pos < end) {
+            h = (h ^ bytes.readUnsignedByte(pos)) * FNV64_PRIME;
+            pos++;
+        }
+        return h;
+    }
+
     private static void deleteRecursively(File f) {
         if (!f.exists())
             return;
@@ -661,7 +900,36 @@ public final class OfflineQueueForkRepairer {
         Set<String> cycleKeys = new LinkedHashSet<>();
         Set<String> clearKeys = new LinkedHashSet<>();
         Set<String> nextIndexPrefixes = new LinkedHashSet<>();
+        Long expectedPrefixDigest;
+        boolean legacyV1Uncertified;
         Phase phase = Phase.INTENT_RECORDED;
+
+        void validateCompatible(File dir, long forkIndex, long term, Set<String> reqIndexKeys,
+                                Set<String> reqCycleKeys, Set<String> reqClearKeys,
+                                Set<String> reqNextIndexPrefixes, Long reqExpectedDigest) {
+            if (this.inclusiveForkIndex != forkIndex || this.termEpoch != term)
+                throw new IllegalStateException("A different fork repair is pending for " + dir
+                        + " (forkIndex=0x" + Long.toHexString(this.inclusiveForkIndex) + ", term="
+                        + this.termEpoch + "); resume it first");
+            if (!this.indexKeys.equals(reqIndexKeys)
+                    || !this.cycleKeys.equals(reqCycleKeys)
+                    || !this.clearKeys.equals(reqClearKeys)
+                    || !this.nextIndexPrefixes.equals(reqNextIndexPrefixes))
+                throw new IllegalStateException("Pending fork repair key sets for " + dir
+                        + " are immutable and do not match caller request");
+            if (this.expectedPrefixDigest != null && reqExpectedDigest == null)
+                throw new IllegalStateException("Pending fork repair prefix certificate requirement for " + dir
+                        + " does not match caller request (cannot downgrade certified intent to uncertified)");
+            if (this.expectedPrefixDigest != null && !Objects.equals(this.expectedPrefixDigest, reqExpectedDigest))
+                throw new PrefixMismatchException("Pending fork repair expected digest 0x"
+                        + Long.toHexString(this.expectedPrefixDigest) + " does not match supplied certificate 0x"
+                        + Long.toHexString(reqExpectedDigest) + " for " + dir);
+            if (this.expectedPrefixDigest == null && reqExpectedDigest != null) {
+                // Upgrade an uncertified v1 or first-pass v2 intent only after proving the supplied certificate matches.
+                verifyExpectedPrefix(dir, this.rollCycle, this.inclusiveForkIndex, reqExpectedDigest);
+                this.expectedPrefixDigest = reqExpectedDigest;
+            }
+        }
 
         private static String chooseUniqueQuarantineSubdir(File queueDir, long termEpoch,
                                                              List<String> quarantineFiles, String forkCycleFile) {
@@ -687,7 +955,7 @@ public final class OfflineQueueForkRepairer {
         }
 
         static Intent plan(File queueDir, long forkIndex, long termEpoch, Set<String> indexKeys, Set<String> cycleKeys,
-                           Set<String> clearKeys, Set<String> nextIndexPrefixes) {
+                           Set<String> clearKeys, Set<String> nextIndexPrefixes, Long expectedPrefixDigest) {
             if (!queueDir.isDirectory())
                 throw new IllegalStateException("Queue directory does not exist: " + queueDir);
             final Intent intent = new Intent();
@@ -698,12 +966,8 @@ public final class OfflineQueueForkRepairer {
             intent.cycleKeys.addAll(cycleKeys);
             intent.clearKeys.addAll(clearKeys);
             intent.nextIndexPrefixes.addAll(nextIndexPrefixes);
-            try (SingleChronicleQueue queue = SingleChronicleQueueBuilder.binary(queueDir).build()) {
-                // Quiescence: a live process holding the write lock is mid-append; refuse before mutating anything.
-                final WriteLock writeLock = queue.writeLock();
-                writeLock.forceUnlockIfProcessIsDead();
-                if (writeLock.locked())
-                    throw new IllegalStateException("Queue " + queueDir + " is not quiesced: write lock is held by a live process");
+            intent.expectedPrefixDigest = expectedPrefixDigest;
+            try (SingleChronicleQueue queue = openReadOnlyWithCycle(queueDir, null)) {
                 intent.rollCycle = queue.rollCycle();
                 intent.forkCycle = forkIndex < 0 ? UNSET_CYCLE : intent.rollCycle.toCycle(forkIndex);
                 if (forkIndex >= 0) {
@@ -713,6 +977,8 @@ public final class OfflineQueueForkRepairer {
                                     + " is not a committed record of " + queueDir + " (full reseed required)");
                     }
                 }
+                if (expectedPrefixDigest != null)
+                    verifyExpectedPrefixOnQueue(queueDir, queue, forkIndex, expectedPrefixDigest);
                 final File[] files = queueDir.listFiles((d, n) -> n.endsWith(SingleChronicleQueue.SUFFIX));
                 int min = UNSET_CYCLE;
                 int max = UNSET_CYCLE;
@@ -743,6 +1009,7 @@ public final class OfflineQueueForkRepairer {
 
         void store(File file) {
             final Properties p = new Properties();
+            p.setProperty("intentFormatVersion", INTENT_FORMAT_VERSION);
             p.setProperty("queueDir", queueDir.getPath());
             p.setProperty("inclusiveForkIndex", Long.toString(inclusiveForkIndex));
             p.setProperty("termEpoch", Long.toString(termEpoch));
@@ -755,18 +1022,21 @@ public final class OfflineQueueForkRepairer {
                 p.setProperty("forkCycleFile", forkCycleFile);
             if (stagedFile != null)
                 p.setProperty("stagedFile", stagedFile);
-            p.setProperty("quarantineFiles", String.join(",", quarantineFiles));
+            storeCollection(p, "quarantineFiles", quarantineFiles);
             p.setProperty("retainedMinCycle", Integer.toString(retainedMinCycle));
             p.setProperty("retainedMaxCycle", Integer.toString(retainedMaxCycle));
-            p.setProperty("indexKeys", String.join(",", indexKeys));
-            p.setProperty("cycleKeys", String.join(",", cycleKeys));
-            p.setProperty("clearKeys", String.join(",", clearKeys));
-            p.setProperty("nextIndexPrefixes", String.join(",", nextIndexPrefixes));
+            storeCollection(p, "indexKeys", indexKeys);
+            storeCollection(p, "cycleKeys", cycleKeys);
+            storeCollection(p, "clearKeys", clearKeys);
+            storeCollection(p, "nextIndexPrefixes", nextIndexPrefixes);
+            p.setProperty("hasExpectedPrefixDigest", expectedPrefixDigest != null ? "true" : "false");
+            if (expectedPrefixDigest != null)
+                p.setProperty("expectedPrefixDigest", Long.toString(expectedPrefixDigest));
             p.setProperty("phase", phase.name());
             final Path tmp = new File(file.getParentFile(), file.getName() + ".tmp").toPath();
             try {
                 try (OutputStream out = Files.newOutputStream(tmp)) {
-                    p.store(out, "QUEUE-205 offline fork repair intent (do not open the queue until resumed)");
+                    p.store(out, "QUEUE-205 offline fork repair intent v2 (do not open the queue until resumed)");
                 }
                 try (FileChannel ch = FileChannel.open(tmp, StandardOpenOption.WRITE)) {
                     ch.force(true);
@@ -789,32 +1059,135 @@ public final class OfflineQueueForkRepairer {
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
             }
-            final Intent i = new Intent();
-            i.queueDir = new File(p.getProperty("queueDir"));
-            i.inclusiveForkIndex = Long.parseLong(p.getProperty("inclusiveForkIndex"));
-            i.termEpoch = Long.parseLong(p.getProperty("termEpoch"));
-            i.quarantineSubdir = p.getProperty("quarantineSubdir", "term-" + i.termEpoch);
-            i.rollCycle = resolveRollCycle(p.getProperty("rollCycleClass"), p.getProperty("rollCycle"));
-            i.forkCycle = Integer.parseInt(p.getProperty("forkCycle"));
-            i.forkCycleFile = p.getProperty("forkCycleFile");
-            i.stagedFile = p.getProperty("stagedFile");
-            i.quarantineFiles = split(p.getProperty("quarantineFiles"));
-            i.retainedMinCycle = Integer.parseInt(p.getProperty("retainedMinCycle"));
-            i.retainedMaxCycle = Integer.parseInt(p.getProperty("retainedMaxCycle"));
-            i.indexKeys = new LinkedHashSet<>(split(p.getProperty("indexKeys")));
-            i.cycleKeys = new LinkedHashSet<>(split(p.getProperty("cycleKeys")));
-            i.clearKeys = new LinkedHashSet<>(split(p.getProperty("clearKeys")));
-            i.nextIndexPrefixes = new LinkedHashSet<>(split(p.getProperty("nextIndexPrefixes")));
-            i.phase = Phase.valueOf(p.getProperty("phase"));
-            return i;
+            final String version = p.getProperty("intentFormatVersion");
+            if (version == null)
+                return loadLegacyV1(p, file);
+            if (!INTENT_FORMAT_VERSION.equals(version)) {
+                throw new IllegalStateException("Unsupported, legacy, or corrupt fork-repair.intent format version ("
+                        + version + ") in " + file + "; explicit operator recovery policy required");
+            }
+            try {
+                final Intent i = new Intent();
+                i.queueDir = new File(requireProperty(p, "queueDir", file));
+                i.inclusiveForkIndex = Long.parseLong(requireProperty(p, "inclusiveForkIndex", file));
+                i.termEpoch = Long.parseLong(requireProperty(p, "termEpoch", file));
+                i.quarantineSubdir = p.getProperty("quarantineSubdir", "term-" + i.termEpoch);
+                i.rollCycle = resolveRollCycle(
+                        requireProperty(p, "rollCycleClass", file),
+                        requireProperty(p, "rollCycle", file));
+                i.forkCycle = Integer.parseInt(requireProperty(p, "forkCycle", file));
+                i.forkCycleFile = p.getProperty("forkCycleFile");
+                i.stagedFile = p.getProperty("stagedFile");
+                i.quarantineFiles = loadCollection(p, "quarantineFiles", file);
+                i.retainedMinCycle = Integer.parseInt(requireProperty(p, "retainedMinCycle", file));
+                i.retainedMaxCycle = Integer.parseInt(requireProperty(p, "retainedMaxCycle", file));
+                i.indexKeys = new LinkedHashSet<>(loadCollection(p, "indexKeys", file));
+                i.cycleKeys = new LinkedHashSet<>(loadCollection(p, "cycleKeys", file));
+                i.clearKeys = new LinkedHashSet<>(loadCollection(p, "clearKeys", file));
+                i.nextIndexPrefixes = new LinkedHashSet<>(loadCollection(p, "nextIndexPrefixes", file));
+
+                final String hasProof = p.getProperty("hasExpectedPrefixDigest");
+                if ("true".equals(hasProof)) {
+                    i.expectedPrefixDigest = Long.parseLong(requireProperty(p, "expectedPrefixDigest", file));
+                } else if ("false".equals(hasProof)) {
+                    if (p.getProperty("expectedPrefixDigest") != null) {
+                        throw new IllegalStateException("Corrupt fork-repair.intent has expectedPrefixDigest while hasExpectedPrefixDigest=false: " + file);
+                    }
+                    i.expectedPrefixDigest = null;
+                } else {
+                    throw new IllegalStateException("Missing or malformed hasExpectedPrefixDigest (" + hasProof + ") in " + file);
+                }
+                i.phase = Phase.valueOf(requireProperty(p, "phase", file));
+                return i;
+            } catch (IllegalArgumentException e) {
+                throw new IllegalStateException("Corrupt fork-repair.intent in " + file + ": " + e.getMessage(), e);
+            }
         }
 
-        private static List<String> split(String s) {
+        private static Intent loadLegacyV1(Properties p, File file) {
+            // Reject stripped/corrupted v2 intents so certificate flags or indexed collections can never be bypassed.
+            for (String key : p.stringPropertyNames()) {
+                if ("hasExpectedPrefixDigest".equals(key)
+                        || "expectedPrefixDigest".equals(key)
+                        || key.endsWith(".count")
+                        || key.startsWith("quarantineFiles.")
+                        || key.startsWith("indexKeys.")
+                        || key.startsWith("cycleKeys.")
+                        || key.startsWith("clearKeys.")
+                        || key.startsWith("nextIndexPrefixes.")) {
+                    throw new IllegalStateException("Corrupt or downgraded unversioned fork-repair.intent contains v2 key '"
+                            + key + "' in " + file + "; refusing legacy v1 fallback (check expectedPrefixDigest)");
+                }
+            }
+            try {
+                final Intent i = new Intent();
+                i.queueDir = new File(requireProperty(p, "queueDir", file));
+                i.inclusiveForkIndex = Long.parseLong(requireProperty(p, "inclusiveForkIndex", file));
+                i.termEpoch = Long.parseLong(requireProperty(p, "termEpoch", file));
+                i.quarantineSubdir = p.getProperty("quarantineSubdir", "term-" + i.termEpoch);
+                i.rollCycle = resolveRollCycle(
+                        requireProperty(p, "rollCycleClass", file),
+                        requireProperty(p, "rollCycle", file));
+                i.forkCycle = Integer.parseInt(requireProperty(p, "forkCycle", file));
+                i.forkCycleFile = p.getProperty("forkCycleFile");
+                i.stagedFile = p.getProperty("stagedFile");
+                i.quarantineFiles = splitLegacyCsv(p.getProperty("quarantineFiles"));
+                for (String qf : i.quarantineFiles) {
+                    if (qf.contains("/") || qf.contains("\\") || qf.contains("..")) {
+                        throw new IllegalStateException("Unsafe path segment in legacy v1 quarantineFiles '"
+                                + qf + "' in " + file);
+                    }
+                }
+                i.retainedMinCycle = Integer.parseInt(requireProperty(p, "retainedMinCycle", file));
+                i.retainedMaxCycle = Integer.parseInt(requireProperty(p, "retainedMaxCycle", file));
+                i.indexKeys = new LinkedHashSet<>(splitLegacyCsv(p.getProperty("indexKeys")));
+                i.cycleKeys = new LinkedHashSet<>(splitLegacyCsv(p.getProperty("cycleKeys")));
+                i.clearKeys = new LinkedHashSet<>(splitLegacyCsv(p.getProperty("clearKeys")));
+                i.nextIndexPrefixes = new LinkedHashSet<>(splitLegacyCsv(p.getProperty("nextIndexPrefixes")));
+                i.phase = Phase.valueOf(requireProperty(p, "phase", file));
+                i.expectedPrefixDigest = null;
+                i.legacyV1Uncertified = true;
+                return i;
+            } catch (IllegalArgumentException e) {
+                throw new IllegalStateException("Corrupt legacy v1 fork-repair.intent in " + file + ": "
+                        + e.getMessage(), e);
+            }
+        }
+
+        private static List<String> splitLegacyCsv(String raw) {
             final List<String> out = new ArrayList<>();
-            if (s != null && !s.isEmpty())
-                for (String part : s.split(","))
+            if (raw != null && !raw.isEmpty()) {
+                for (String part : raw.split(",")) {
                     if (!part.isEmpty())
                         out.add(part);
+                }
+            }
+            return out;
+        }
+
+        private static String requireProperty(Properties p, String key, File file) {
+            final String val = p.getProperty(key);
+            if (val == null)
+                throw new IllegalStateException("Missing required property '" + key + "' in " + file);
+            return val;
+        }
+
+        private static void storeCollection(Properties p, String prefix, java.util.Collection<String> items) {
+            p.setProperty(prefix + ".count", Integer.toString(items.size()));
+            int idx = 0;
+            for (String item : items) {
+                p.setProperty(prefix + "." + idx, item);
+                idx++;
+            }
+        }
+
+        private static List<String> loadCollection(Properties p, String prefix, File file) {
+            final int count = Integer.parseInt(requireProperty(p, prefix + ".count", file));
+            if (count < 0)
+                throw new IllegalStateException("Negative " + prefix + ".count in " + file);
+            final List<String> out = new ArrayList<>(count);
+            for (int idx = 0; idx < count; idx++)
+                out.add(requireProperty(p, prefix + "." + idx, file));
             return out;
         }
 
