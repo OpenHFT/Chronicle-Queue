@@ -65,7 +65,7 @@ class SparseTailScanTest extends QueueTestCommon {
     }
 
     @ParameterizedTest
-    @CsvSource({",,false", "false,indexed,false", "true,,false", "true,unknown,false", "true,indexed,true"})
+    @CsvSource({",,false", "false,indexed,false", "true,,false", "true,unknown,false", "true,indexed,true", "true,writer,true"})
     void sparseTailScanUsesTheIndexOnlyWhenSelected(String verify, String lookup, boolean indexed) throws StreamCorruptedException {
         openQueue(verify, lookup);
         for (int i = 0; i < 63; i++)
@@ -79,6 +79,16 @@ class SparseTailScanTest extends QueueTestCommon {
         indexing.sequence.setSequence(62, published);
 
         assertTailLookup(63, 3, indexed, Boolean.parseBoolean(verify));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,,false", "false,writer,false", "true,indexed,false", "true,writer,true"})
+    void longSparseScanUsesLocalWritesOnlyInWriterMode(String verify, String lookup, boolean writer) throws StreamCorruptedException {
+        openQueue(verify, lookup);
+        appender.writeBytes(bytes -> bytes.writeSkip(1 << 16));
+        for (int i = 1; i < 256; i++)
+            appender.writeText("data");
+        assertTailLookup(255, 2, writer, Boolean.parseBoolean(verify));
     }
 
     private void assertTailLookup(long sequence, int shortScan, boolean optimised, boolean verified) throws StreamCorruptedException {
