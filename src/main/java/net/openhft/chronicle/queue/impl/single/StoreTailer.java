@@ -903,8 +903,7 @@ class StoreTailer extends AbstractCloseable
 //            Jvm.debug().on(getClass(), "moveToIndex: " + Long.toHexString(cycle) + " " + Long.toHexString(sequenceNumber));
 //        }
 
-        // moves to the expected cycle
-        if (!cycle(cycle))
+        if (!seekCycle(cycle))
             return NOT_REACHED;
 
         long index = rollCycle.toIndex(cycle, 0);
@@ -934,8 +933,7 @@ class StoreTailer extends AbstractCloseable
 //            Jvm.debug().on(getClass(), "moveToIndex: " + Long.toHexString(cycle) + " " + Long.toHexString(sequenceNumber));
 //        }
 
-        // moves to the expected cycle
-        if (!cycle(cycle))
+        if (!seekCycle(cycle))
             return NOT_REACHED;
 
         index(index);
@@ -1589,6 +1587,18 @@ class StoreTailer extends AbstractCloseable
         }
 
         moveToState.reset();
+    }
+
+    private boolean seekCycle(final int requestedCycle) {
+        final TailerState previousState = state;
+        if (cycle(requestedCycle))
+            return true;
+
+        // A missing file leaves the current store and byte position untouched.
+        // Preserve the state that reads from that position on the next backward poll.
+        if (direction == BACKWARD && previousState == FOUND_IN_CYCLE)
+            state = previousState;
+        return false;
     }
 
     /**
