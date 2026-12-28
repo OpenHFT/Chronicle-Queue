@@ -1259,10 +1259,6 @@ class StoreTailer extends AbstractCloseable
                 break;
 
             case NOT_REACHED:
-                if (this.cycle < this.queue.lastCycle()) {
-                    state = END_OF_CYCLE;
-                    return END_OF_FILE;
-                }
                 state = NOT_REACHED_IN_CYCLE;
                 break;
             case NOT_FOUND:
