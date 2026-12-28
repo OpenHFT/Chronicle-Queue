@@ -289,42 +289,59 @@ public final class MoveToIndexTest extends QueueTestCommon {
 
     @Test
     public void shouldStayInNonEmptyOlderCycleWaitingForUnreachedSeqWhenLaterCycleExists() throws IOException {
-        long[] nowMs = {3_600_000L * 11};
-        try (SingleChronicleQueue q = SingleChronicleQueueBuilder.binary(tmpFolder.newFolder())
+        java.io.File dir = tmpFolder.newFolder();
+        java.io.File cycle11Donor = tmpFolder.newFolder();
+        try (SingleChronicleQueue donor = SingleChronicleQueueBuilder.binary(cycle11Donor)
+                .rollCycle(RollCycles.FAST_HOURLY)
+                .timeProvider(() -> 3_600_000L * 11)
+                .build();
+             ExcerptAppender donorAppender = donor.createAppender()) {
+            donorAppender.writeText("later0");
+        }
+        java.io.File[] donorFiles = cycle11Donor.listFiles((d, n) -> n.endsWith(".cq4"));
+        org.junit.Assert.assertNotNull(donorFiles);
+        assertEquals(1, donorFiles.length);
+        java.io.File donorCq4 = donorFiles[0];
+
+        long[] nowMs = {3_600_000L * 10};
+        try (SingleChronicleQueue q = SingleChronicleQueueBuilder.binary(dir)
                 .rollCycle(RollCycles.FAST_HOURLY)
                 .timeProvider(() -> nowMs[0])
                 .build();
-             ExcerptAppender appender = q.createAppender()) {
-            appender.writeText("later0");
+             ExcerptAppender appender = q.createAppender();
+             ExcerptTailer tailer = q.createTailer();
+             ExcerptTailer freshTailer = q.createTailer()) {
+            appender.writeText("m0");
+            appender.writeText("m1");
 
-            // Create cycle 10 directly after cycle 11 exists so cycle 10 has no EOF marker.
-            try (SingleChronicleQueueStore olderStore = q.storeForCycle(10, q.epoch(), true, null)) {
-                org.junit.Assert.assertNotNull(olderStore);
-            }
+            // Seek to unreached seq 10 while cycle 10 is still the latest cycle.
+            assertFalse(tailer.moveToIndex(q.rollCycle().toIndex(10, 10)));
+
+            // Copy a real cycle 11 .cq4 into dir so cycle 10 remains genuinely unsealed (no EOF marker).
+            java.nio.file.Files.copy(donorCq4.toPath(), new java.io.File(dir, donorCq4.getName()).toPath());
             q.refreshDirectoryListing();
             assertEquals(10, q.firstCycle());
             assertEquals(11, q.lastCycle());
 
-            writeExactText((InternalAppender) appender, q.rollCycle().toIndex(10, 0), "m0");
-            writeExactText((InternalAppender) appender, q.rollCycle().toIndex(10, 1), "m1");
-
-            try (ExcerptTailer tailer = q.createTailer()) {
-                assertFalse(tailer.moveToIndex(q.rollCycle().toIndex(10, 10)));
-                // Polling while seq 10 does not exist must stay in cycle 10 rather than jumping to cycle 11.
-                for (int i = 0; i < 3; i++) {
-                    try (DocumentContext dc = tailer.readingDocument()) {
-                        assertFalse("tailer must not jump to cycle 11 from non-empty cycle 10", dc.isPresent());
-                    }
+            // Polling while seq 10 does not exist must stay in cycle 10 rather than jumping to cycle 11.
+            for (int i = 0; i < 3; i++) {
+                try (DocumentContext dc = tailer.readingDocument()) {
+                    assertFalse("tailer must not jump to cycle 11 from non-empty cycle 10", dc.isPresent());
                 }
-
-                // Append m2..m12 into cycle 10 using exact-index backfill.
-                for (int i = 2; i < 13; i++) {
-                    writeExactText((InternalAppender) appender, q.rollCycle().toIndex(10, i), "m" + i);
-                }
-                assertNextWithIndex(tailer, q.rollCycle().toIndex(10, 10), "m10");
-                assertNextWithIndex(tailer, q.rollCycle().toIndex(10, 11), "m11");
-                assertNextWithIndex(tailer, q.rollCycle().toIndex(10, 12), "m12");
             }
+
+            // A fresh tailer calling moveToIndex on an already-older cycle restores to UNINITIALISED
+            // (reads m0 in cycle 10, never jumps to later0 in cycle 11).
+            assertFalse(freshTailer.moveToIndex(q.rollCycle().toIndex(10, 10)));
+            assertNextWithIndex(freshTailer, q.rollCycle().toIndex(10, 0), "m0");
+
+            // Append m2..m12 into cycle 10 using exact-index backfill.
+            for (int i = 2; i < 13; i++) {
+                writeExactText((InternalAppender) appender, q.rollCycle().toIndex(10, i), "m" + i);
+            }
+            assertNextWithIndex(tailer, q.rollCycle().toIndex(10, 10), "m10");
+            assertNextWithIndex(tailer, q.rollCycle().toIndex(10, 11), "m11");
+            assertNextWithIndex(tailer, q.rollCycle().toIndex(10, 12), "m12");
         }
     }
 
