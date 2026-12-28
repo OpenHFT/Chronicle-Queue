@@ -1234,7 +1234,11 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     }
 
     NavigableSet<Long> listFreshPhysicalCycles() {
-        return storeSupplier.freshPhysicalCycles();
+        return listFreshPhysicalCycles(false);
+    }
+
+    NavigableSet<Long> listFreshPhysicalCycles(boolean failOnForeignFile) {
+        return storeSupplier.freshPhysicalCycles(failOnForeignFile);
     }
 
     void evictCachedCycleMapping(int cycle) {
@@ -2342,6 +2346,11 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
          */
         @NotNull
         private CachedCycleTree cycleTreeSnapshot(final boolean force) {
+            return cycleTreeSnapshot(force, false);
+        }
+
+        @NotNull
+        private CachedCycleTree cycleTreeSnapshot(final boolean force, final boolean failOnForeignFile) {
 
             final File parentFile = path;
 
@@ -2367,7 +2376,7 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                             cycle = dateCache.parseCount(rollName);
                             orderingKey = dateCache.toLong(file);
                         } catch (RuntimeException e) {
-                            if (!(e instanceof DateTimeParseException || e.getCause() instanceof DateTimeParseException))
+                            if (failOnForeignFile || !(e instanceof DateTimeParseException || e.getCause() instanceof DateTimeParseException))
                                 throw e;
                             // a *.cq4 file whose name is not a cycle, e.g. a backup copy, is not part of the queue
                             TableDirectoryListing.skipForeignFile(parentFile, file.getName(), foreignFileNames, e);
@@ -2411,8 +2420,8 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
             return cycleTreeSnapshot(force).cachedCycleTree;
         }
 
-        private NavigableSet<Long> freshPhysicalCycles() {
-            return new TreeSet<>(cycleTreeSnapshot(true).cachedCycles);
+        private NavigableSet<Long> freshPhysicalCycles(boolean failOnForeignFile) {
+            return new TreeSet<>(cycleTreeSnapshot(true, failOnForeignFile).cachedCycles);
         }
 
         private void evictCycleMapping(int cycle) {

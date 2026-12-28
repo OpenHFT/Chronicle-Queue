@@ -131,7 +131,7 @@ class StoreAppender extends AbstractCloseable
             try {
                 // Process cycles and handle EOF markers
                 if (firstCycle != UNSET_CYCLE) {
-                    final ExistingCycles range = enumerateExistingCycles();
+                    final ExistingCycles range = enumerateExistingCycles(false);
                     firstCycle = range.first;
                     lastExistingCycle = range.last;
                     final NavigableSet<Long> existingCycles = range.cycles;
@@ -900,7 +900,7 @@ class StoreAppender extends AbstractCloseable
             final int lastPublishedCycle = queue.lastPublishedCycle();
             final int activeCycle = Math.max(queue.cycle(), lastPublishedCycle);
             final int normaliseTo = (int) Math.min((long) lastPublishedCycle + 1, activeCycle);
-            normaliseEOFs0(normaliseTo, afterCycleEnumeration);
+            normaliseEOFs0(normaliseTo, afterCycleEnumeration, true);
         } finally {
             writeLock.unlock();
             long tookMillis = (System.nanoTime() - start) / 1_000_000;
@@ -916,10 +916,10 @@ class StoreAppender extends AbstractCloseable
      * @param cycle the target cycle up to which EOF normalization should occur
      */
     private void normaliseEOFs0(int cycle) {
-        normaliseEOFs0(cycle, null);
+        normaliseEOFs0(cycle, null, false);
     }
 
-    private void normaliseEOFs0(int cycle, @Nullable Runnable afterCycleEnumeration) {
+    private void normaliseEOFs0(int cycle, @Nullable Runnable afterCycleEnumeration, boolean failOnForeignFile) {
         final int publishedFirst = queue.firstPublishedCycleWithoutRefresh();
         if (publishedFirst == UNSET_CYCLE)
             return;
@@ -930,7 +930,7 @@ class StoreAppender extends AbstractCloseable
             throw new IllegalStateException("Invalid EOF normalisation cycle " + storedNormalisedEOFsTo
                     + " for queue=" + queue.fileAbsolutePath());
 
-        final ExistingCycles range = enumerateExistingCycles();
+        final ExistingCycles range = enumerateExistingCycles(failOnForeignFile);
         final int first = range.first;
         if (range.isEmpty())
             return;
@@ -960,11 +960,11 @@ class StoreAppender extends AbstractCloseable
         normalisedEOFsTo.setMaxValue(normaliseTo);
     }
 
-    private ExistingCycles enumerateExistingCycles() {
+    private ExistingCycles enumerateExistingCycles(boolean failOnForeignFile) {
         RuntimeException initialFailure = null;
         ExistingCycles range = null;
         try {
-            range = enumerateExistingCycles0();
+            range = enumerateExistingCycles0(failOnForeignFile);
         } catch (RuntimeException failure) {
             initialFailure = failure;
         }
@@ -975,7 +975,7 @@ class StoreAppender extends AbstractCloseable
         try {
             if (initialFailure == null)
                 queue.refreshDirectoryListing();
-            range = enumerateExistingCycles0();
+            range = enumerateExistingCycles0(failOnForeignFile);
         } catch (RuntimeException refreshedFailure) {
             if (initialFailure != null)
                 refreshedFailure.addSuppressed(initialFailure);
@@ -987,13 +987,13 @@ class StoreAppender extends AbstractCloseable
         return range;
     }
 
-    private ExistingCycles enumerateExistingCycles0() {
+    private ExistingCycles enumerateExistingCycles0(boolean failOnForeignFile) {
         final int first = queue.firstPublishedCycleWithoutRefresh();
         if (first == UNSET_CYCLE)
             return ExistingCycles.empty();
         final int last = queue.lastPublishedCycle();
         try {
-            return new ExistingCycles(first, last, queue.listFreshPhysicalCycles());
+            return new ExistingCycles(first, last, queue.listFreshPhysicalCycles(failOnForeignFile));
         } catch (DateTimeException incompatibleRollFilename) {
             throw new IllegalStateException("Cannot enumerate all roll cycles with the persisted roll format: queue="
                     + queue.fileAbsolutePath() + ", first=" + first + ", last=" + last,
