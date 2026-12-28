@@ -265,7 +265,8 @@ public void removeOldQueueFiles() throws IOException {
 }
 ....
 
-Use the `ChronicleQueue.numberOfReferences()` method to ensure that there are zero references to a given file before attempting to delete it.
+Use `ChronicleQueue.numberOfReferences()` to check for open handles in this process.
+Before deleting a roll, also coordinate with other processes and replication, which can still need the file after EOF.
 
 == Configuration
 
