@@ -7,6 +7,7 @@ import net.openhft.chronicle.bytes.Bytes;
 import net.openhft.chronicle.bytes.MethodReader;
 import net.openhft.chronicle.bytes.MethodWriterBuilder;
 import net.openhft.chronicle.queue.ExcerptTailer;
+import net.openhft.chronicle.queue.internal.reader.InternalMessageToTextQueueEntryHandler;
 import net.openhft.chronicle.queue.reader.MessageConsumer;
 import net.openhft.chronicle.queue.reader.QueueEntryReader;
 import net.openhft.chronicle.wire.*;
@@ -24,7 +25,7 @@ public final class MethodReaderQueueEntryReader implements QueueEntryReader {
     private final ExcerptTailer tailer;
     private final MessageConsumer messageConsumer;
     private final MethodReader methodReader;
-    private final Bytes<ByteBuffer> bytes;
+    private final Wire wire;
 
     /**
      * Constructs a {@code MethodReaderQueueEntryReader} with the provided tailer, message consumer, wire type, and method reader interface.
@@ -39,8 +40,8 @@ public final class MethodReaderQueueEntryReader implements QueueEntryReader {
     public MethodReaderQueueEntryReader(ExcerptTailer tailer, MessageConsumer messageConsumer, WireType wireType, Class<?> methodReaderInterface, boolean showMessageHistory) {
         this.tailer = tailer;
         this.messageConsumer = messageConsumer;
-        bytes = Bytes.elasticHeapByteBuffer(256);
-        Wire wire = wireType.apply(bytes);
+        Bytes<ByteBuffer> bytes = Bytes.elasticHeapByteBuffer(256);
+        wire = wireType.apply(bytes);
         if (wire instanceof TextWire)
             ((TextWire) wire).useTextDocuments();
         MethodWriterBuilder<?> mwb = wire.methodWriterBuilder(methodReaderInterface);
@@ -67,12 +68,12 @@ public final class MethodReaderQueueEntryReader implements QueueEntryReader {
         if (!methodReader.readOne()) {
             return false;
         }
-        if (bytes.isEmpty()) {
+        if (wire.bytes().isEmpty()) {
             // we read something from the queue but the MR filtered it i.e. did not dispatch
             return true;
         }
-        messageConsumer.consume(tailer.lastReadIndex(), bytes.toString());
-        bytes.clear();
+        messageConsumer.consume(tailer.lastReadIndex(), InternalMessageToTextQueueEntryHandler.renderedMessage(wire));
+        wire.bytes().clear();
         return true;
     }
 }

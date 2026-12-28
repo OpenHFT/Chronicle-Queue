@@ -6,6 +6,7 @@ package net.openhft.chronicle.queue.internal.reader;
 import net.openhft.chronicle.bytes.Bytes;
 import net.openhft.chronicle.queue.reader.QueueEntryHandler;
 import net.openhft.chronicle.wire.BinaryWire;
+import net.openhft.chronicle.wire.Wire;
 import net.openhft.chronicle.wire.WireIn;
 import net.openhft.chronicle.wire.WireType;
 import org.jetbrains.annotations.NotNull;
@@ -49,12 +50,13 @@ public final class InternalDummyMethodReaderQueueEntryHandler implements QueueEn
         long elementCount = 0;
         while (wireIn.hasMore()) {
             // Convert binary wire entries into the specified wire type and store in textConversionTarget
-            new BinaryWire(wireIn.bytes()).copyOne(wireType.apply(textConversionTarget));
+            Wire output = wireType.apply(textConversionTarget);
+            new BinaryWire(wireIn.bytes()).copyOne(output);
 
             elementCount++;
             // Every two elements, pass the converted text to the message handler and clear the buffer
             if ((elementCount & 1) == 0) {
-                messageHandler.accept(textConversionTarget.toString());
+                messageHandler.accept(InternalMessageToTextQueueEntryHandler.renderedMessage(output));
                 textConversionTarget.clear();
             }
         }

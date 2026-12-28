@@ -6,9 +6,12 @@ package net.openhft.chronicle.queue.internal.reader;
 import net.openhft.chronicle.bytes.Bytes;
 import net.openhft.chronicle.queue.reader.QueueEntryHandler;
 import net.openhft.chronicle.wire.BinaryWire;
+import net.openhft.chronicle.wire.JSONWire;
+import net.openhft.chronicle.wire.Wire;
 import net.openhft.chronicle.wire.WireIn;
 import net.openhft.chronicle.wire.WireType;
 
+import java.nio.charset.StandardCharsets;
 import java.util.function.Consumer;
 
 import static net.openhft.chronicle.core.util.ObjectUtils.requireNonNull;
@@ -63,13 +66,22 @@ public final class InternalMessageToTextQueueEntryHandler implements QueueEntryH
         if (isBinaryFormat(dataFormatIndicator)) {
             textConversionTarget.clear();
             final BinaryWire binaryWire = new BinaryWire(serialisedMessage);
-            binaryWire.copyTo(wireType.apply(textConversionTarget));
-            text = textConversionTarget.toString();
+            final Wire output = wireType.apply(textConversionTarget);
+            binaryWire.copyTo(output);
+            text = renderedMessage(output);
         } else {
             text = serialisedMessage.toString();
         }
 
         messageHandler.accept(text);
+    }
+
+    /** Returns the text produced by the selected output wire for a reader message. */
+    public static String renderedMessage(Wire output) {
+        Bytes<?> bytes = output.bytes();
+        if (output instanceof JSONWire)
+            return new String(bytes.toByteArray(), StandardCharsets.UTF_8);
+        return bytes.toString();
     }
 
     /**
