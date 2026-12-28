@@ -1082,7 +1082,11 @@ class StoreTailer extends AbstractCloseable
             final boolean found = cycle(firstCycle);
             if (found)
                 state = FOUND_IN_CYCLE;
-            else if (store != null || !queueHasRollFiles())
+            //! RetentionReaderPathsTest opens after retention has removed the recorded first roll.
+            //! A cold read-only tailer has no previous store. Let toStart resolve one physical
+            //! boundary here so ordinary polling and the reader CLI reach the surviving records.
+            //! TestEmptyFile requires an existing empty file to stay pollable while it is being initialised.
+            else if (store != null || (queue.isReadOnly() && !queue.cycleFileExists(firstCycle)) || !queueHasRollFiles())
                 throw new MissingStoreFileException("Missing first store file cycle=" + firstCycle);
         } else if (store != null && !rollFileExists(store.file())) {
             // The tailer is already positioned on this cycle, so the block above short-circuits,
