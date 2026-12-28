@@ -146,8 +146,14 @@ public final class InternalFileUtil {
     public static FileState state(@NotNull File file, Map<String, String> allOpenFiles) {
         assertOsSupported();
         if (!file.exists()) return FileState.NON_EXISTENT;
-        final String absolutePath = file.getAbsolutePath();
-        return allOpenFiles.keySet().contains(absolutePath)
+        final String realPath;
+        try {
+            // the open files are real paths, so "." and symbolic links have to be resolved to match them
+            realPath = file.toPath().toRealPath().toString();
+        } catch (IOException e) {
+            return FileState.UNDETERMINED;
+        }
+        return allOpenFiles.containsKey(realPath)
                 ? FileState.OPEN
                 : FileState.CLOSED;
     }
@@ -201,7 +207,7 @@ public final class InternalFileUtil {
      * Get the distinct files currently open by any process, including the PID of the process holding
      * the file open
      *
-     * @return a {@link Map} of the absolute paths to all the open files on the system, mapped to the PID hold the file open
+     * @return a {@link Map} of the real paths, i.e. with symbolic links resolved, to all the open files on the system, mapped to the PID hold the file open
      * @throws IOException if we can't get the open files
      */
     public static Map<String, String> getAllOpenFiles() throws IOException {
