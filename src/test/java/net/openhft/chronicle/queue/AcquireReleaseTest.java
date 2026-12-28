@@ -15,16 +15,61 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.io.File;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static net.openhft.chronicle.queue.rollcycles.TestRollCycles.TEST_SECONDLY;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 
 @RequiredForClient
 public class AcquireReleaseTest extends QueueTestCommon {
+    @Test
+    public void tailerCanReleaseTheCycleWhileTheAppenderKeepsWriting() throws InterruptedException {
+        File dir = getTmpDir();
+        SetTimeProvider clock = new SetTimeProvider(TimeUnit.SECONDS.toNanos(1));
+        AtomicReference<File> observedFile = new AtomicReference<>();
+        CountDownLatch released = new CountDownLatch(1);
+        StoreFileListener listener = (cycle, file) -> {
+            if (file.equals(observedFile.get()))
+                released.countDown();
+        };
+        try (ChronicleQueue queue = ChronicleQueue.singleBuilder(dir)
+                .testBlockSize().rollCycle(TEST_SECONDLY).timeProvider(clock).storeFileListener(listener).build();
+             ExcerptAppender appender = queue.createAppender();
+             ExcerptTailer tailer = queue.createTailer()) {
+            appender.writeText("first");
+            clock.advanceMillis(1000);
+            appender.writeText("second");
+            File current = appender.currentFile();
+            observedFile.set(current);
+            assertEquals("first", tailer.readText());
+            assertEquals("second", tailer.readText());
+            BackgroundResourceReleaser.releasePendingResources();
+            assertEquals(1L, released.getCount());
+
+            tailer.toStart();
+            BackgroundResourceReleaser.releasePendingResources();
+            assertTrue("no release callback for the live cycle", released.await(5, TimeUnit.SECONDS));
+            appender.writeText("third");
+            assertEquals(current, appender.currentFile());
+        }
+        try (ChronicleQueue reopened = ChronicleQueue.singleBuilder(dir)
+                .testBlockSize().rollCycle(TEST_SECONDLY).timeProvider(clock).build();
+             ExcerptTailer reader = reopened.createTailer()) {
+            assertEquals("first", reader.readText());
+            assertEquals("second", reader.readText());
+            assertEquals("third", reader.readText());
+            assertNull(reader.readText());
+        }
+    }
+
     @Test
     public void testAcquireAndRelease() {
         File dir = IOTools.createTempDirectory("testAcquireAndRelease").toFile();

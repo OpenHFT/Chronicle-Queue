@@ -62,6 +62,8 @@ Identifying these files is non-trivial as there might be tailers that are still 
 
 For example, appenders may be on roll file 10, tailer A on file 3 and tailer B on file 5. In this case, it is only safe to remove the rolls 0, 1 and 2. In particular, roll 4 must not be removed or else tailer A will eventually fail.
 
+A `StoreFileListener.onReleased` callback may occur while an appender is still writing to that same file. Base retention decisions on the needs of all readers and writers, including those that resume from a saved index.
+
 The removal candidates can be identified by invoking the `FileUtil::removableRollFileCandidates` method as described hereunder:
 
 [source,java]
