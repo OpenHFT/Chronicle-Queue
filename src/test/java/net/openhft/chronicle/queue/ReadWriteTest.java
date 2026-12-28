@@ -17,11 +17,12 @@ import java.io.File;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.util.Arrays;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.Assert.*;
 import static org.junit.Assume.assumeFalse;
-import static org.junit.Assume.assumeNotNull;
 
 @RequiredForClient
 public class ReadWriteTest extends QueueTestCommon {
@@ -110,7 +111,7 @@ public class ReadWriteTest extends QueueTestCommon {
     }
 
     @Test
-    public void testProceedWhenMetadataFileInitialized() throws IOException {
+    public void testProceedWhenMetadataFileInitialized() throws Exception {
         assumeFalse(OS.isWindows());
 
         File meta = new File(chroniclePath, "metadata.cq4t");
@@ -121,31 +122,34 @@ public class ReadWriteTest extends QueueTestCommon {
         }
 
         final AtomicLong startTimeMillis = new AtomicLong();
-        new Thread(() -> {
+        FutureTask<Void> initialise = new FutureTask<>(() -> {
             startTimeMillis.set(System.currentTimeMillis());
             Jvm.pause(200);
-            try (ChronicleQueue out = SingleChronicleQueueBuilder
-                    .binary(chroniclePath)
+            try (ChronicleQueue writer = SingleChronicleQueueBuilder.binary(chroniclePath)
                     .testBlockSize()
                     .build()) {
-                assumeNotNull(out);
-                // Do nothing, just create
+                writer.refreshDirectoryListing();
             }
-        }).start();
-
-        try (ChronicleQueue out = SingleChronicleQueueBuilder
-                .binary(chroniclePath)
+            return null;
+        });
+        Thread writerThread = new Thread(initialise, "metadata-initialiser");
+        writerThread.start();
+        try (ChronicleQueue reader = SingleChronicleQueueBuilder.binary(chroniclePath)
                 .testBlockSize()
                 .readOnly(true)
                 .build()) {
+            // Opening the header must block independently of the subsequent directory refresh.
+            long elapsed = System.currentTimeMillis() - startTimeMillis.get();
+            assertTrue("Expected the reader to wait for metadata, waited " + elapsed + " ms",
+                    startTimeMillis.get() != 0 && elapsed >= 200);
 
-            assertTrue("Should have waited for more than 200ms. Actual wait: " + (System.currentTimeMillis() - startTimeMillis.get()) + " ms",
-                    System.currentTimeMillis() - startTimeMillis.get() >= 200);
-
-            ExcerptTailer tailer = out.createTailer();
-            tailer.toEnd();
-            long index = tailer.index();
-            assertNotEquals(0, index);
+            initialise.get(5, TimeUnit.SECONDS);
+            try (ExcerptTailer tailer = reader.createTailer()) {
+                assertNotEquals(0, tailer.toEnd().index());
+            }
+        } finally {
+            writerThread.join(5_000);
+            assertFalse("Metadata writer did not terminate", writerThread.isAlive());
         }
     }
 
