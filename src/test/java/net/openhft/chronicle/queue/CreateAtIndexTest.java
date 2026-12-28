@@ -41,7 +41,7 @@ public class CreateAtIndexTest extends QueueTestCommon {
              InternalAppender appender = (InternalAppender) queue.createAppender()) {
             final String before = queue.dump();
 
-            expectException("Exact-index duplicate differs from published content and was ignored");
+            expectException("index=0x421d00000000, existingLength=11, suppliedLength=17");
             appender.writeBytes(0x421d00000000L, Bytes.from("ignored duplicate"));
 
             assertEquals("a published duplicate must not mutate persisted Queue state",

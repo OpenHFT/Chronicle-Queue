@@ -44,6 +44,7 @@ import java.util.stream.IntStream;
 
 import static java.lang.Long.toHexString;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeFalse;
@@ -197,13 +198,12 @@ public class TestDeleteQueueFile extends QueueTestCommon {
             for (RollCycleDetails cycle : details.rollCycles)
                 Files.delete(Paths.get(cycle.filename));
 
-            assertEquals(0L, startTailer.toStart().index());
-            assertEquals(Integer.MIN_VALUE, startTailer.cycle());
-            assertEquals(TailerState.UNINITIALISED, startTailer.state());
+            // With #1739 merged, writable refreshDirectoryListing() rejects disappearance of the highest roll.
+            IllegalStateException startEx = assertThrows(IllegalStateException.class, startTailer::toStart);
+            assertTrue(startEx.getMessage(), startEx.getMessage().contains("disappeared while Queue metadata remains"));
 
-            assertEquals(0L, endTailer.toEnd().index());
-            assertEquals(Integer.MIN_VALUE, endTailer.cycle());
-            assertEquals(TailerState.UNINITIALISED, endTailer.state());
+            IllegalStateException endEx = assertThrows(IllegalStateException.class, endTailer::toEnd);
+            assertTrue(endEx.getMessage(), endEx.getMessage().contains("disappeared while Queue metadata remains"));
         }
     }
 
