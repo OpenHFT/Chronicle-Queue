@@ -7,6 +7,7 @@ import net.openhft.chronicle.core.Jvm;
 import net.openhft.chronicle.queue.ChronicleQueue;
 import net.openhft.chronicle.queue.ExcerptTailer;
 import net.openhft.chronicle.queue.TailerDirection;
+import net.openhft.chronicle.queue.TailerState;
 import net.openhft.chronicle.queue.impl.StoreFileListener;
 import net.openhft.chronicle.queue.impl.single.BinarySearch;
 import net.openhft.chronicle.queue.impl.single.NotComparableException;
@@ -626,6 +627,8 @@ public class ChronicleReader implements Reader {
 
     /**
      * Attempts to move the {@link ExcerptTailer} to the specified start index, throwing an exception if the index is out of bounds.
+     * Waits for an index which can still be written. When reading forward from one past the last index of a cycle that has
+     * rolled, which is where a tailer is after reading that cycle, reading continues with the next cycle.
      *
      * @param ic     The {@link ChronicleQueue} instance
      * @param tailer The {@link ExcerptTailer} to move
@@ -642,13 +645,25 @@ public class ChronicleReader implements Reader {
         }
 
         boolean firstTime = true;
+        boolean rolled = hasRolled(ic, startIndex);
         while (!tailer.moveToIndex(startIndex)) {
+            if (tailerDirection == FORWARD && tailer.state() == TailerState.END_OF_CYCLE)
+                return;
+            if (rolled)
+                throw new IllegalArgumentException(String.format("startIndex 0x%x does not exist and its cycle has already rolled",
+                        startIndex));
             if (firstTime) {
                 messageSink.accept("Waiting for startIndex " + Long.toHexString(startIndex));
                 firstTime = false;
             }
             Jvm.pause(100);
+            // checked before looking for the index, as it could be written just before the roll
+            rolled = hasRolled(ic, startIndex);
         }
+    }
+
+    private static boolean hasRolled(ChronicleQueue queue, long index) {
+        return queue.rollCycle().toCycle(index) < queue.rollCycle().toCycle(queue.lastIndex());
     }
 
     /**
