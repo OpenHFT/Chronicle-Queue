@@ -48,6 +48,9 @@ public class ChronicleHistoryReader implements HistoryReader, Closeable {
     protected long measurementWindowNanos = 0;
     protected long firstTimeStampNanos = 0;
     protected long lastWindowCount = 0;
+    protected boolean windowInitialized = false;
+    protected long lateSamples = 0;
+    protected long windowLateSamples = 0;
     protected int summaryOutputOffset = SUMMARY_OUTPUT_UNSET;
     protected Long startIndex;
     protected Supplier<Histogram> histoSupplier = () -> new Histogram(60, 4);
@@ -200,8 +203,16 @@ public class ChronicleHistoryReader implements HistoryReader, Closeable {
     @Override
     public void execute() {
         readChronicle();
-        if (measurementWindowNanos == 0)
+        if (measurementWindowNanos == 0 || histos.values().stream().anyMatch(h -> h.totalCount() > 0))
             outputData();
+    }
+
+    /**
+     * Returns the number of out-of-order history samples whose origin timestamp belonged to an
+     * already-flushed prior measurement window and were excluded from contaminating later windows.
+     */
+    public long lateSamples() {
+        return lateSamples;
     }
 
     /**
@@ -214,6 +225,9 @@ public class ChronicleHistoryReader implements HistoryReader, Closeable {
     public Map<String, Histogram> readChronicle() {
         createQueue();
         resetHistos();
+        windowInitialized = false;
+        lateSamples = 0;
+        windowLateSamples = 0;
 
         // we have to create MR every time so that it refers to our MessageHistory
         final WireParselet parselet = parselet();
@@ -230,6 +244,7 @@ public class ChronicleHistoryReader implements HistoryReader, Closeable {
         } finally {
             MessageHistory.set(prev);
         }
+        flushLateSampleWarning();
 
         return histos;
     }
@@ -340,20 +355,24 @@ public class ChronicleHistoryReader implements HistoryReader, Closeable {
             if (history == null)
                 return;
 
-            processMessage(methodName, history);
-
-            if (history.timings() > 0) {
+            if (measurementWindowNanos > 0 && history.timings() > 0 && history.sources() > 0) {
                 long firstTiming = history.timing(0);
-                if (measurementWindowNanos > 0) {
-                    long windowCount = firstTiming / measurementWindowNanos;
-                    if (windowCount > lastWindowCount) {
-                        windowPassed();
-                        lastWindowCount = windowCount;
-                    }
-                    if (firstTimeStampNanos == 0)
-                        firstTimeStampNanos = firstTiming;
+                long windowCount = firstTiming / measurementWindowNanos;
+                if (!windowInitialized) {
+                    firstTimeStampNanos = firstTiming;
+                    lastWindowCount = windowCount;
+                    windowInitialized = true;
+                } else if (windowCount < lastWindowCount) {
+                    lateSamples++;
+                    windowLateSamples++;
+                    return;
+                } else if (windowCount > lastWindowCount) {
+                    windowPassed();
+                    lastWindowCount = windowCount;
                 }
             }
+
+            processMessage(methodName, history);
         };
     }
 
@@ -399,8 +418,17 @@ public class ChronicleHistoryReader implements HistoryReader, Closeable {
      * Handles when a measurement window has passed, outputting the data and resetting histograms.
      */
     protected void windowPassed() {
+        flushLateSampleWarning();
         outputData();
         resetHistos();
+    }
+
+    private void flushLateSampleWarning() {
+        if (windowLateSamples > 0) {
+            Jvm.warn().on(getClass(), "Excluded " + windowLateSamples
+                    + " out-of-order history sample(s) from prior window(s) during window " + lastWindowCount);
+            windowLateSamples = 0;
+        }
     }
 
     /**
