@@ -19,6 +19,7 @@ import net.openhft.chronicle.queue.RollCycle;
 import net.openhft.chronicle.queue.impl.ExcerptContext;
 import net.openhft.chronicle.queue.impl.WireStorePool;
 import net.openhft.chronicle.queue.impl.WireStoreSupplier;
+import net.openhft.chronicle.queue.TailerDirection;
 import net.openhft.chronicle.queue.impl.table.AbstractTSQueueLock;
 import net.openhft.chronicle.queue.util.MicroTouched;
 import net.openhft.chronicle.wire.*;
@@ -152,6 +153,7 @@ class StoreAppender extends AbstractCloseable
 
                     // Don't hold the back-scan's store open; the first write re-acquires it
                     releaseParkedStore();
+                    cycle = scannedCycle; // retain the forward floor without retaining its mapping
                 }
             } finally {
                 writeLock.unlock();
@@ -579,9 +581,8 @@ class StoreAppender extends AbstractCloseable
 
     /**
      * Releases the store (and its wires) that the construction-time EOF back-scan left this appender
-     * parked on, returning the appender to the same "never written" state as one created on an empty
-     * queue. The next write re-acquires the current cycle. Only the mapped-file reservation and open
-     * FD are dropped; nothing on disk changes.
+     * parked on. The caller retains the discovered cycle as a forward floor for the next write.
+     * Only the mapped-file reservation and open FD are dropped; nothing on disk changes.
      */
     private void releaseParkedStore() {
         releaseExactIndexPreflightBytes();
@@ -1291,7 +1292,7 @@ class StoreAppender extends AbstractCloseable
         context.isClosed = false;
         context.rollbackOnClose = false;
         context.buffered = false;
-        context.wire = wire; // Jvm.isDebug() ? acquireBufferWire() : wire;
+        context.wire = wire;
         context.metaData(metaData);
     }
 
@@ -1420,7 +1421,6 @@ class StoreAppender extends AbstractCloseable
                 lastOrdinaryContextCount = cycle;
             }
             prepared = true;
-
             assert isInsideHeader(wire);
             Bytes<?> wireBytes = wire.bytes();
             if (bytes.readRemaining() > wireBytes.writeRemaining())

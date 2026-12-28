@@ -21,6 +21,7 @@ import org.junit.Test;
 import java.io.File;
 import java.nio.file.Path;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 
 import static net.openhft.chronicle.queue.rollcycles.TestRollCycles.TEST_DAILY;
@@ -102,6 +103,10 @@ public class RollCycleTest extends QueueTestCommon {
                     timeProvider.advanceMillis(TimeUnit.DAYS.toMillis(2));
                     appender.writeText(Integer.toString(i));
                 }
+                // Let the observer advance before inspecting the settled file lengths.
+                observer.awaitDocuments(1 + cyclesToWrite);
+                assertEquals(1 + cyclesToWrite, observer.documentsRead);
+                awaitBackgroundRelease();
                 assertEquals("" +
                                 "--- !!meta-data #binary\n" +
                                 "header: !STStore {\n" +
@@ -276,11 +281,6 @@ public class RollCycleTest extends QueueTestCommon {
                                 "...\n" +
                                 "# 130660 bytes remaining\n",
                         queue.dump().replaceAll("listing.modCount: \\d+", "listing.modCount: 9"));
-
-                // allow parallel tailer to finish iteration
-                for (int i = 0; i < 5_000 && observer.documentsRead != 1 + cyclesToWrite; i++) {
-                    Thread.sleep(1);
-                }
             } finally {
                 observer.stopAndJoin(thread);
             }
@@ -298,6 +298,7 @@ public class RollCycleTest extends QueueTestCommon {
     static class ParallelQueueObserver implements Runnable, StoreFileListener {
         ChronicleQueue queue;
         CountDownLatch progressLatch;
+        final Semaphore completedDocuments = new Semaphore(0);
         volatile int documentsRead;
         private volatile boolean running = true;
         private volatile Throwable failure;
