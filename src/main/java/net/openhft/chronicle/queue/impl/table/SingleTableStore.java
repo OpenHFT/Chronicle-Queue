@@ -442,7 +442,9 @@ public class SingleTableStore<T extends Metadata> extends AbstractCloseable impl
             mappedBytes.writeLimit(mappedBytes.realCapacity());
             long start = mappedBytes.readPosition();
             mappedBytes.writePosition(start);
-            final long pos = mappedWire.enterHeader(256L);
+            // 256 bytes for the key and what precedes the value, as before, and the 8 bytes of the value: mapped
+            // bytes now check that a write ends within the limit, where they checked only where it started.
+            final long pos = mappedWire.enterHeader(256L + Long.BYTES);
             final LongValue longValue = wireType.newLongReference().get();
             boolean acquired = false;
             try {
