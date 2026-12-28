@@ -801,9 +801,10 @@ public class ContextListenerCoreTest extends QueueTestCommon {
 
     @Test
     public void exactHistoricalRecoveryDoesNotChangeOrdinaryContext() {
-        // A rejected historical write must leave the ordinary listener on the current roll.
+        // Replay the same prefix a connected sink sends, including the listener's context record.
         AtomicInteger callbacks = new AtomicInteger();
 
+        String previous = System.setProperty(RecentRollBackfill.PROPERTY, "true");
         try (SingleChronicleQueue queue = builder(getTmpDir())
                 .contextListener(Events.class, writer -> {
                     callbacks.incrementAndGet();
@@ -822,8 +823,17 @@ public class ContextListenerCoreTest extends QueueTestCommon {
             Bytes<?> recovered = binaryPayload("recovered");
             try {
                 long recoveryIndex = queue.rollCycle().toIndex(historicalCycle, 2);
-                assertThrows(ExactWriteBoundaryException.class,
-                        () -> appender.writeBytes(recoveryIndex, recovered));
+                assertThrows(ExactWriteBoundaryException.class, () -> appender.writeBytes(recoveryIndex, recovered));
+                try (ExcerptTailer tailer = queue.createTailer()) {
+                    RecentRollBackfill replay = appender.recentRollBackfill();
+                    for (int i = 0; i < 2; i++) {
+                        try (DocumentContext dc = tailer.readingDocument()) {
+                            assertTrue(dc.isPresent());
+                            replay.write(dc.index(), dc.wire().bytes());
+                        }
+                    }
+                    replay.write(recoveryIndex, recovered);
+                }
             } finally {
                 recovered.releaseLast();
             }
@@ -833,6 +843,11 @@ public class ContextListenerCoreTest extends QueueTestCommon {
             appender.writeMessage("message", "following");
             assertEquals(ordinaryContext, appender.contextCount());
             assertEquals(2, callbacks.get());
+        } finally {
+            if (previous == null)
+                System.clearProperty(RecentRollBackfill.PROPERTY);
+            else
+                System.setProperty(RecentRollBackfill.PROPERTY, previous);
         }
     }
 
