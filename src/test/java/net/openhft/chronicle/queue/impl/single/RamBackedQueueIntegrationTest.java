@@ -20,7 +20,7 @@ import static org.junit.Assume.assumeTrue;
 public class RamBackedQueueIntegrationTest {
     @Test
     public void actualTmpfsWarnsOncePerOpenWithoutCreatingCycleFiles() throws Exception {
-        Path mount = Paths.get("/dev/shm");
+        Path mount = Paths.get(System.getProperty("java.io.tmpdir"));
         assumeTrue(Files.isDirectory(mount) && Files.isWritable(mount));
         assumeTrue("tmpfs".equals(Files.getFileStore(mount).type()));
         Path directory = Files.createTempDirectory(mount, "queue-storage-warning-");
