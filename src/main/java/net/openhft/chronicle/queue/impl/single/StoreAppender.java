@@ -2134,6 +2134,7 @@ class StoreAppender extends AbstractCloseable
                     }
                 }
             } catch (InterruptedException e) {
+                doRollback();
                 Thread.currentThread().interrupt();
                 throw new InterruptedRuntimeException(e);
             } catch (StreamCorruptedException | UnrecoverableTimeoutException e) {
