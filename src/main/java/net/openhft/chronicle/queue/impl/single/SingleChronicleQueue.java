@@ -50,6 +50,7 @@ import static java.util.Collections.singletonMap;
 import static net.openhft.chronicle.core.io.Closeable.closeQuietly;
 import static net.openhft.chronicle.queue.TailerDirection.BACKWARD;
 import static net.openhft.chronicle.queue.TailerDirection.NONE;
+import static net.openhft.chronicle.queue.impl.single.DirectoryListing.UNSET_CYCLE;
 import static net.openhft.chronicle.wire.Wires.SPB_HEADER_SIZE;
 import static net.openhft.chronicle.wire.Wires.acquireBytesScoped;
 
@@ -344,8 +345,7 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     }
 
     /**
-     * Refreshes the directory listing, ensuring it is up-to-date.
-     * Throws an exception if the queue has been closed.
+     * {@inheritDoc}
      */
     @Override
     public void refreshDirectoryListing() {
@@ -459,6 +459,9 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                 if (commonStore != null)
                     sb.append(commonStore.dump(wireType));
             }
+            // Incrementing past Integer.MAX_VALUE would wrap back to Integer.MIN_VALUE.
+            if (i == max)
+                break;
         }
         return sb.toString();
     }
@@ -1043,8 +1046,8 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
      */
     @Override
     public long firstIndex() {
-        int cycle = firstCycle();
-        if (cycle == Integer.MAX_VALUE)
+        final int cycle = firstPublishedCycle();
+        if (cycle == UNSET_CYCLE)
             return Long.MAX_VALUE;
 
         return rollCycle().toIndex(cycle, 0);
@@ -1121,6 +1124,13 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
      */
     @Override
     public int firstCycle() {
+        final int firstCycle = firstPublishedCycle();
+        return firstCycle == UNSET_CYCLE ? Integer.MAX_VALUE : firstCycle;
+    }
+
+    // firstCycle() returns Integer.MAX_VALUE for both an empty queue and a real roll at that cycle.
+    // Use UNSET_CYCLE internally so we can tell the two cases apart.
+    int firstPublishedCycle() {
         setFirstAndLastCycle();
         return directoryListing.getMinCreatedCycle();
     }
@@ -1135,14 +1145,28 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     }
 
     /**
-     * Returns the last cycle available in the queue by setting the first and last cycle
-     * and then retrieving the maximum created cycle from the directory listing.
+     * Refreshes the directory listing when necessary and returns the highest cycle published by the queue. Closed
+     * historical rolls may be removed, but the published maximum cannot move backwards while Queue metadata remains.
      *
-     * @return the last cycle in the queue
+     * @return the highest published cycle, or {@code Integer.MIN_VALUE} if no cycles have been published
+     * @throws IllegalStateException if a writable directory refresh finds that the published maximum is missing
+     *                               while Queue metadata remains
      */
     @Override
     public int lastCycle() {
         setFirstAndLastCycle();
+        final int lastCycle = directoryListing.getMaxCreatedCycle();
+        return lastCycle == UNSET_CYCLE ? Integer.MIN_VALUE : lastCycle;
+    }
+
+    /**
+     * Returns the latest cycle published by a cooperating writer without the periodic filesystem
+     * refresh performed by {@link #lastCycle()}. This distinction keeps the append hot path from
+     * scanning the queue directory.
+     *
+     * @return the latest UInt31 cycle, or {@link MarshallableOut#UNSET_CYCLE} if none is published
+     */
+    int lastPublishedCycle() {
         return directoryListing.getMaxCreatedCycle();
     }
 

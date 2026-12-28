@@ -25,7 +25,7 @@ final class FileSystemDirectoryListing extends SimpleCloseable implements Direct
     private final ToIntFunction<String> fileNameToCycleFunction;
     private final TimeProvider time;
     private int minCreatedCycle = Integer.MAX_VALUE;
-    private int maxCreatedCycle = Integer.MIN_VALUE;
+    private int maxCreatedCycle = UNSET_CYCLE;
     private long lastRefreshTimeMS;
 
     /**
@@ -66,28 +66,18 @@ final class FileSystemDirectoryListing extends SimpleCloseable implements Direct
         lastRefreshTimeMS = time.currentTimeMillis();
 
         final String[] fileNamesList = queueDir.list();
-        String minFilename = INITIAL_MIN_FILENAME;
-        String maxFilename = INITIAL_MAX_FILENAME;
+        // Compare cycle numbers because years starting with '+' sort before four-digit years.
+        int min = INITIAL_MIN_CYCLE;
+        int max = UNSET_CYCLE;
         if (fileNamesList != null) {
             for (String fileName : fileNamesList) {
                 if (fileName.endsWith(SingleChronicleQueue.SUFFIX)) {
-                    if (minFilename.compareTo(fileName) > 0)
-                        minFilename = fileName;
-
-                    if (maxFilename.compareTo(fileName) < 0)
-                        maxFilename = fileName;
+                    int cycle = requireCycle(fileNameToCycleFunction.applyAsInt(fileName), "physical cycle");
+                    min = Math.min(min, cycle);
+                    max = Math.max(max, cycle);
                 }
             }
         }
-
-        // Update the minimum and maximum cycles based on the filenames
-        int min = UNSET_MIN_CYCLE;
-        if (!INITIAL_MIN_FILENAME.equals(minFilename))
-            min = fileNameToCycleFunction.applyAsInt(minFilename);
-
-        int max = UNSET_MAX_CYCLE;
-        if (!INITIAL_MAX_FILENAME.equals(maxFilename))
-            max = fileNameToCycleFunction.applyAsInt(maxFilename);
 
         minCreatedCycle = min;
         maxCreatedCycle = max;
@@ -110,7 +100,8 @@ final class FileSystemDirectoryListing extends SimpleCloseable implements Direct
      */
     @Override
     public int getMinCreatedCycle() {
-        return minCreatedCycle;
+        // The minimum alone is ambiguous. Integer.MAX_VALUE is a valid cycle.
+        return maxCreatedCycle == UNSET_CYCLE ? UNSET_CYCLE : minCreatedCycle;
     }
 
     /**
@@ -143,7 +134,8 @@ final class FileSystemDirectoryListing extends SimpleCloseable implements Direct
      */
     @Override
     public void onRoll(int cycle) {
-        minCreatedCycle = Math.min(minCreatedCycle, cycle);
-        maxCreatedCycle = Math.max(maxCreatedCycle, cycle);
+        final int validCycle = requireCycle(cycle, "roll cycle");
+        minCreatedCycle = Math.min(minCreatedCycle, validCycle);
+        maxCreatedCycle = Math.max(maxCreatedCycle, validCycle);
     }
 }
