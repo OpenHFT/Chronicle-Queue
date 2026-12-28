@@ -623,11 +623,14 @@ class StoreAppender extends AbstractCloseable
         // we allow the sink process to write metaData
         checkAppendLock(metaData);
         count++;
+        boolean failed = true;
         try {
-            return prepareAndReturnWriteContext(metaData);
-        } catch (Throwable e) {
-            count--;
-            throw Jvm.rethrow(e);
+            DocumentContext writeContext = prepareAndReturnWriteContext(metaData);
+            failed = false;
+            return writeContext;
+        } finally {
+            if (failed)
+                count--;
         }
     }
 
@@ -666,6 +669,8 @@ class StoreAppender extends AbstractCloseable
             acceptContextListenerWriteAttempt(metaData, listenerState);
         } else {
             writeLock.lock();
+
+            boolean failed = true;
             try {
                 final long safeLength = queue.overlapSize();
                 if (listenerState.requiresDestinationPreflight(metaData)) {
@@ -688,9 +693,10 @@ class StoreAppender extends AbstractCloseable
 
                 // Move readPosition to the start of the context. i.e. readRemaining() == 0
                 wire.bytes().readPosition(wire.bytes().writePosition());
-            } catch (Throwable e) {
-                writeLock.unlock();
-                throw Jvm.rethrow(e);
+                failed = false;
+            } finally {
+                if (failed)
+                    writeLock.unlock();
             }
         }
 
@@ -1190,8 +1196,7 @@ class StoreAppender extends AbstractCloseable
                 throw new AssertionError(message);
             }
         } catch (Exception e) {
-            // TODO: Verify caller cleanup on AssertionError or rethrown checked exceptions;
-            //  current handlers may leave writeLock held and count incremented.
+            // Log and rethrow unexpected failures while validating the header number.
             Jvm.warn().on(getClass(), e);
             throw Jvm.rethrow(e);
         }

@@ -7,6 +7,7 @@ import net.openhft.chronicle.queue.ExcerptTailer;
 import net.openhft.chronicle.queue.QueueTestCommon;
 import net.openhft.chronicle.queue.rollcycles.TestRollCycles;
 import net.openhft.chronicle.wire.Wire;
+import net.openhft.chronicle.wire.domestic.InternalWire;
 import org.junit.Test;
 
 import java.lang.reflect.Field;
@@ -18,6 +19,15 @@ import static org.junit.Assert.*;
 public class DocumentAcquisitionFailureTest extends QueueTestCommon {
     @Test
     public void acquisitionErrorReleasesLockAndRestoresCount() throws Exception {
+        assertAcquisitionCleanup(new AssertionError("before entering the application header"));
+    }
+
+    @Test
+    public void acquisitionRuntimeExceptionReleasesLockAndRestoresCount() throws Exception {
+        assertAcquisitionCleanup(new IllegalStateException("before entering the application header"));
+    }
+
+    private void assertAcquisitionCleanup(Throwable injected) throws Exception {
         try (SingleChronicleQueue queue = SingleChronicleQueueBuilder.binary(getTmpDir()).testBlockSize()
                 .rollCycle(TestRollCycles.TEST_DAILY).timeProvider(() -> 0).build();
              StoreAppender appender = (StoreAppender) queue.createAppender()) {
@@ -27,8 +37,7 @@ public class DocumentAcquisitionFailureTest extends QueueTestCommon {
             wireField.setAccessible(true);
             countField.setAccessible(true);
             Wire original = (Wire) wireField.get(appender);
-            AssertionError injected = new AssertionError("before entering the application header");
-            Wire intercepted = (Wire) Proxy.newProxyInstance(Wire.class.getClassLoader(), new Class<?>[]{Wire.class},
+            Wire intercepted = (Wire) Proxy.newProxyInstance(Wire.class.getClassLoader(), new Class<?>[]{Wire.class, InternalWire.class},
                     (proxy, method, args) -> {
                         if (method.getName().equals("enterHeader"))
                             throw injected;
@@ -40,7 +49,7 @@ public class DocumentAcquisitionFailureTest extends QueueTestCommon {
                     });
             wireField.set(appender, intercepted);
             try {
-                assertSame(injected, assertThrows(AssertionError.class, appender::writingDocument));
+                assertSame(injected, assertThrows(injected.getClass(), appender::writingDocument));
                 assertFalse(queue.writeLock().locked());
                 assertEquals(0, countField.getInt(appender));
             } finally {
@@ -49,9 +58,13 @@ public class DocumentAcquisitionFailureTest extends QueueTestCommon {
                     queue.writeLock().unlock();
             }
             appender.writeText("after");
+            try (StoreAppender another = (StoreAppender) queue.createAppender()) {
+                another.writeText("another appender");
+            }
             try (ExcerptTailer tailer = queue.createTailer()) {
                 assertEquals("before", tailer.readText());
                 assertEquals("after", tailer.readText());
+                assertEquals("another appender", tailer.readText());
                 assertNull(tailer.readText());
             }
         }
