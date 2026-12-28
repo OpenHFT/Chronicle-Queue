@@ -195,6 +195,14 @@ public interface ExcerptTailer extends ExcerptCommon<ExcerptTailer>, Marshallabl
      * Enterprise Queue only: if replication enabled, setting this to {@code true} on a source queue ensures that
      * this tailer will not read until at least one of the sinks has acknowledged receipt of the excerpt.
      * This will block forever if no sinks acknowledge receipt.
+     * <p>
+     * WARNING: Unless {@link #acknowledgedIndexReplicatedCheck(AcknowledgedIndexReplicatedCheck)} is used, an excerpt can
+     * only be read while its index is equal to the last acknowledged index. A tailer which falls behind, i.e. more than one
+     * excerpt is acknowledged before it reads the next one, finds no document, even though that excerpt and later ones have
+     * been acknowledged. If this can happen, use a check which also accepts earlier indexes, e.g.
+     * <pre>
+     * tailer.acknowledgedIndexReplicatedCheck((index, lastSequenceAck) -&gt; index &lt;= lastSequenceAck);
+     * </pre>
      *
      * @param readAfterReplicaAcknowledged enable
      */
