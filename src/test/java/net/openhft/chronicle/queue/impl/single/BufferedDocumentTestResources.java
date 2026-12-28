@@ -65,7 +65,6 @@ final class BufferedDocumentTestResources implements AutoCloseable {
                 Thread.currentThread().interrupt();
         }
     }
-
     static boolean shutdownAndAwait(ExecutorService worker, long timeoutNanos, String timeoutMessage) {
         boolean interrupted = Thread.interrupted();
         long deadline = System.nanoTime() + timeoutNanos;

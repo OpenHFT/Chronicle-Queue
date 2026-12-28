@@ -192,6 +192,11 @@ public class SingleTableStore<T extends Metadata> extends AbstractCloseable impl
     }
 
     @Override
+    public boolean readOnly() {
+        return mappedBytes.isBackingFileReadOnly();
+    }
+
+    @Override
     public String dump(WireType wireType) {
         return dump(wireType, false);
     }
@@ -300,9 +305,8 @@ public class SingleTableStore<T extends Metadata> extends AbstractCloseable impl
                 }
                 mappedBytes.readPosition(readPosition + length);
             }
-            if (!createIfAbsent) {
+            if (!createIfAbsent)
                 return null;
-            }
             if (mappedBytes.isBackingFileReadOnly())
                 throw new IllegalStateException("key " + key + " does not exist in readOnly TableStore and cannot be created");
             mappedBytes.writeLimit(mappedBytes.realCapacity());
@@ -319,6 +323,7 @@ public class SingleTableStore<T extends Metadata> extends AbstractCloseable impl
             long endOfChunk = (start + chuckSize - 1) / chuckSize * chuckSize;
             if (end >= endOfChunk + overlapSize)
                 throw new IllegalStateException("Misaligned write");
+            // A successful creation retains the legacy write cursor; lookups are observational.
             restoreScanState = false;
             return longValue;
 
@@ -326,10 +331,13 @@ public class SingleTableStore<T extends Metadata> extends AbstractCloseable impl
             throw new IORuntimeException(e);
 
         } finally {
-            if (restoreScanState)
-                restoreAfterTableScan(previousReadPosition, previousReadLimit,
-                        previousWritePosition, previousWriteLimit);
-            mappedBytes.release(this);
+            try {
+                if (restoreScanState)
+                    restoreAfterTableScan(previousReadPosition, previousReadLimit,
+                            previousWritePosition, previousWriteLimit);
+            } finally {
+                mappedBytes.release(this);
+            }
         }
     }
 
@@ -359,20 +367,23 @@ public class SingleTableStore<T extends Metadata> extends AbstractCloseable impl
                 final int header = mappedBytes.readVolatileInt();
                 if (Wires.isNotComplete(header))
                     break;
-                final long readPosition = mappedBytes.readPosition();
+                final long recordPosition = mappedBytes.readPosition();
                 final int length = Wires.lengthOf(header);
                 final ValueIn valueIn = mappedWire.readEventName(sb);
                 tsIterator.accept(accumulator, sb, valueIn);
-                mappedBytes.readPosition(readPosition + length);
+                mappedBytes.readPosition(recordPosition + length);
             }
 
         } catch (EOFException e) {
             throw new IORuntimeException(e);
 
         } finally {
-            restoreAfterTableScan(previousReadPosition, previousReadLimit,
-                    previousWritePosition, previousWriteLimit);
-            mappedBytes.release(this);
+            try {
+                restoreAfterTableScan(previousReadPosition, previousReadLimit,
+                        previousWritePosition, previousWriteLimit);
+            } finally {
+                mappedBytes.release(this);
+            }
         }
     }
 

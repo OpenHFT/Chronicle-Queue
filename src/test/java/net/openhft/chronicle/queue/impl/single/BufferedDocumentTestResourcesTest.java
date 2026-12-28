@@ -123,7 +123,6 @@ public class BufferedDocumentTestResourcesTest {
             resources.close();
         }
     }
-
     @Test
     public void midWaitInterruptsKeepFixedDeadlineAndRestoreInterrupt() throws Exception {
         BlockingQueue<Long> waitBudgets = new LinkedBlockingQueue<>();
