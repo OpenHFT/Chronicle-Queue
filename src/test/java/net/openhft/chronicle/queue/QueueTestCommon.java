@@ -282,6 +282,15 @@ public class QueueTestCommon {
         exceptionTracker.expectException(message);
     }
 
+    protected int countRecordedWarnings(String message) {
+        return recordedExceptions.entrySet().stream()
+                .filter(e -> e.getKey().level() == LogLevel.WARN
+                        && e.getKey().message() != null
+                        && e.getKey().message().contains(message))
+                .mapToInt(Map.Entry::getValue)
+                .sum();
+    }
+
     protected void ignoreException(Predicate<ExceptionKey> predicate, String description) {
         exceptionTracker.ignoreException(predicate, description);
     }
