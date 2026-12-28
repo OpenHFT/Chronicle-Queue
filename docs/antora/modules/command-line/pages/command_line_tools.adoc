@@ -195,7 +195,7 @@ Below is the command line interface used to configure `ChronicleReaderMain`:
 
 ----
 usage: ChronicleReaderMain [-a <binary-arg>] [-b <binary-search>] [-cbl <content-based-limiter>] [-cblArg <content-based-limiter-argument>] -d <directory> [-e <exclude-regex>] [-f]
-       [-g] [-h] [-i <include-regex>] [-k] [-l] [-m <max-history>] [-n <from-index>] [-named <named>] [-r <as-method-reader>] [-s] [-w <wire-type>] [-x <max-results>] [-z]
+       [-g] [-h] [-i <include-regex>] [-k] [-l] [-m <max-history>] [-n <from-index>] [-named <named>] [-r <as-method-reader>] [--raw-utf8] [-s] [-w <wire-type>] [-x <max-results>] [-z]
  -a <binary-arg>                            Argument to pass to binary search class
  -b <binary-search>                         Use this class as a comparator to binary search
  -cbl <content-based-limiter>               Specify a content-based limiter
@@ -212,6 +212,7 @@ usage: ChronicleReaderMain [-a <binary-arg>] [-b <binary-search>] [-cbl <content
  -n <from-index>                            Start reading from this index (e.g. 0x123ABE)
  -named <named>                             Named tailer ID
  -r <as-method-reader>                      Use when reading from a queue generated using a MethodWriter
+ --raw-utf8                                 Read each data record as raw UTF-8 text
  -s                                         Display index
  -w <wire-type>                             Control output i.e. JSON
  -x <max-results>                           Limit the number of results to output
