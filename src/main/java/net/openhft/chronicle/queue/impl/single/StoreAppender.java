@@ -33,6 +33,7 @@ import java.nio.BufferOverflowException;
 import java.util.concurrent.TimeUnit;
 
 import static net.openhft.chronicle.queue.impl.single.SingleChronicleQueue.WARN_SLOW_APPENDER_MS;
+import static net.openhft.chronicle.queue.impl.single.DirectoryListing.UNSET_CYCLE;
 import static net.openhft.chronicle.wire.Wires.*;
 
 /**
@@ -98,14 +99,14 @@ class StoreAppender extends AbstractCloseable
 
         try {
             int lastExistingCycle = queue.lastCycle();
-            int firstCycle = queue.firstCycle();
+            int firstCycle = queue.firstPublishedCycle();
             long start = System.nanoTime();
             int scannedCycle = Integer.MIN_VALUE;
             final WriteLock writeLock = this.queue.writeLock();
             writeLock.lock();
             try {
                 // Process cycles and handle EOF markers
-                if (firstCycle != Integer.MAX_VALUE) {
+                if (firstCycle != UNSET_CYCLE) {
                     // Backing down until EOF-ed cycle is encountered
                     for (int eofCycle = lastExistingCycle; eofCycle >= firstCycle; eofCycle--) {
                         setCycle2(eofCycle, WireStoreSupplier.CreateStrategy.READ_ONLY);
@@ -533,11 +534,15 @@ class StoreAppender extends AbstractCloseable
         // we allow the sink process to write metaData
         checkAppendLock(metaData);
         count++;
+        boolean prepared = false;
         try {
-            return prepareAndReturnWriteContext(metaData);
-        } catch (RuntimeException e) {
-            count--;
-            throw e;
+            StoreAppenderContext writeContext = prepareAndReturnWriteContext(metaData);
+            prepared = true;
+            return writeContext;
+        } finally {
+            // Without a returned context, close() cannot balance the nesting count.
+            if (!prepared)
+                count--;
         }
     }
 
@@ -560,15 +565,10 @@ class StoreAppender extends AbstractCloseable
         if (shouldPrepareDoubleBuffer) {
             prepareDoubleBuffer();
         } else {
+            boolean prepared = false;
             writeLock.lock();
-
             try {
-                int cycle = queue.cycle();
-                if (wire == null)
-                    setWireIfNull(cycle);
-
-                if (this.cycle != cycle)
-                    rollCycleTo(cycle);
+                moveToCycleForAppend();
 
                 long safeLength = queue.overlapSize();
                 resetPosition();
@@ -579,9 +579,10 @@ class StoreAppender extends AbstractCloseable
 
                 // Move readPosition to the start of the context. i.e. readRemaining() == 0
                 wire.bytes().readPosition(wire.bytes().writePosition());
-            } catch (RuntimeException e) {
-                writeLock.unlock();
-                throw e;
+                prepared = true;
+            } finally {
+                if (!prepared)
+                    writeLock.unlock();
             }
         }
 
@@ -675,9 +676,60 @@ class StoreAppender extends AbstractCloseable
      * @param cycle the cycle for which the wire should be set
      */
     private void setWireIfNull(final int cycle) {
+        setWireIfNull(cycle, WireStoreSupplier.CreateStrategy.CREATE);
+    }
+
+    private void setWireIfNull(final int cycle, WireStoreSupplier.CreateStrategy createStrategy) {
         normaliseEOFs0(cycle);
 
-        setCycle2(cycle, WireStoreSupplier.CreateStrategy.CREATE);
+        setCycle2(cycle, createStrategy);
+        if (store == null)
+            throw missingPublishedCycle(cycle);
+    }
+
+    /**
+     * Moves an ordinary append to the latest cycle known by either time, this appender, or another
+     * writer. Time-provider rollback must not move an appender back into a historical roll.
+     */
+    private void moveToCycleForAppend() {
+        final int publishedCycle = queue.lastPublishedCycle();
+        final boolean hasPublishedCycle = publishedCycle != UNSET_CYCLE;
+        // Another writer may have rolled to a later cycle while this appender was idle.
+        final int targetCycle = hasPublishedCycle ? Math.max(queue.cycle(), publishedCycle) : queue.cycle();
+        final boolean publishedCycleMustExist = hasPublishedCycle && targetCycle == publishedCycle;
+        if (wire == null) {
+            // We can repair an incomplete header, but recreating a missing roll would hide data loss.
+            setWireIfNull(targetCycle, publishedCycleMustExist
+                    ? WireStoreSupplier.CreateStrategy.REINITIALIZE_EXISTING
+                    : WireStoreSupplier.CreateStrategy.CREATE);
+            return;
+        }
+
+        // Staying in the same cycle needs no filesystem lookup.
+        if (cycle < targetCycle) {
+            if (publishedCycleMustExist)
+                requirePublishedCycle(publishedCycle);
+            rollCycleTo(targetCycle, false, publishedCycleMustExist);
+        }
+    }
+
+    private void requirePublishedCycle(int publishedCycle) {
+        // Check that the destination can be opened before sealing the current roll.
+        final SingleChronicleQueueStore ignored = queue.pool.acquire(
+                publishedCycle, WireStoreSupplier.CreateStrategy.REINITIALIZE_EXISTING, null);
+        try {
+            if (ignored == null)
+                throw missingPublishedCycle(publishedCycle);
+        } finally {
+            // Closing through the pool also notifies the file listener that we released the store.
+            if (ignored != null)
+                queue.pool.closeStore(ignored);
+        }
+    }
+
+    private IllegalStateException missingPublishedCycle(int publishedCycle) {
+        return new IllegalStateException("Highest/current roll " + publishedCycle
+                + " disappeared while Queue metadata remains");
     }
 
     /**
@@ -782,12 +834,7 @@ class StoreAppender extends AbstractCloseable
         checkAppendLock();
         writeLock.lock();
         try {
-            int cycle = queue.cycle();
-            if (wire == null)
-                setWireIfNull(cycle);
-
-            if (this.cycle != cycle)
-                rollCycleTo(cycle);
+            moveToCycleForAppend();
 
             this.positionOfHeader = writeHeader(wire, (int) queue.overlapSize()); // writeHeader sets wire.byte().writePosition
 
@@ -853,7 +900,7 @@ class StoreAppender extends AbstractCloseable
         if (wire == null)
             setWireIfNull(cycle);
 
-        /// if the header number has changed then we will have roll
+        // If the header number has changed, the appender has rolled.
         if (this.cycle != cycle)
             rollCycleTo(cycle, this.cycle > cycle);
 
@@ -991,6 +1038,10 @@ class StoreAppender extends AbstractCloseable
      * @param suppressEOF flag to suppress writing EOF markers
      */
     private void rollCycleTo(final int cycle, boolean suppressEOF) {
+        rollCycleTo(cycle, suppressEOF, false);
+    }
+
+    private void rollCycleTo(final int cycle, boolean suppressEOF, boolean existingOnly) {
 
         // only a valid check if the wire was set.
         if (this.cycle == cycle)
@@ -1001,14 +1052,24 @@ class StoreAppender extends AbstractCloseable
             store.writeEOF(wire, timeoutMS());
         }
 
-        int lastExistingCycle = queue.lastCycle();
+        // A directory scan here could pick up a roll that another writer has yet to publish.
+        int lastPublishedCycle = queue.lastPublishedCycle();
 
         // If we're behind the target cycle, roll forward to the last existing cycle first
-        if (lastExistingCycle < cycle && lastExistingCycle != this.cycle && lastExistingCycle >= 0) {
-            setCycle2(lastExistingCycle, WireStoreSupplier.CreateStrategy.READ_ONLY);
+        if (lastPublishedCycle != UNSET_CYCLE
+                && lastPublishedCycle < cycle
+                && lastPublishedCycle != this.cycle) {
+            setCycle2(lastPublishedCycle, WireStoreSupplier.CreateStrategy.READ_ONLY);
+            if (store == null)
+                throw missingPublishedCycle(lastPublishedCycle);
             rollCycleTo(cycle);
         } else {
-            setCycle2(cycle, WireStoreSupplier.CreateStrategy.CREATE);
+            // The published roll could have disappeared since we checked it.
+            setCycle2(cycle, existingOnly
+                    ? WireStoreSupplier.CreateStrategy.READ_ONLY
+                    : WireStoreSupplier.CreateStrategy.CREATE);
+            if (existingOnly && store == null)
+                throw missingPublishedCycle(cycle);
         }
     }
 

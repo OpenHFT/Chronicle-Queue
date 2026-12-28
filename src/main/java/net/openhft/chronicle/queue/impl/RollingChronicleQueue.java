@@ -45,14 +45,17 @@ public interface RollingChronicleQueue extends ChronicleQueue {
     /**
      * Finds and returns the first cycle number in the queue.
      *
-     * @return the first cycle number, or {@code Integer.MAX_VALUE} if no cycles are found.
+     * @return the first cycle number, or {@code Integer.MAX_VALUE} if no cycles are found; compare with
+     *         {@link #lastCycle()} when {@code Integer.MAX_VALUE} must be distinguished from an empty Queue
      */
     int firstCycle();
 
     /**
-     * Finds and returns the last cycle number available in the queue.
+     * Finds and returns the highest cycle published by the queue.
      *
-     * @return the last cycle number, or {@code Integer.MIN_VALUE} if no cycles are found.
+     * @return the highest published cycle, or {@code Integer.MIN_VALUE} if no cycles have been published
+     * @throws IllegalStateException if a writable directory refresh finds that the published maximum is missing
+     *                               while Queue metadata remains
      */
     int lastCycle();
 
