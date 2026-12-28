@@ -213,7 +213,7 @@ This can be achieved after committing a write (e.g. closing `DocumentContext`) b
 
 [source,java]
 ----
-while (appender.lastIndexAppended() < appender.queue().lastAcknowledgedIndexReplicated())
+while (appender.queue().lastAcknowledgedIndexReplicated() < appender.lastIndexAppended())
     ;
 ----
 
