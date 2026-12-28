@@ -2070,6 +2070,11 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
         // A cached tree structure to store cycle-related data.
         private final AtomicReference<CachedCycleTree> cachedTree = new AtomicReference<>();
 
+        private final AtomicReference<RollCycleEncodeSequence.TailPosition> queueTail =
+                Jvm.getBoolean(RollCycleEncodeSequence.VERIFY_WRITE_POSITION) &&
+                        RollCycleEncodeSequence.READER_LOOKUP.equals(Jvm.getProperty(RollCycleEncodeSequence.SPARSE_TAIL_LOOKUP))
+                        ? new AtomicReference<>() : null;
+
         // A cache for managing MappedFile and MappedBytes, used to map files into memory.
         private final ReferenceCountedCache<File, MappedFile, MappedBytes, IOException> mappedFileCache;
 
@@ -2202,6 +2207,8 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                     printMappingDiagnostics(mappedBytes, e);
                     throw e;
                 }
+                if (queueTail != null && wireStore.indexing.sequence.readerTailLookup)
+                    wireStore.indexing.sequence.shareTailPosition(mappedBytes.mappedFile(), queueTail);
                 failed = false;
                 return wireStore;
 
