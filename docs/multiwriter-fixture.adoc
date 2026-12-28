@@ -1,0 +1,17 @@
+= Multiwriter fixture ownership
+:sectnums:
+
+`testAppendedSkipToEndMultiThreaded` retains its eight writers and 50,000-record
+readback assertion. The exported test also runs under Queue Enterprise's shorter
+test deadline. An interrupted wait must stop and join the writers before closing
+their shared queue; a background exception must reach the test rather than leave
+an unbounded completion wait.
+
+The fixture reports the first writer failure, bounds completion and shutdown,
+closes its tailer explicitly and uses the usual small test mapping size.
+Cleanup preserves caller interruption. If a worker survives shutdown, cleanup
+fails and retains its storage rather than freeing memory that it can still use.
+
+`TestWorkerScopeTest` checks worker failure, an early body failure, interrupted
+cleanup with a delayed exit, and refusal to free storage beneath a surviving worker.
+The inherited integration test remains the payload and record-count control.
