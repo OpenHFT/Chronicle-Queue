@@ -1973,8 +1973,8 @@ class StoreAppender extends AbstractCloseable
         BytesStore store = bytes.bytesStore();
         if (store instanceof MappedBytesStore) {
             MappedBytesStore mbs = (MappedBytesStore) store;
-            mbs.syncUpTo(bytes.writePosition());
-            queue.lastIndexMSynced(lastIndex);
+            MappedFile mappedFile = bytes instanceof MappedBytes ? ((MappedBytes) bytes).mappedFile() : null;
+            queue.syncMappedBytesStore(mbs, mappedFile, bytes.writePosition(), lastIndex);
         }
     }
 

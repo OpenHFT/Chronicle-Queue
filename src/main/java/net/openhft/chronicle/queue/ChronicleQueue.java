@@ -412,6 +412,49 @@ public interface ChronicleQueue extends Closeable {
     }
 
     /**
+     * Returns the highest queue index for which a sync has been requested on this queue instance.
+     * This watermark advances before the underlying sync call completes and is tracked separately
+     * from {@link #lastConfirmedSyncIndex()}. Returns {@code -1} if no sync has been requested.
+     *
+     * @return the highest index for which sync was requested, or {@code -1}
+     */
+    default long lastRequestedSyncIndex() {
+        return -1;
+    }
+
+    /**
+     * Returns the byte position in the cycle store corresponding to {@link #lastRequestedSyncIndex()}.
+     * Returns {@code -1} if no sync has been requested.
+     *
+     * @return the last requested sync byte position, or {@code -1}
+     */
+    default long lastRequestedSyncPosition() {
+        return -1;
+    }
+
+    /**
+     * Returns the highest queue index for which a synchronous durable sync ({@code SyncMode.SYNC})
+     * has completed cleanly. This watermark never advances for {@code SyncMode.NONE},
+     * {@code SyncMode.ASYNC}, in-flight syncs, or failed sync calls. Returns {@code -1} if no
+     * synchronous sync has completed.
+     *
+     * @return the highest durably synced index, or {@code -1}
+     */
+    default long lastConfirmedSyncIndex() {
+        return -1;
+    }
+
+    /**
+     * Returns the byte position in the cycle store corresponding to {@link #lastConfirmedSyncIndex()}.
+     * Returns {@code -1} if no synchronous sync has completed.
+     *
+     * @return the last confirmed durable sync byte position, or {@code -1}
+     */
+    default long lastConfirmedSyncPosition() {
+        return -1;
+    }
+
+    /**
      * Sets the last index that has been sent to a remote host.
      *
      * @param lastIndex last index that has been sent to the remote host.
