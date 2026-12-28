@@ -38,19 +38,9 @@ final class BufferedDocumentTestResources implements AutoCloseable {
         if (closed)
             return;
         boolean interrupted = Thread.interrupted();
-        long deadline = System.nanoTime() + timeoutNanos;
         try {
-            worker.shutdownNow();
-            while (!worker.isTerminated()) {
-                long remaining = deadline - System.nanoTime();
-                if (remaining <= 0)
-                    throw new AssertionError("Buffered worker remains alive; storage retained");
-                try {
-                    worker.awaitTermination(remaining, TimeUnit.NANOSECONDS);
-                } catch (InterruptedException e) {
-                    interrupted = true;
-                }
-            }
+            interrupted |= shutdownAndAwait(worker, timeoutNanos,
+                    "Buffered worker remains alive; storage retained");
             // Worker termination also publishes resources created after a timed-out Future.get.
             Throwable failure = null;
             synchronized (this) {
@@ -74,5 +64,25 @@ final class BufferedDocumentTestResources implements AutoCloseable {
             if (interrupted)
                 Thread.currentThread().interrupt();
         }
+    }
+
+    static boolean shutdownAndAwait(ExecutorService worker, long timeoutNanos, String timeoutMessage) {
+        boolean interrupted = Thread.interrupted();
+        long deadline = System.nanoTime() + timeoutNanos;
+        worker.shutdownNow();
+        while (!worker.isTerminated()) {
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0) {
+                if (interrupted)
+                    Thread.currentThread().interrupt();
+                throw new AssertionError(timeoutMessage);
+            }
+            try {
+                worker.awaitTermination(remaining, TimeUnit.NANOSECONDS);
+            } catch (InterruptedException e) {
+                interrupted = true;
+            }
+        }
+        return interrupted;
     }
 }

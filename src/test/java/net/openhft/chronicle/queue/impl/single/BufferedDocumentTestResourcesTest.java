@@ -5,10 +5,14 @@ package net.openhft.chronicle.queue.impl.single;
 
 import org.junit.Test;
 
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -117,6 +121,62 @@ public class BufferedDocumentTestResourcesTest {
             worker.shutdownNow();
             assertTrue(worker.awaitTermination(5, TimeUnit.SECONDS));
             resources.close();
+        }
+    }
+
+    @Test
+    public void midWaitInterruptsKeepFixedDeadlineAndRestoreInterrupt() throws Exception {
+        BlockingQueue<Long> waitBudgets = new LinkedBlockingQueue<>();
+        ExecutorService worker = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>()) {
+            @Override
+            public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
+                waitBudgets.add(unit.toNanos(timeout));
+                return super.awaitTermination(timeout, unit);
+            }
+        };
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch sawShutdown = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Future<?> task = worker.submit(() -> {
+            started.countDown();
+            try {
+                release.await();
+            } catch (InterruptedException expected) {
+                sawShutdown.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        });
+        FutureTask<Boolean> shutdown = new FutureTask<>(() ->
+                BufferedDocumentTestResources.shutdownAndAwait(worker, TimeUnit.SECONDS.toNanos(5), "worker did not stop"));
+        Thread cleaner = new Thread(shutdown, "resources-cleaner");
+        try {
+            assertTrue(started.await(5, TimeUnit.SECONDS));
+            cleaner.start();
+            assertTrue(sawShutdown.await(5, TimeUnit.SECONDS));
+            Long remaining = waitBudgets.poll(5, TimeUnit.SECONDS);
+            assertNotNull("Expected awaitTermination call", remaining);
+            for (int i = 0; i < 2; i++) {
+                cleaner.interrupt();
+                Long nextRemaining = waitBudgets.poll(5, TimeUnit.SECONDS);
+                assertNotNull("Interrupted shutdown must continue awaiting", nextRemaining);
+                assertTrue("Interruptions must not restart timeout", nextRemaining < remaining);
+                assertFalse("Shutdown returned while worker remained alive", shutdown.isDone());
+                remaining = nextRemaining;
+            }
+            release.countDown();
+            assertTrue("Helper must report interrupted state", shutdown.get(5, TimeUnit.SECONDS));
+            task.get(5, TimeUnit.SECONDS);
+        } finally {
+            release.countDown();
+            worker.shutdownNow();
+            cleaner.interrupt();
+            cleaner.join(5_000);
+            assertFalse("Cleaner thread did not stop", cleaner.isAlive());
+            assertTrue(worker.awaitTermination(5, TimeUnit.SECONDS));
         }
     }
 }
