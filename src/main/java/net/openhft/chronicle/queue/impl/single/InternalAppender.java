@@ -52,4 +52,9 @@ public interface InternalAppender extends ExcerptAppender {
     default void writeBytesStrict(long index, BytesStore<?, ?> bytes) {
         throw new UnsupportedOperationException("Strict indexed writes are not supported");
     }
+
+    /** Open a new, independently verified sink-to-source replay. */
+    default RecentRollBackfill recentRollBackfill() {
+        throw new UnsupportedOperationException("Recent roll backfill is unavailable on this appender");
+    }
 }
