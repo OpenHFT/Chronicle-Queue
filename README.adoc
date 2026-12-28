@@ -1583,26 +1583,10 @@ You can buy a redundant pair of 6TB of enterprise disks very much more cheaply t
 '''
 ==== Monitoring that you have sufficient disk space
 
-Chronicle Queue runs a background thread to watch for low disk space (see `net.openhft.chronicle.threads.DiskSpaceMonitor` class) as the JVM can crash when allocating a new memory mapped file if disk space becomes low enough.
-The disk space monitor checks (for each FileStore you are using Chronicle Queues on):
-that there is less than 200MB free.
-If so you will see:
-[source,java]
-----
-Jvm.warn().on(getClass(), "your disk " + fileStore + " is almost full, " +
-        "warning: chronicle-queue may crash if it runs out of space.");
-----
-
-otherwise it will check for the threshold percentage and log out this message:
-[source,java]
-----
-Jvm.warn().on(getClass(), "your disk " + fileStore
-        + " is " + diskSpaceFull + "% full, " +
-        "warning: chronicle-queue may crash if it runs out of space.");
-----
-
-The threshold percentage is controlled by the chronicle.disk.monitor.threshold.percent system property.
-The default value is 0.
+Chronicle Queue uses `DiskSpaceMonitor` to report low free space on the file stores used by its queues.
+Below 200 MiB of unallocated space the monitor reports a panic. Otherwise it warns when unallocated space falls below the configured percentage of the store's total capacity.
+The system property `chronicle.disk.monitor.threshold.percent` sets that percentage and defaults to 5.
+These notifications run in the background. Writers can continue to grow a cycle file after a warning, so provision free space for growth and monitor the destination volume.
 
 '''
 ==== File handles and flushing data to the disk

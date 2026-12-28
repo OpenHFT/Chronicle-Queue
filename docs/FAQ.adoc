@@ -400,19 +400,24 @@ but aligning to 4 bytes also ensures 64-byte alignment and allows your Chronicle
 For Chronicle Queue, the 4-byte alignment is now enforced, so there is now, no way to turn this feature on or off.
 This behaviour was changed on 21 April 2020 as part of https://github.com/OpenHFT/Chronicle-Queue/issues/656
 
-=== Ensure long Running tasks are not performed with a writingDocument()
+=== How long can I hold a write document open?
 
-The `writingDocument()` should be performed as quickly as possible because a write lock is held until the `DocumentContext` is closed by the try-with-resources.
-This blocks other appenders and tailers.
-More dangerously, if something keeps the thread busy long enough(more than recovery timeout, which is 20 seconds by default) between call to `appender.writingDocument()` and code that actually writes something into bytes, it can cause recovery to kick in from other appenders (potentially in other process), which will rewrite message header, and if your thread subsequently continues writing its own message it the will corrupt queue file.
+Prepare the payload before calling `appender.writingDocument()` and close the document promptly.
+A writer that holds the queue's write lock delays other writers. A tailer can still read earlier committed records.
 
-[source,java]
-----
-try (DocumentContext dc = appender.writingDocument()) {
-  // this should be performed as quickly as possible because a write lock is held until the
-  // DocumentContext is closed by the try-with-resources,  this blocks other appenders and tailers.
-}
-----
+The open-source builder defaults `timeoutMS` to 10,000 ms.
+The ordinary table-store write lock waits for 1.5 times that setting (15 seconds by default) before applying its timeout policy.
+With the default `queue.force.unlock.mode=LOCKING_PROCESS_DEAD`, a waiting writer reports a timeout if the process holding the lock is still alive.
+Elapsed time alone does not make it safe to displace a writer.
+
+=== What should I retain after a crash?
+
+Keep the Queue logs, `metadata.cq4t`, the affected `.cq4` files and any `.discard` files together.
+Stop writers before copying the directory for offline inspection.
+When opening a cycle, Queue waits between 1.0 and 1.2 times the configured timeout for the first file header.
+On a writable open, a timeout there can cause Queue to rename the segment to `<cycle-file>-<timestamp>.discard` and create a replacement.
+A successful reopen only establishes that Queue can open the resulting files.
+Compare the readable records against an independent checkpoint or source to determine what was recovered after power loss.
 
 === What is the recommended pattern to implement an event listener?
 
