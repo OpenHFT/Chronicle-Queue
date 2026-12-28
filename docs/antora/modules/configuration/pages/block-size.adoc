@@ -23,8 +23,18 @@ Use `builder.blockSize()` to read the effective value.
 
 == General Advice on Block Size
 The block size should preferably be adapted to the size of the queue messages.
-A good rule of thumb is to use a block size that is at least *four times* the message size.
-If trying to write a message to the queue that exceeds the block size, an `IllegalStateException` is thrown and the write is aborted.
+For a structured document that must fit at any header position, size the mapped overlap for the encoded document, including its framing.
+A good rule of thumb is to use a block size at least *four times* that size.
+
+The working assumption for oversized documents is that an application is most likely to write one at the start of a roll.
+Queue writes its metadata and initial indexes first, so the first application document normally begins near the start of a mapping block and can use most of that block plus its overlap.
+A later document has less room if its header is near the end of a block.
+For example, with a 64 MiB block and a 16 MiB overlap, a 20 MiB encoded document can fit early in the block and exceed the available space near its end.
+Applications that need to write a document of that size at any point in the roll should size the overlap for it.
+
+At a block size of 4 GiB or larger, Queue caps the overlap at 1 GiB.
+This covers the largest document body the format supports: the four-byte Wire header uses 30 bits for length, so the maximum encoded body is 1,073,741,823 bytes (1 GiB minus one byte).
+The header is additional. Increasing the block size beyond 4 GiB leaves this document limit unchanged, even for the first document of a roll.
 
 It is also recommended using the same block size for each queue instance when replicating queues.
 The block size is not written to the queue's metadata, so should ideally be set to the same value when creating the queue instances.

@@ -686,12 +686,12 @@ class StoreAppender extends AbstractCloseable
                     if (listenerState.beforeDocument(false, lastOrdinaryContextCount))
                         resetPosition();
                     assert !QueueSystemProperties.CHECK_INDEX || checkWritePositionHeaderNumber();
-                    openContext(metaData, safeLength, false);
+                    openContext(metaData, safeLength, false, true);
                 } else {
                     moveToCycleForAppend();
                     resetPosition();
                     assert !QueueSystemProperties.CHECK_INDEX || checkWritePositionHeaderNumber();
-                    openContext(metaData, safeLength, true);
+                    openContext(metaData, safeLength, true, true);
                     if (!metaData) {
                         acceptContextListenerWriteAttempt(false, listenerState);
                         lastOrdinaryContextCount = cycle;
@@ -1025,17 +1025,26 @@ class StoreAppender extends AbstractCloseable
      *
      * @param safeLength the safe length of data that can be written
      * @param metaData   whether the document is excluded from the sequence index
+     * @param structured whether this document may use the remaining mapped chunk and overlap
      * @return the position of the written header
      */
-    private long writeHeader(final long safeLength, final boolean metaData) {
+    private long writeHeader(final long safeLength, final boolean metaData, final boolean structured) {
         positionForNextHeader();
         if (!metaData && nextHeaderAt(wire.bytes().writePosition()) != END_OF_DATA) {
             long nextSequence = wire.headerNumber() - queue.rollCycle().toIndex(cycle, 0) + 1;
             store.indexing.checkSequenceCapacity(nextSequence);
         }
+        final Bytes<?> bytes = wire.bytes();
+        final long outerLimit = bytes.writeLimit();
         boolean failed = true;
         try {
             long headerPosition = wire.enterHeader(safeLength);
+            if (structured && bytes instanceof MappedBytes) {
+                MappedFile mapping = ((MappedBytes) bytes).mappedFile();
+                long chunkSize = mapping.chunkSize();
+                long bodyRoom = chunkSize - headerPosition % chunkSize + mapping.overlapSize() - SPB_HEADER_SIZE;
+                bytes.writeLimit(Math.min(outerLimit, bytes.writePosition() + Math.min(bodyRoom, LENGTH_MASK)));
+            }
             failed = false;
             return headerPosition;
         } finally {
@@ -1121,15 +1130,15 @@ class StoreAppender extends AbstractCloseable
      * Opens an ordinary header. END_OF_DATA advances to cycle + 1 exactly once. A second EOF
      * indicates inconsistent state and is propagated. Exact-index writes do not use this path.
      */
-    private long writeHeaderForOrdinaryAppend(final long safeLength, final boolean metaData) {
+    private long writeHeaderForOrdinaryAppend(final long safeLength, final boolean metaData, final boolean structured) {
         try {
-            return writeHeader(safeLength, metaData);
+            return writeHeader(safeLength, metaData, structured);
         } catch (WriteAfterEOFException ignored) {
             // Older Wire versions can leave the header open on EOF. Clear that state before rollover can fail.
             ((InternalWire) wire).forceNotInsideHeader();
             advanceOrdinaryAppendCycle();
             try {
-                return writeHeader(safeLength, metaData);
+                return writeHeader(safeLength, metaData, structured);
             } catch (WriteAfterEOFException secondEOF) {
                 // Leave the appender reusable, but let the caller handle a second sealed cycle.
                 ((InternalWire) wire).forceNotInsideHeader();
@@ -1146,12 +1155,13 @@ class StoreAppender extends AbstractCloseable
      * @param safeLength       the maximum length of data that can be safely written
      * @param rollAtEndOfData  whether this ordinary append may advance once past a sealed roll;
      *                         exact-index writes pass {@code false} and remain strict
+     * @param structured       whether this document may use the remaining mapped chunk and overlap
      */
-    private void openContext(final boolean metaData, final long safeLength, final boolean rollAtEndOfData) {
+    private void openContext(final boolean metaData, final long safeLength, final boolean rollAtEndOfData, final boolean structured) {
         assert wire != null;
         this.positionOfHeader = rollAtEndOfData
-                ? writeHeaderForOrdinaryAppend(safeLength, metaData)
-                : writeHeader(safeLength, metaData);
+                ? writeHeaderForOrdinaryAppend(safeLength, metaData, structured)
+                : writeHeader(safeLength, metaData, structured);
         context.isClosed = false;
         context.rollbackOnClose = false;
         context.buffered = false;
@@ -1170,7 +1180,7 @@ class StoreAppender extends AbstractCloseable
      */
     void openContextForContextListener(boolean metaData) {
         resetPosition();
-        openContext(metaData, queue.overlapSize(), false);
+        openContext(metaData, queue.overlapSize(), false, true);
     }
 
     /**
@@ -1244,6 +1254,10 @@ class StoreAppender extends AbstractCloseable
      */
     @Override
     public void writeBytes(@NotNull final BytesStore<?, ?> bytes) {
+        appendBytes(bytes, false);
+    }
+
+    private void appendBytes(@NotNull final BytesStore<?, ?> bytes, boolean structured) {
         throwExceptionIfClosed();
         queue.throwIfContextListenerCallbackActive();
         checkAppendLock();
@@ -1259,19 +1273,21 @@ class StoreAppender extends AbstractCloseable
                 if (listenerState.beforeRawDocument(lastOrdinaryContextCount))
                     resetPosition();
                 previousLimit = wire.bytes().writeLimit();
-                this.positionOfHeader = writeHeader(queue.overlapSize(), false);
+                this.positionOfHeader = writeHeader(queue.overlapSize(), false, structured);
             } else {
                 moveToCycleForAppend();
                 previousLimit = wire.bytes().writeLimit();
-                this.positionOfHeader = writeHeaderForOrdinaryAppend(queue.overlapSize(), false);
+                this.positionOfHeader = writeHeaderForOrdinaryAppend(queue.overlapSize(), false, structured);
                 acceptContextListenerWriteAttempt(false, listenerState);
                 lastOrdinaryContextCount = cycle;
             }
             prepared = true;
 
             assert isInsideHeader(wire);
-            beforeAppend(wire, wire.headerNumber() + 1);
             Bytes<?> wireBytes = wire.bytes();
+            if (bytes.readRemaining() > wireBytes.writeRemaining())
+                throw new BufferOverflowException();
+            beforeAppend(wire, wire.headerNumber() + 1);
             wireBytes.write(bytes);
             wire.updateHeader(positionOfHeader, false, 0);
             failed = false;
@@ -1440,7 +1456,7 @@ class StoreAppender extends AbstractCloseable
 
         prepareExactIndexRecovery(index);
 
-        writeBytesInternal(bytes, false);
+        writeBytesInternal(bytes, false, false);
         //assert !QueueSystemProperties.CHECK_INDEX || checkWritePositionHeaderNumber();
 
         headerNumber = wire.headerNumber();
@@ -1723,16 +1739,20 @@ class StoreAppender extends AbstractCloseable
                     + ", cycle=" + cycle);
     }
 
-    private void writeBytesInternal(@NotNull final BytesStore<?, ?> bytes, boolean metadata) {
+    private void writeBytesInternal(@NotNull final BytesStore<?, ?> bytes, boolean metadata, boolean structured) {
         assert writeLock.locked();
         try {
             int safeLength = (int) queue.overlapSize();
             assert count == 0 : "count=" + count;
-            openContext(metadata, safeLength, false);
+            openContext(metadata, safeLength, false, structured);
 
             try {
                 final Bytes<?> bytes0 = context.wire().bytes();
                 bytes0.readPosition(bytes0.writePosition());
+                if (bytes.readRemaining() > bytes0.writeRemaining()) {
+                    context.rollbackOnClose();
+                    throw new BufferOverflowException();
+                }
                 bytes0.write(bytes);
             } finally {
                 context.close(false);
@@ -2135,9 +2155,11 @@ class StoreAppender extends AbstractCloseable
                     updateHeaderAndIndex();
                 } else if (wire != null) {
                     if (buffered) {
-                        writeBytes(wire.bytes());
+                        appendBytes(wire.bytes(), true);
+                        unlock = false;
+                        wire.clear();
                     } else {
-                        writeBytesInternal(wire.bytes(), metaData);
+                        writeBytesInternal(wire.bytes(), metaData, true);
                         wire = StoreAppender.this.wire;
                     }
                 }
@@ -2285,7 +2307,8 @@ class StoreAppender extends AbstractCloseable
                 // zero out all contents...
                 final Bytes<?> bytes = wire.bytes();
                 try {
-                    for (long i = positionOfHeader; i <= bytes.writePosition(); i++)
+                    long clearEnd = bytes.writePosition() + Math.min(1, bytes.writeRemaining());
+                    for (long i = positionOfHeader; i < clearEnd; i++)
                         bytes.writeByte(i, (byte) 0);
                     long lastPosition = StoreAppender.this.lastPosition;
                     position0(lastPosition, lastPosition, bytes);
