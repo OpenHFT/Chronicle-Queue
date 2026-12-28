@@ -657,8 +657,14 @@ class StoreTailer extends AbstractCloseable
         if (index == Long.MIN_VALUE)
             return false; // allow the message to be read
 
+        final int cycle = queue.rollCycle().toCycle(index);
+        final int cycleAck = queue.rollCycle().toCycle(lastSequenceAck);
+        if (cycle < cycleAck)
+            // the ack only increases, so everything in an earlier cycle, including its EOF, can be read
+            return false;
+
         // check both are in the same roll cycle
-        if (queue.rollCycle().toCycle(index) != queue.rollCycle().toCycle(lastSequenceAck))
+        if (cycle != cycleAck)
             // don't allow the message to be read, until the ack has caught up with the current cycle
             // as trying to calculate the number of message between the last cycle and the current cycle
             // to too closely in terms of performance to calculate.
