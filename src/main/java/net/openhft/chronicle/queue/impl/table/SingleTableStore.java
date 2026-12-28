@@ -452,8 +452,8 @@ public class SingleTableStore<T extends Metadata> extends AbstractCloseable impl
                 long end = mappedBytes.writePosition();
                 long chuckSize = mappedFile.chunkSize();
                 long overlapSize = mappedFile.overlapSize();
-                long endOfChunk = (start + chuckSize - 1) / chuckSize * chuckSize;
-                if (end >= endOfChunk + overlapSize)
+                long endOfChunk = start == 0 ? 0 : Math.multiplyExact(((start - 1) / chuckSize) + 1, chuckSize);
+                if (end - endOfChunk >= overlapSize)
                     throw new IllegalStateException("Misaligned write");
                 // A successful creation retains the legacy write cursor; lookups are observational.
                 restoreScanState = false;

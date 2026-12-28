@@ -1592,10 +1592,10 @@ class StoreAppender extends AbstractCloseable
             return;
 
         long headerNumber = wire.headerNumber();
-
-        if (index > headerNumber + 1)
-            throw new IllegalIndexException(index, headerNumber);
-        if (index <= headerNumber) {
+        boolean isNextIndex = headerNumber < Long.MAX_VALUE && index == headerNumber + 1;
+        if (!isNextIndex) {
+            if (index > headerNumber)
+                throw new IllegalIndexException(index, headerNumber);
             comparePublishedEntry(store, wire, cycle, sequenceNumber, bytes, strict);
             return;
         }
