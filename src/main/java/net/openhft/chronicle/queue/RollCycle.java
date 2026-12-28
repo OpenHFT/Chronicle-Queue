@@ -85,10 +85,11 @@ public interface RollCycle {
     /**
      * Returns the index for the provided {@code cycle} and {@code sequenceNumber}.
      * <p>
-     * An index is made up of {@code cycle} shifted left + {@code sequenceNumber}. {@code sequenceNumber} starts at 0 for each new {@code cycle}.
-     * DAILY cycle has cycleShift=32 and sequenceMask=0xFFFFFFFF so the top 32 bits are for cycle and bottom
-     * 32 bits are for sequence. This means you can only store 2^32 entries per day.
-     * HUGE_DAILY has shift=48 and mask=0xFFFFFFFFFFFF thus allowing 2^48 entries per day.
+     * The built-in roll cycles shift the cycle left and pack the low bits of the sequence.
+     * FAST_DAILY uses 32 sequence bits, HUGE_DAILY uses 40 and HUGE_DAILY_XSPARSE uses 48.
+     * To address a record, use a representable cycle and a zero-based sequence
+     * below {@link #maxMessagesPerCycle()}. The resulting index alone does not
+     * establish that a record exists.
      *
      * @param cycle          to be composed into an index
      * @param sequenceNumber to be composed into an index

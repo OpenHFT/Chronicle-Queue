@@ -57,6 +57,9 @@ try (final DocumentContext dc = appender.writingDocument()) {
 ----
 
 The length of the data is written to the header when the try-with-resources block reaches _close_.You can also use the `DocumentContext` to find out the index that the data has just been assigned (see below).The index can later be used to move-to/look up this excerpt.
+With double buffering, `DocumentContext.index()` throws `IndexNotAvailableException` while the context is buffered.
+After successful close, use `appender.lastIndexAppended()` on the same appender to obtain the published index.
+The example below uses a context whose index is available immediately.
 
 [source,java]
 ----

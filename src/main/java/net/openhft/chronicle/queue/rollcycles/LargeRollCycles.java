@@ -20,11 +20,11 @@ public enum LargeRollCycles implements RollCycle {
      */
     LARGE_DAILY(/*-----*/"yyyyMMdd'L'", 24 * 60 * 60 * 1000, MAX_INDEX_COUNT, 128),
     /**
-     * 0x3ffffffffff entries per day, indexing every 256th entry
+     * 0x3fffffffff entries per day, indexing every 256th entry
      */
     XLARGE_DAILY(/*----*/"yyyyMMdd'X'", 24 * 60 * 60 * 1000, MAX_INDEX_COUNT, 256),
     /**
-     * 0xffffffffffff entries per day with sparse indexing (every 1024th entry)
+     * 0xffffffffff entries per day with sparse indexing (every 1024th entry)
      */
     HUGE_DAILY(/*------*/"yyyyMMdd'H'", 24 * 60 * 60 * 1000, MAX_INDEX_COUNT, 1024);
 

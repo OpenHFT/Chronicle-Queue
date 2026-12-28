@@ -19,4 +19,6 @@ These parameters define BufferMode for reads or writes that have the following o
 
 *bufferCapacity*
 
-Async mode buffer capacity in bytes when using `writeBufferMode: Asynchronous`
+The ring buffer for asynchronous writes defaults to 2 MiB.
+Queue caps both the default and an explicit capacity at one quarter of the effective mapping block size.
+For example, a 4 MiB block gives a buffer of at most 1 MiB.

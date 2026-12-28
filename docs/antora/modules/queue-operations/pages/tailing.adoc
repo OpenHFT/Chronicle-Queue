@@ -249,8 +249,11 @@ These tailers store their index within the Queue itself and this index is mainta
 
 NOTE: The `direction()` is not preserved across restarts, only the next index to be read.
 
-NOTE: The index of a tailer is only progressed when the `DocumentContext.close()` is called.
-If this is prevented by an error, the same message will be read on each restart.
+NOTE: A named tailer checkpoints the next index when its reading document context closes without a rollback.
+If the process stops before close, the same document can be read again after restart.
+
+Closing advances past unread fields in the document. Call `rollbackOnClose()` to read the document again.
+If processing also updates an external system, make that update idempotent or deduplicate it using the queue and document index.
 
 == Command Line Tools - Reading and Writing a Chronicle Queue
 

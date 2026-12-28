@@ -160,9 +160,13 @@ public interface ChronicleQueue extends Closeable {
      * If the provided {@code id} is {@code null}, the Tailer will be unnamed and this is
      * equivalent to invoking {@link #createTailer()}.
      *
+     * <p>
+     * Creating a new named tailer requires writable checkpoint metadata. Use an unnamed tailer when reading without a persistent checkpoint.
+     *
      * @param id unique id for a tailer which uses to track where it was up to
      * @return a new ExcerptTailer for this ChronicleQueue with the given unique {@code id}
      * @throws net.openhft.chronicle.core.io.ClosedIllegalStateException                if required resources are closed
+     * @throws IllegalStateException if a read-only queue would need to create checkpoint metadata for this name
      * @throws net.openhft.chronicle.queue.impl.single.NamedTailerNotAvailableException if named tailer is not available
      * @see #createTailer()
      */

@@ -11,12 +11,15 @@ The size of the memory mapping blocks can be set using the method `blockSize(lon
 [source,java]
 ----
 SingleChronicleQueue queue = ChronicleQueue.singleBuilder("rollCycleTest")
-    .blockSize(128 << 20) #<1>
+    .blockSize(128 << 20) // <1>
     .build();
 ----
 <1> Block size in bytes (128 << 20 = 134217728).
 
-NOTE: The minimum block size is 2^16^ bytes.
+The builder raises the requested block size to accommodate the index.
+The minimum is the larger of the platform's `SMALL_BLOCK_SIZE` and `32L * indexCount()` bytes.
+For example, with 32,768 index entries, the index requires a block of at least 1 MiB.
+Use `builder.blockSize()` to read the effective value.
 
 == General Advice on Block Size
 The block size should preferably be adapted to the size of the queue messages.
