@@ -42,6 +42,7 @@ import java.nio.file.Files;
 import java.security.SecureRandom;
 import java.text.ParseException;
 import java.time.DateTimeException;
+import java.time.format.DateTimeParseException;
 import java.time.ZoneId;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -142,6 +143,7 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     private final LongValue lastIndexMSynced;
     @NotNull
     private final DirectoryListing directoryListing;
+    private final Set<String> foreignFileNames = new HashSet<>();
     @NotNull
     private final WriteLock writeLock;
     private final boolean checkInterrupts;
@@ -233,11 +235,11 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
             contextListenerState = builder.contextListenerState();
 
             if (metaStore instanceof ReadonlyTableStore) {
-                this.directoryListing = new FileSystemDirectoryListing(path, fileNameToCycleFunction(), time);
+                this.directoryListing = new FileSystemDirectoryListing(path, fileNameToCycleFunction(), time, foreignFileNames);
             } else {
                 this.directoryListing = readOnly
                         ? new TableDirectoryListingReadOnly(metaStore, time)
-                        : new TableDirectoryListing(metaStore, path.toPath(), fileNameToCycleFunction(), time);
+                        : new TableDirectoryListing(metaStore, path.toPath(), fileNameToCycleFunction(), time, foreignFileNames);
                 directoryListing.init();
             }
 
@@ -2352,11 +2354,20 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                 final NavigableMap<Long, File> tree = new TreeMap<>();
                 final NavigableSet<Long> cycles = new TreeSet<>();
 
-                final File[] files = parentFile.listFiles((File file) -> file.getPath().endsWith(SUFFIX));
+                final File[] files = parentFile.listFiles((File file) -> file.getPath().endsWith(SUFFIX) && file.isFile());
                 if (files != null) {
                     for (File file : files) {
                         final String rollName = fileToText().apply(file);
-                        final int cycle = dateCache.parseCount(rollName);
+                        final int cycle;
+                        final long orderingKey;
+                        try {
+                            cycle = dateCache.parseCount(rollName);
+                            orderingKey = dateCache.toLong(file);
+                        } catch (DateTimeParseException e) {
+                            // a *.cq4 file whose name is not a cycle, e.g. a backup copy, is not part of the queue
+                            TableDirectoryListing.skipForeignFile(parentFile, file.getName(), foreignFileNames, e);
+                            continue;
+                        }
                         final String canonicalName = dateCache.resourceFor(cycle).text;
                         if (!rollName.equals(canonicalName))
                             throw new DateTimeException("Non-canonical roll name " + rollName
@@ -2364,7 +2375,6 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                         // Exact canonical inversion makes distinct physical names mapping to one cycle impossible.
                         cycles.add((long) cycle);
 
-                        final long orderingKey = dateCache.toLong(file);
                         final File previous = tree.put(orderingKey, file);
                         if (previous != null)
                             throw new IllegalStateException("Roll files resolve to the same ordering key "

@@ -7,6 +7,8 @@ import net.openhft.chronicle.core.io.SimpleCloseable;
 import net.openhft.chronicle.core.time.TimeProvider;
 
 import java.io.File;
+import java.util.Set;
+import java.util.HashSet;
 import java.util.function.ToIntFunction;
 
 import static net.openhft.chronicle.queue.impl.single.TableDirectoryListing.*;
@@ -27,6 +29,7 @@ final class FileSystemDirectoryListing extends SimpleCloseable implements Direct
     private int minCreatedCycle = Integer.MAX_VALUE;
     private int maxCreatedCycle = UNSET_CYCLE;
     private long lastRefreshTimeMS;
+    private final Set<String> foreignFileNames;
 
     /**
      * Constructs a {@code FileSystemDirectoryListing} with the specified directory and function
@@ -38,6 +41,12 @@ final class FileSystemDirectoryListing extends SimpleCloseable implements Direct
     FileSystemDirectoryListing(final File queueDir,
                                final ToIntFunction<String> fileNameToCycleFunction,
                                final TimeProvider time) {
+        this(queueDir, fileNameToCycleFunction, time, new HashSet<>());
+    }
+
+    FileSystemDirectoryListing(final File queueDir, final ToIntFunction<String> fileNameToCycleFunction,
+                               final TimeProvider time, final Set<String> foreignFileNames) {
+        this.foreignFileNames = foreignFileNames;
         this.queueDir = queueDir;
         this.fileNameToCycleFunction = fileNameToCycleFunction;
         this.time = time;
@@ -65,22 +74,10 @@ final class FileSystemDirectoryListing extends SimpleCloseable implements Direct
     public void refresh(boolean force) {
         lastRefreshTimeMS = time.currentTimeMillis();
 
-        final String[] fileNamesList = queueDir.list();
-        // Compare cycle numbers because years starting with '+' sort before four-digit years.
-        int min = INITIAL_MIN_CYCLE;
-        int max = UNSET_CYCLE;
-        if (fileNamesList != null) {
-            for (String fileName : fileNamesList) {
-                if (fileName.endsWith(SingleChronicleQueue.SUFFIX)) {
-                    int cycle = requireCycle(fileNameToCycleFunction.applyAsInt(fileName), "physical cycle");
-                    min = Math.min(min, cycle);
-                    max = Math.max(max, cycle);
-                }
-            }
-        }
-
-        minCreatedCycle = min;
-        maxCreatedCycle = max;
+        // Update the minimum and maximum cycles based on the filenames, skipping names that are not cycles
+        final int[] range = cycleRange(queueDir, queueDir.list(), fileNameToCycleFunction, foreignFileNames);
+        minCreatedCycle = range[0];
+        maxCreatedCycle = range[1];
     }
 
     /**

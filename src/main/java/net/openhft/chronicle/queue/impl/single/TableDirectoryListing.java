@@ -15,6 +15,10 @@ import org.jetbrains.annotations.NotNull;
 
 import java.io.File;
 import java.nio.file.Path;
+import java.time.format.DateTimeParseException;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.function.ToIntFunction;
 
 /**
@@ -30,6 +34,10 @@ class TableDirectoryListing extends AbstractCloseable implements DirectoryListin
     private static final String MOD_COUNT = "listing.modCount";
     private static final int LEGACY_UNSET_MAX_CYCLE = Integer.MIN_VALUE;
     static final int INITIAL_MIN_CYCLE = Integer.MAX_VALUE;
+    private static final long NO_FILE_CYCLE = Long.MIN_VALUE;
+    private static final int MAX_FOREIGN_WARNINGS = 256;
+    static final int UNSET_MAX_CYCLE = UNSET_CYCLE;
+    static final int UNSET_MIN_CYCLE = INITIAL_MIN_CYCLE;
     private final TableStore<?> tableStore;
     private final Path queuePath;
     private final ToIntFunction<String> fileNameToCycleFunction;
@@ -38,6 +46,7 @@ class TableDirectoryListing extends AbstractCloseable implements DirectoryListin
     private volatile LongValue minCycleValue;
     private volatile LongValue modCount;
     private long lastRefreshTimeMS = 0;
+    private final Set<String> foreignFileNames;
 
     /**
      * Constructs a new TableDirectoryListing with the specified table store, queue path, and filename to cycle function.
@@ -51,6 +60,13 @@ class TableDirectoryListing extends AbstractCloseable implements DirectoryListin
             final Path queuePath,
             final ToIntFunction<String> fileNameToCycleFunction,
             final TimeProvider time) {
+        this(tableStore, queuePath, fileNameToCycleFunction, time, new HashSet<>());
+    }
+
+    TableDirectoryListing(final @NotNull TableStore<?> tableStore, final Path queuePath,
+                          final ToIntFunction<String> fileNameToCycleFunction, final TimeProvider time,
+                          final Set<String> foreignFileNames) {
+        this.foreignFileNames = foreignFileNames;
         this.tableStore = tableStore;
         this.queuePath = queuePath;
         this.fileNameToCycleFunction = fileNameToCycleFunction;
@@ -141,21 +157,15 @@ class TableDirectoryListing extends AbstractCloseable implements DirectoryListin
             final int observedMax = decodeMaxCycle(observedStoredMax);
             decodeMinCycle(observedStoredMin, observedMax);
 
-            final String[] fileNamesList = queuePath.toFile().list();
+            final File queueDir = queuePath.toFile();
+            final String[] fileNamesList = queueDir.list();
             // If the scan failed, keep the published bounds and leave the refresh due for retry.
             if (fileNamesList == null)
                 return;
 
-            // Compare cycle numbers because years starting with '+' sort before four-digit years.
-            int min = INITIAL_MIN_CYCLE;
-            int max = UNSET_CYCLE;
-            for (String fileName : fileNamesList) {
-                if (fileName.endsWith(SingleChronicleQueue.SUFFIX)) {
-                    int cycle = requireCycle(fileNameToCycleFunction.applyAsInt(fileName), "physical cycle");
-                    min = Math.min(min, cycle);
-                    max = Math.max(max, cycle);
-                }
-            }
+            final int[] range = cycleRange(queueDir, fileNamesList, fileNameToCycleFunction, foreignFileNames);
+            final int min = range[0];
+            final int max = range[1];
 
             if (observedModCount != modCount.getVolatileValue()
                     || observedStoredMin != minCycleValue.getVolatileValue()
@@ -180,6 +190,73 @@ class TableDirectoryListing extends AbstractCloseable implements DirectoryListin
             }
             Jvm.nanoPause();
         }
+    }
+
+    /**
+     * Finds the lowest and highest cycle among the queue files in a directory listing. Only names ending in
+     * {@link SingleChronicleQueue#SUFFIX} are considered. When an endpoint is a backup or another
+     * unparseable filename it is skipped. Warnings are limited to the first distinct names observed.
+     * <p>
+     * Queue filenames sort in cycle order. Check the endpoints first. If either is a
+     * directory or does not parse, sort the candidate names and walk inward to the
+     * first and last valid regular files. Interior names need not be parsed.
+     *
+     * @param queueDir                the queue directory, used in the warning
+     * @param fileNames               the names in the directory, or {@code null} if it could not be listed
+     * @param fileNameToCycleFunction converts a queue file name to its cycle
+     * @param foreignFileNames        names already found not to be cycles; updated by this method
+     * @return {@code {min, max}}, or {@code {UNSET_MIN_CYCLE, UNSET_MAX_CYCLE}} if there are no queue files
+     */
+    static int[] cycleRange(final File queueDir,
+                             final String[] fileNames,
+                             final ToIntFunction<String> fileNameToCycleFunction,
+                             final Set<String> foreignFileNames) {
+        // Compare cycle numbers because years starting with '+' sort before four-digit years.
+        int min = UNSET_MIN_CYCLE;
+        int max = UNSET_MAX_CYCLE;
+        if (fileNames != null) {
+            for (String name : fileNames) {
+                if (!name.endsWith(SingleChronicleQueue.SUFFIX))
+                    continue;
+                final long parsed = regularCycle(queueDir, name, fileNameToCycleFunction, foreignFileNames);
+                if (parsed == NO_FILE_CYCLE)
+                    continue;
+                int cycle = requireCycle((int) parsed, "physical cycle");
+                min = Math.min(min, cycle);
+                max = Math.max(max, cycle);
+            }
+        }
+        return new int[]{min, max};
+    }
+
+    private static long regularCycle(File dir, String name, ToIntFunction<String> toCycle, Set<String> warned) {
+        if (!new File(dir, name).isFile())
+            return NO_FILE_CYCLE;
+        try {
+            return toCycle.applyAsInt(name);
+        } catch (RuntimeException e) {
+            // RollingResourcesCache.parseCount wraps its formatter's parse exception.
+            if (!(e instanceof DateTimeParseException || e instanceof NumberFormatException || e.getCause() instanceof DateTimeParseException))
+                throw e;
+            skipForeignFile(dir, name, warned, e);
+            return NO_FILE_CYCLE;
+        }
+    }
+
+    /**
+     * Records a *.cq4 name that is not a cycle of this queue and warns about it the first time it is seen.
+     */
+    static void skipForeignFile(final File queueDir, final String fileName, final Set<String> foreignFileNames, final RuntimeException cause) {
+        final boolean atLimit;
+        synchronized (foreignFileNames) {
+            if (foreignFileNames.size() >= MAX_FOREIGN_WARNINGS || !foreignFileNames.add(fileName))
+                return;
+            atLimit = foreignFileNames.size() == MAX_FOREIGN_WARNINGS;
+        }
+        Jvm.warn().on(DirectoryListing.class, "Ignoring " + fileName + " in " + queueDir
+                + " as its name is not a cycle of this queue's roll cycle: " + cause);
+        if (atLimit)
+            Jvm.warn().on(DirectoryListing.class, "Suppressing further foreign cycle filename warnings in " + queueDir);
     }
 
     /**
