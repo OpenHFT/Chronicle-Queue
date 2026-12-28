@@ -464,6 +464,8 @@ class StoreAppender extends AbstractCloseable
     @Override
     public Wire wire() {
         queue.throwIfContextListenerCallbackActive();
+        if (activeDocumentOwner != Thread.currentThread())
+            throwExceptionIfClosed();
         return wire;
     }
 
@@ -474,6 +476,8 @@ class StoreAppender extends AbstractCloseable
     @Override
     public Wire wireForIndex() {
         queue.throwIfContextListenerCallbackActive();
+        if (activeDocumentOwner != Thread.currentThread())
+            throwExceptionIfClosed();
         return wireForIndex;
     }
 
@@ -857,8 +861,10 @@ class StoreAppender extends AbstractCloseable
         queue.throwIfContextListenerCallbackActive();
         if (!DISABLE_SINGLE_THREADED_CHECK)
             this.threadSafetyCheck(true);
-        if (context.wire != null && context.isOpen() && context.chainedElement())
+        if (context.wire != null && context.isOpen() && context.chainedElement()) {
+            throwExceptionIfClosed();
             return context;
+        }
         return writingDocument(metaData);
     }
 
@@ -872,6 +878,7 @@ class StoreAppender extends AbstractCloseable
 
     void normaliseEOFs(@Nullable Runnable afterCycleEnumeration) {
         queue.throwIfContextListenerCallbackActive();
+        throwExceptionIfClosed();
         long start = System.nanoTime();
         final WriteLock writeLock = queue.writeLock();
         writeLock.lock();
@@ -1944,6 +1951,8 @@ class StoreAppender extends AbstractCloseable
     @Override
     public int cycle() {
         if (cycle == Integer.MIN_VALUE) {
+            if (isClosing() || queue.isClosing())
+                return queue.cycle();
             int cycle = this.queue.lastCycle();
             if (cycle < 0)
                 cycle = queue.cycle();
@@ -2133,6 +2142,7 @@ class StoreAppender extends AbstractCloseable
     @Override
     public void sync() {
         queue.throwIfContextListenerCallbackActive();
+        throwExceptionIfClosed();
         if (store == null || wire == null)
             return;
 
