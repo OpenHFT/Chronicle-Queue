@@ -162,10 +162,10 @@ public class InternalAppenderTest extends QueueTestCommon {
     }
 
     @Test
-    public void replicationTest() throws Exception {
-        final File file = Files.createTempDirectory("queue").toFile();
+    public void replicationTest() {
+        final File file = getTmpDir();
         try (final SingleChronicleQueue queue =
-                     SingleChronicleQueueBuilder.single(file).build();
+                     SingleChronicleQueueBuilder.single(file).testBlockSize().build();
              final InternalAppender appender = (InternalAppender) queue.createAppender()) {
             final long index = queue.rollCycle().toIndex(queue.cycle(), 0);
 
@@ -174,7 +174,7 @@ public class InternalAppenderTest extends QueueTestCommon {
             appender.writeBytes(index, Bytes.from("Replicated"));
 
             // Next, a message is written locally by another app (usually a different process).
-            try (final SingleChronicleQueue app = SingleChronicleQueueBuilder.single(file).build();
+            try (final SingleChronicleQueue app = SingleChronicleQueueBuilder.single(file).testBlockSize().build();
                  final ExcerptAppender appAppender = app.createAppender()) {
                 appAppender.writeBytes(Bytes.from("Written locally"));
             }
@@ -186,8 +186,6 @@ public class InternalAppenderTest extends QueueTestCommon {
             // We should have three messages in our queue.
             assertEquals(3, queue.entryCount());
 
-        } finally {
-            IOTools.deleteDirWithFiles(file);
         }
     }
 }
