@@ -218,11 +218,12 @@ public interface ExcerptTailer extends ExcerptCommon<ExcerptTailer>, Marshallabl
      * below is the default implementation:
      * <pre>
      * boolean acknowledgedIndexReplicatedCheck(long index, long lastSequenceAck) {
-     *      return index == lastSequenceAck;
+     *      return index &lt;= lastSequenceAck;
      * }
      * </pre>
      * <p>
-     * With this default implementation it will ensure tailer will not be able to read a message until it has been acknowledged that it has been full replicated.
+     * The default treats acknowledgements as cumulative. A later acknowledged index also releases
+     * earlier entries. Supply an equality predicate to require an exact match within a cycle.
      * <p>
      * However, if you wish to tolerate a number of in-flight or pending messages before the message.,
      * You can set this to a different implementation. For example, if you wish to tolerate one unacknowledged message, set {@code tolerateNumberOfUnAckedMessages} to 1, as shown below:

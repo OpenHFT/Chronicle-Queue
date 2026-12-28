@@ -852,8 +852,11 @@ class StoreTailer extends AbstractCloseable
         return true;
     }
 
+    //! ReadAfterReplicaAcknowledgedRollTest.acknowledgementMayAdvancePastUnreadMessagesInTheSameCycle
+    //! reproduces a permanent stall when two records are acknowledged between reads. Only the default
+    //! predicate is cumulative. Keep explicit predicates, including equality, authoritative within a cycle.
     private AcknowledgedIndexReplicatedCheck acknowledgedIndexReplicatedCheck
-            = (index, lastSequenceAck) -> index == lastSequenceAck;
+            = (index, lastSequenceAck) -> index <= lastSequenceAck;
 
     /**
      * Checks if the current index should not be read due to replication acknowledgment.

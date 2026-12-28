@@ -25,6 +25,26 @@ public class ReadAfterReplicaAcknowledgedRollTest extends QueueTestCommon {
         acknowledgedInTheNextCycle(true);
     }
 
+    @Test
+    public void acknowledgementMayAdvancePastUnreadMessagesInTheSameCycle() {
+        try (ChronicleQueue queue = SingleChronicleQueueBuilder.single(getTmpDir().getAbsolutePath()).testBlockSize().build();
+             ExcerptAppender appender = queue.createAppender();
+             ExcerptTailer strict = queue.createTailer();
+             ExcerptTailer custom = queue.createTailer()) {
+            strict.readAfterReplicaAcknowledged(true);
+            custom.acknowledgedIndexReplicatedCheck((index, ack) -> index == ack);
+            appender.writeText("one");
+            appender.writeText("two");
+            queue.lastAcknowledgedIndexReplicated(appender.lastIndexAppended());
+            appender.writeText("three");
+            assertNull("honour an explicit equality predicate", custom.readText());
+            assertEquals("one", strict.readText());
+            assertEquals("two", strict.readText());
+            assertNull(strict.readText());
+            queue.lastAcknowledgedIndexReplicated(appender.lastIndexAppended());
+            assertEquals("three", strict.readText());
+        }
+    }
     private void acknowledgedInTheNextCycle(boolean withCheck) {
         SetTimeProvider timeProvider = new SetTimeProvider(1_000_000_000L);
         try (ChronicleQueue queue = SingleChronicleQueueBuilder.single(getTmpDir().getAbsolutePath())
