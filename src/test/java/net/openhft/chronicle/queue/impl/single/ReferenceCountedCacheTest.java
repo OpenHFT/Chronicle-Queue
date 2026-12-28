@@ -9,7 +9,7 @@ import net.openhft.chronicle.core.io.Closeable;
 import net.openhft.chronicle.core.io.ReferenceCounted;
 import net.openhft.chronicle.core.io.ReferenceOwner;
 import net.openhft.chronicle.queue.QueueTestCommon;
-import org.junit.Before;
+import net.openhft.chronicle.threads.Threads;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -33,14 +33,9 @@ class ReferenceCountedCacheTest extends QueueTestCommon {
     private AtomicInteger releasedCount;
     private ReferenceCountedCache<Integer, TestReferenceCounted, Reservation, RuntimeException> cache;
 
-    @Override
-    @Before
-    public void threadDump() {
-        super.threadDump();
-    }
-
     @BeforeEach
     void setUp() {
+        threadDump();
         createdCount = new AtomicInteger(0);
         releasedCount = new AtomicInteger(0);
         cache = new ReferenceCountedCache<>(Reservation::new, id -> new TestReferenceCounted());
@@ -52,26 +47,24 @@ class ReferenceCountedCacheTest extends QueueTestCommon {
     }
 
     @Test
-    void shouldNeverGiveOutReleasedReferences() {
+    void shouldNeverGiveOutReleasedReferences() throws Exception {
         final ExecutorService executorService = Executors.newCachedThreadPool();
         int numThreads = Math.min(MAX_THREADS_TO_RUN, Math.max(MIN_THREADS_TO_RUN, Runtime.getRuntime().availableProcessors()));
         AtomicBoolean running = new AtomicBoolean(true);
-        List<Future<?>> executors = new ArrayList<>();
-        for (int i = 0; i < numThreads; i++) {
-            executors.add(executorService.submit(new ReferenceGetter(NUM_RESOURCES, cache, running)));
+        try {
+            List<Future<?>> workers = new ArrayList<>();
+            for (int i = 0; i < numThreads; i++)
+                workers.add(executorService.submit(new ReferenceGetter(NUM_RESOURCES, cache, running)));
+            Jvm.pause(5_000);
+            running.set(false);
+            for (Future<?> worker : workers)
+                worker.get(10, TimeUnit.SECONDS);
+        } finally {
+            running.set(false);
+            Threads.shutdown(executorService);
         }
-        Jvm.pause(5_000);
-        running.set(false);
-        executors.forEach(f -> {
-            try {
-                f.get();
-            } catch (InterruptedException | ExecutionException e) {
-                throw new RuntimeException(e);
-            }
-        });
         Closeable.closeQuietly(cache);
         Jvm.startup().on(ReferenceCountedCache.class, "Created " + createdCount.get() + ", released " + releasedCount.get());
-        assertTrue(true); // if we got here without an exception, the test passes
     }
 
     @Test

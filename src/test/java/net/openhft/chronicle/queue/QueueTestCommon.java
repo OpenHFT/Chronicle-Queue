@@ -47,6 +47,7 @@ import static net.openhft.chronicle.core.onoes.LogLevel.PERF;
  * that setup, body, teardown and inner rules succeeded (via the outer JUnit 4 {@link Verifier} or
  * {@link JupiterLifecycle}). Subclasses no longer set {@code finishedNormally}.
  */
+@org.junit.jupiter.api.Timeout(60)
 @ExtendWith(QueueTestCommon.JupiterLifecycle.class)
 public class QueueTestCommon {
     private static final Set<LogLevel> IGNORED_LOG_LEVELS = EnumSet.of(DEBUG, PERF);

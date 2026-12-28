@@ -162,6 +162,13 @@ class QueueTestCommonLifecycleTest {
     }
 
     @Test
+    void inheritsTheSharedJupiterTimeout() {
+        org.junit.jupiter.api.Timeout timeout = JupiterTestCase.class.getAnnotation(org.junit.jupiter.api.Timeout.class);
+        assertNotNull(timeout);
+        assertEquals(60, timeout.unit().toSeconds(timeout.value()));
+    }
+
+    @Test
     void timeoutSkipsResourceChecks() {
         state = new State(Scenario.SUCCESS);
         TestExecutionSummary result = run("junit-vintage", TimeoutTestCase.class);
