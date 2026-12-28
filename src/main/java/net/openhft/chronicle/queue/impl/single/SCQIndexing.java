@@ -351,7 +351,7 @@ class SCQIndexing extends AbstractCloseable implements Indexing, Demarshallable,
         } catch (EOFException fallback) {
             return ScanResult.END_OF_FILE;
         }
-        return ScanResult.NOT_FOUND;
+        return index == 0 ? ScanResult.NOT_FOUND : ScanResult.NOT_REACHED;
     }
 
     /**

@@ -1259,6 +1259,11 @@ class StoreTailer extends AbstractCloseable
                 break;
 
             case NOT_REACHED:
+                // An empty older cycle has no data yet; match the NOT_FOUND advance when a later cycle exists.
+                if (this.cycle < this.queue.lastCycle() && isCurrentCycleEmpty()) {
+                    state = END_OF_CYCLE;
+                    return END_OF_FILE;
+                }
                 state = NOT_REACHED_IN_CYCLE;
                 break;
             case NOT_FOUND:
@@ -1275,6 +1280,23 @@ class StoreTailer extends AbstractCloseable
         }
 
         return scanResult;
+    }
+
+    private boolean isCurrentCycleEmpty() {
+        final Wire privateWire = privateWire();
+        if (privateWire == null)
+            return false;
+        final Bytes<?> bytes = privateWire.bytes();
+        final long readPosition = bytes.readPosition();
+        final long readLimit = bytes.readLimit();
+        try {
+            bytes.readPositionUnlimited(0);
+            return !privateWire.readDataHeader();
+        } catch (EOFException eof) {
+            return true;
+        } finally {
+            bytes.readPositionRemaining(readPosition, readLimit - readPosition);
+        }
     }
 
     /**

@@ -3,11 +3,15 @@
  */
 package net.openhft.chronicle.queue.impl.single;
 
+import net.openhft.chronicle.bytes.MappedBytes;
 import net.openhft.chronicle.queue.ChronicleQueue;
 import net.openhft.chronicle.queue.ExcerptAppender;
 import net.openhft.chronicle.queue.ExcerptTailer;
 import net.openhft.chronicle.queue.QueueTestCommon;
+import net.openhft.chronicle.queue.RollCycles;
 import net.openhft.chronicle.wire.DocumentContext;
+import net.openhft.chronicle.wire.Wire;
+import net.openhft.chronicle.wire.WireIn;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -19,6 +23,8 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 
 public final class MoveToIndexTest extends QueueTestCommon {
     @Rule
@@ -125,6 +131,294 @@ public final class MoveToIndexTest extends QueueTestCommon {
                 if (dc.wire().getValueIn().readByte() != versionByte)
                     throw new IllegalStateException("Illegal version bytes: " + dc.wire().bytes().readSkip(-1).toDebugString());
             }
+        }
+    }
+
+    @Test
+    public void shouldWaitForRequestedIndexAfterEmptyRolledBackCycle() throws IOException {
+        assertReadsIndexTenAfterEmptyRolledBackCycle(false);
+    }
+
+    @Test
+    public void shouldWaitForRequestedIndexAfterEmptyRolledBackCycleWithEarlyRead() throws IOException {
+        assertReadsIndexTenAfterEmptyRolledBackCycle(true);
+    }
+
+    private void assertReadsIndexTenAfterEmptyRolledBackCycle(boolean earlyRead) throws IOException {
+        try (SingleChronicleQueue q = SingleChronicleQueueBuilder.binary(tmpFolder.newFolder())
+                .rollCycle(RollCycles.FAST_HOURLY)
+                .timeProvider(() -> 3_600_000L * 10)
+                .build();
+             ExcerptAppender appender = q.createAppender();
+             ExcerptTailer tailer = q.createTailer()) {
+            try (DocumentContext dc = appender.writingDocument()) {
+                dc.wire().write().text("rolled-back");
+                dc.rollbackOnClose();
+            }
+
+            long want = q.rollCycle().toIndex(10, 10);
+            assertFalse(tailer.moveToIndex(want));
+            if (earlyRead) {
+                assertNull(tailer.readText());
+            }
+
+            for (int i = 0; i < 13; i++) {
+                appender.writeText("m" + i);
+            }
+
+            assertNextWithSeq(q, tailer, 10, "m10");
+            assertNextWithSeq(q, tailer, 11, "m11");
+            assertNextWithSeq(q, tailer, 12, "m12");
+            try (DocumentContext dc = tailer.readingDocument()) {
+                assertFalse(dc.isPresent());
+            }
+        }
+    }
+
+    @Test
+    public void shouldReachLaterCycleFromOlderEmptyUnclosedCycle() throws IOException {
+        long[] nowMs = {3_600_000L * 11};
+        try (SingleChronicleQueue q = SingleChronicleQueueBuilder.binary(tmpFolder.newFolder())
+                .rollCycle(RollCycles.FAST_HOURLY)
+                .timeProvider(() -> nowMs[0])
+                .build();
+             ExcerptAppender appender = q.createAppender()) {
+            appender.writeText("later0");
+            appender.writeText("later1");
+
+            // Create cycle 10 directly after cycle 11 exists so cycle 10 stays empty and has no EOF marker.
+            try (SingleChronicleQueueStore olderStore = q.storeForCycle(10, q.epoch(), true, null);
+                 MappedBytes bytes = olderStore.bytes()) {
+                Wire wire = q.wireType().apply(bytes);
+                wire.usePadding(olderStore.dataVersion() > 0);
+                bytes.readPositionUnlimited(0);
+                WireIn.HeaderType headerType;
+                while ((headerType = wire.readDataHeader(true)) == WireIn.HeaderType.META_DATA) {
+                    int header = bytes.readVolatileInt();
+                    bytes.readSkip(net.openhft.chronicle.wire.Wires.lengthOf(header));
+                }
+                assertEquals(WireIn.HeaderType.NONE, headerType);
+            }
+            q.refreshDirectoryListing();
+            assertEquals(10, q.firstCycle());
+            assertEquals(11, q.lastCycle());
+
+            long expectedLaterIndex = q.rollCycle().toIndex(11, 0);
+            try (ExcerptTailer tailer = q.createTailer()) {
+                assertFalse(tailer.moveToIndex(q.rollCycle().toIndex(10, 10)));
+                assertNextWithIndex(tailer, expectedLaterIndex, "later0");
+            }
+            try (ExcerptTailer tailer = q.createTailer()) {
+                assertFalse(tailer.moveToIndex(q.rollCycle().toIndex(10, 0)));
+                assertNextWithIndex(tailer, expectedLaterIndex, "later0");
+            }
+        }
+    }
+
+    @Test
+    public void shouldAdvanceToLaterCycleAfterDelayedRollFromEmptyCycle() throws IOException {
+        long[] nowMs = {3_600_000L * 10};
+        try (SingleChronicleQueue q = SingleChronicleQueueBuilder.binary(tmpFolder.newFolder())
+                .rollCycle(RollCycles.FAST_HOURLY)
+                .timeProvider(() -> nowMs[0])
+                .build();
+             ExcerptAppender appender = q.createAppender();
+             ExcerptTailer tailer = q.createTailer()) {
+            try (DocumentContext dc = appender.writingDocument()) {
+                dc.wire().write().text("rolled-back");
+                dc.rollbackOnClose();
+            }
+
+            assertFalse(tailer.moveToIndex(q.rollCycle().toIndex(10, 10)));
+            try (DocumentContext dc = tailer.readingDocument()) {
+                assertFalse(dc.isPresent());
+            }
+
+            // Roll into cycle 11 with the same appender (which writes END_OF_DATA into empty cycle 10);
+            // moveToIndexFromTheStart still returns NOT_REACHED because readDataHeader() returns false for EOF.
+            nowMs[0] = 3_600_000L * 11;
+            appender.writeText("later0");
+            appender.writeText("later1");
+            q.refreshDirectoryListing();
+            assertEquals(10, q.firstCycle());
+            assertEquals(11, q.lastCycle());
+
+            // First read after the delayed roll transitions NOT_REACHED_IN_CYCLE -> END_OF_CYCLE.
+            try (DocumentContext dc = tailer.readingDocument()) {
+                assertFalse(dc.isPresent());
+            }
+            assertNextWithIndex(tailer, q.rollCycle().toIndex(11, 0), "later0");
+            assertNextWithIndex(tailer, q.rollCycle().toIndex(11, 1), "later1");
+        }
+    }
+
+    @Test
+    public void shouldAdvanceToLaterCycleAfterUnclosedDelayedRollFromEmptyCycle() throws IOException {
+        long[] nowMs = {3_600_000L * 10};
+        try (SingleChronicleQueue q = SingleChronicleQueueBuilder.binary(tmpFolder.newFolder())
+                .rollCycle(RollCycles.FAST_HOURLY)
+                .timeProvider(() -> nowMs[0])
+                .build();
+             ExcerptAppender appender = q.createAppender();
+             ExcerptTailer tailer = q.createTailer()) {
+            try (DocumentContext dc = appender.writingDocument()) {
+                dc.wire().write().text("rolled-back");
+                dc.rollbackOnClose();
+            }
+
+            assertFalse(tailer.moveToIndex(q.rollCycle().toIndex(10, 10)));
+            try (DocumentContext dc = tailer.readingDocument()) {
+                assertFalse(dc.isPresent());
+            }
+
+            // Create cycle 11 directly and write via exact index so cycle 10 stays unclosed (no EOF marker).
+            try (SingleChronicleQueueStore laterStore = q.storeForCycle(11, q.epoch(), true, null)) {
+                org.junit.Assert.assertNotNull(laterStore);
+            }
+            writeExactText((InternalAppender) appender, q.rollCycle().toIndex(11, 0), "later0");
+            q.refreshDirectoryListing();
+            assertEquals(10, q.firstCycle());
+            assertEquals(11, q.lastCycle());
+
+            try (DocumentContext dc = tailer.readingDocument()) {
+                assertFalse(dc.isPresent());
+            }
+            assertNextWithIndex(tailer, q.rollCycle().toIndex(11, 0), "later0");
+        }
+    }
+
+    @Test
+    public void shouldStayInNonEmptyOlderCycleWaitingForUnreachedSeqWhenLaterCycleExists() throws IOException {
+        long[] nowMs = {3_600_000L * 11};
+        try (SingleChronicleQueue q = SingleChronicleQueueBuilder.binary(tmpFolder.newFolder())
+                .rollCycle(RollCycles.FAST_HOURLY)
+                .timeProvider(() -> nowMs[0])
+                .build();
+             ExcerptAppender appender = q.createAppender()) {
+            appender.writeText("later0");
+
+            // Create cycle 10 directly after cycle 11 exists so cycle 10 has no EOF marker.
+            try (SingleChronicleQueueStore olderStore = q.storeForCycle(10, q.epoch(), true, null)) {
+                org.junit.Assert.assertNotNull(olderStore);
+            }
+            q.refreshDirectoryListing();
+            assertEquals(10, q.firstCycle());
+            assertEquals(11, q.lastCycle());
+
+            writeExactText((InternalAppender) appender, q.rollCycle().toIndex(10, 0), "m0");
+            writeExactText((InternalAppender) appender, q.rollCycle().toIndex(10, 1), "m1");
+
+            try (ExcerptTailer tailer = q.createTailer()) {
+                assertFalse(tailer.moveToIndex(q.rollCycle().toIndex(10, 10)));
+                // Polling while seq 10 does not exist must stay in cycle 10 rather than jumping to cycle 11.
+                for (int i = 0; i < 3; i++) {
+                    try (DocumentContext dc = tailer.readingDocument()) {
+                        assertFalse("tailer must not jump to cycle 11 from non-empty cycle 10", dc.isPresent());
+                    }
+                }
+
+                // Append m2..m12 into cycle 10 using exact-index backfill.
+                for (int i = 2; i < 13; i++) {
+                    writeExactText((InternalAppender) appender, q.rollCycle().toIndex(10, i), "m" + i);
+                }
+                assertNextWithIndex(tailer, q.rollCycle().toIndex(10, 10), "m10");
+                assertNextWithIndex(tailer, q.rollCycle().toIndex(10, 11), "m11");
+                assertNextWithIndex(tailer, q.rollCycle().toIndex(10, 12), "m12");
+            }
+        }
+    }
+
+    private void writeExactText(InternalAppender appender, long index, String text) {
+        net.openhft.chronicle.wire.Wire w = net.openhft.chronicle.wire.WireType.BINARY_LIGHT.apply(
+                net.openhft.chronicle.bytes.Bytes.allocateElasticOnHeap());
+        w.getValueOut().text(text);
+        try {
+            appender.writeBytes(index, w.bytes());
+        } finally {
+            w.bytes().releaseLast();
+        }
+    }
+
+    @Test
+    public void shouldPreserveNoFileAndExistingRecordsMoveToIndexBehavior() throws IOException {
+        // No cycle file yet: moving to sequence 10 returns false and subsequent reads start at m0 (sequence 0).
+        for (boolean earlyRead : new boolean[]{false, true}) {
+            try (SingleChronicleQueue q = SingleChronicleQueueBuilder.binary(tmpFolder.newFolder())
+                    .rollCycle(RollCycles.FAST_HOURLY)
+                    .timeProvider(() -> 3_600_000L * 10)
+                    .build();
+                 ExcerptAppender appender = q.createAppender();
+                 ExcerptTailer tailer = q.createTailer()) {
+                assertFalse(tailer.moveToIndex(q.rollCycle().toIndex(10, 10)));
+                if (earlyRead) {
+                    assertNull(tailer.readText());
+                }
+                for (int i = 0; i < 13; i++) {
+                    appender.writeText("m" + i);
+                }
+                assertNextWithSeq(q, tailer, 0, "m0");
+            }
+        }
+
+        // Records already present: waiting for sequence 10 returns m10, and moving to an existing index returns true.
+        for (int before : new int[]{1, 3, 9}) {
+            for (boolean earlyRead : new boolean[]{false, true}) {
+                try (SingleChronicleQueue q = SingleChronicleQueueBuilder.binary(tmpFolder.newFolder())
+                        .rollCycle(RollCycles.FAST_HOURLY)
+                        .timeProvider(() -> 3_600_000L * 10)
+                        .build();
+                     ExcerptAppender appender = q.createAppender();
+                     ExcerptTailer tailer = q.createTailer()) {
+                    for (int i = 0; i < before; i++) {
+                        appender.writeText("m" + i);
+                    }
+                    assertFalse(tailer.moveToIndex(q.rollCycle().toIndex(10, 10)));
+                    if (earlyRead) {
+                        assertNull(tailer.readText());
+                    }
+                    for (int i = before; i < 13; i++) {
+                        appender.writeText("m" + i);
+                    }
+                    assertNextWithSeq(q, tailer, 10, "m10");
+                    assertTrue(tailer.moveToIndex(q.rollCycle().toIndex(10, 5)));
+                    assertNextWithSeq(q, tailer, 5, "m5");
+                }
+            }
+        }
+    }
+
+    @Test
+    public void originalToEndOnEmptyRolledBackCycleDoesNotThrow() throws IOException {
+        try (SingleChronicleQueue q = SingleChronicleQueueBuilder.binary(tmpFolder.newFolder())
+                .rollCycle(RollCycles.FAST_HOURLY)
+                .timeProvider(() -> 3_600_000L * 10)
+                .build();
+             ExcerptAppender appender = q.createAppender();
+             ExcerptTailer tailer = q.createTailer()) {
+            try (DocumentContext dc = appender.writingDocument()) {
+                dc.wire().write().text("rolled-back");
+                dc.rollbackOnClose();
+            }
+
+            ((StoreTailer) tailer).originalToEnd();
+            appender.writeText("m0");
+            assertNextWithSeq(q, tailer, 0, "m0");
+        }
+    }
+
+    private void assertNextWithSeq(SingleChronicleQueue q, ExcerptTailer tailer, long expectedSeq, String expectedText) {
+        try (DocumentContext dc = tailer.readingDocument()) {
+            assertTrue("expected document at seq " + expectedSeq, dc.isPresent());
+            assertEquals("sequence number", expectedSeq, q.rollCycle().toSequenceNumber(tailer.index()));
+            assertEquals(expectedText, dc.wire().getValueIn().text());
+        }
+    }
+
+    private void assertNextWithIndex(ExcerptTailer tailer, long expectedIndex, String expectedText) {
+        try (DocumentContext dc = tailer.readingDocument()) {
+            assertTrue("expected document at index " + Long.toHexString(expectedIndex), dc.isPresent());
+            assertEquals("index", expectedIndex, tailer.index());
+            assertEquals(expectedText, dc.wire().getValueIn().text());
         }
     }
 
