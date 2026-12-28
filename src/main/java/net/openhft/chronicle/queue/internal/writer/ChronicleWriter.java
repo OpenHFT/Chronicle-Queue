@@ -39,10 +39,16 @@ public class ChronicleWriter {
             for (final String file : files) {
                 final Object payload = Marshallable.fromFile(Object.class, file);
                 try (final DocumentContext dc = appender.writingDocument()) {
-                    if (writeTo != null)
-                        dc.wire().write(methodName).marshallable((WriteMarshallable) payload);
-                    else
-                        dc.wire().write(methodName).object(payload);
+                    try {
+                        if (writeTo != null)
+                            dc.wire().write(methodName).marshallable((WriteMarshallable) payload);
+                        else
+                            dc.wire().write(methodName).object(payload);
+                    } catch (Throwable t) {
+                        // don't leave a partly written message for the readers of the queue
+                        dc.rollbackOnClose();
+                        throw t;
+                    }
                 }
             }
         }
