@@ -150,8 +150,9 @@ public interface ChronicleQueue extends Closeable {
     /**
      * Creates and returns a new ExcerptTailer for this ChronicleQueue with the given unique {@code id}.
      * <p>
-     * The id is used to persistently store the latest index for the Tailer. Any new Tailer with
-     * a previously used id will continue where the old one left off.
+     * The id identifies a stored read position. Give independently progressing readers different ids.
+     * To resume a logical reader, close its previous tailer and reopen it with the same id.
+     * Resuming at the recorded position requires the corresponding roll file to remain available.
      * <b>
      * A Tailer is <em>NOT thread-safe</em>. A Tailer can be created by one Thread and might be used by at most one other Thread.
      * Sharing a Tailer across threads is unsafe and will inevitably lead to errors and unspecified behaviour.

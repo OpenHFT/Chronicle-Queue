@@ -244,7 +244,9 @@ try (ChronicleQueue cq = SingleChronicleQueueBuilder.binary(tmp).build()) {
 <3> Tailer "b" last reads message 0
 <4> Tailer "b" next reads message 1
 
-This is from the `RestartableTailerTest` where there are two tailers, each with a unique name.
+Give independently progressing readers different names, as in `RestartableTailerTest`.
+To resume a reader, close its previous tailer and reopen it with the same name.
+Keep the roll containing its next unread record for as long as that checkpoint is needed.
 These tailers store their index within the Queue itself and this index is maintained as the tailer uses `toStart()`, `toEnd()`, `moveToIndex()` or reads a message.
 
 NOTE: The `direction()` is not preserved across restarts, only the next index to be read.
