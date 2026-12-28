@@ -1535,36 +1535,6 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
         return metaStore;
     }
 
-    /**
-     * Returns a detached, name-ordered snapshot of committed named-tailer indexes collected in a
-     * single locked metadata scan (exclusive for writable stores, shared for read-only stores).
-     * Replicated lock/version bookkeeping is excluded; distinguishable legacy ids with metadata-shaped
-     * suffixes are retained with a warning. Zero means never read or parked.
-     *
-     * @return a detached map of named-tailer id to committed index (empty if none)
-     * @throws UnsupportedOperationException if the metadata store does not support locked key scans
-     */
-    public NavigableMap<String, Long> namedTailerIndexes() {
-        if (!metaStore.readOnly())
-            return metaStore.doWithExclusiveLock(SingleChronicleQueue::scanNamedTailerIndexes);
-        if (!(metaStore instanceof SingleTableStore))
-            return new TreeMap<>();
-        File metadataFile = new File(path, QUEUE_METADATA_FILE);
-        return SingleTableStore.doWithSharedLock(metadataFile,
-                SingleChronicleQueue::scanNamedTailerIndexes, () -> metaStore);
-    }
-
-    private static NavigableMap<String, Long> scanNamedTailerIndexes(TableStore<SCQMeta> tableStore) {
-        final NavigableMap<String, Long> metadataIndexes = new TreeMap<>();
-        tableStore.forEachKey(metadataIndexes, (acc, key, value) -> {
-            final String k = key.toString();
-            if (k.startsWith("index."))
-                acc.put(k.substring("index.".length()), value.int64());
-        });
-
-        return selectNamedTailerIndexes(metadataIndexes);
-    }
-
     static NavigableMap<String, Long> selectNamedTailerIndexes(Map<String, Long> metadataIndexes) {
         final NavigableMap<String, Long> result = new TreeMap<>();
         metadataIndexes.forEach((namedTailer, index) -> {

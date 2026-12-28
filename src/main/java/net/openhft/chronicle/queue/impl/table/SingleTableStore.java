@@ -22,7 +22,6 @@ import net.openhft.chronicle.wire.*;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
-import java.io.Closeable;
 import java.io.EOFException;
 import java.io.File;
 import java.io.IOException;
@@ -193,7 +192,7 @@ public class SingleTableStore<T extends Metadata> extends AbstractCloseable impl
                 throw new IllegalStateException("Unable to claim exclusive " + type + " lock on file " + file);
             locked = true;
             try (FileChannel channel = FileChannel.open(file.toPath(), readOrWrite);
-                 Closeable afterUnlock = SingleTableStore::runAfterUnlockBeforeCloseHook;
+                 java.io.Closeable afterUnlock = SingleTableStore::runAfterUnlockBeforeCloseHook;
                  FileLock lock = awaitLock(channel, shared, file, startNanos, timeoutNanos)) {
                 if (shared)
                     jvmLock.sharedLockActive = true;
@@ -537,11 +536,6 @@ public class SingleTableStore<T extends Metadata> extends AbstractCloseable impl
     @Override
     public T metadata() {
         return metadata;
-    }
-
-    @Override
-    public boolean readOnly() {
-        return mappedBytes.isBackingFileReadOnly();
     }
 
     private void prepareForTableScan() {
