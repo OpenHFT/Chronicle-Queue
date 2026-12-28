@@ -57,6 +57,16 @@ public final class QueueSystemProperties {
      */
     public static final String DEFAULT_EPOCH_PROPERTY = "net.openhft.queue.builder.defaultEpoch";
 
+    /**
+     * The system property key used to allow opening a writable Chronicle Queue whose configured
+     * or persisted epoch is in the future relative to the queue's {@link net.openhft.chronicle.core.time.TimeProvider}.
+     * <p>
+     * System Property key: "chronicle.queue.allowFutureEpoch" <br>
+     * Default unset value: false <br>
+     * Accepted values: true/t/yes/y/on/1 and false/f/no/n/off/0 (case-insensitive, trimmed)
+     */
+    public static final String ALLOW_FUTURE_EPOCH_PROPERTY = "chronicle.queue.allowFutureEpoch";
+
     // The name space of the system properties should be managed. Eg. map.x.y, queue.a.b
 
 }
