@@ -1172,41 +1172,41 @@ class StoreTailer extends AbstractCloseable
      */
     private long approximateLastCycle2(int lastCycle) throws StreamCorruptedException, MissingStoreFileException {
         final RollCycle rollCycle = queue.rollCycle();
-        final SingleChronicleQueueStore wireStore = (cycle == lastCycle) ? this.store : queue.storeForCycle(
-                lastCycle, queue.epoch(), false, this.store);
-
-        long sequenceNumber = -1;
-        if (wireStore != null) {
-            if (this.store != wireStore) {
-                releaseStore();
-                this.store = wireStore;
-                this.cycle = lastCycle;
-                resetWires();
+        for (;;) {
+            SingleChronicleQueueStore wireStore;
+            try {
+                wireStore = cycle == lastCycle ? store : queue.storeForCycle(lastCycle, queue.epoch(), false, store);
+            } catch (MissingStoreFileException ignored) {
+                wireStore = null;
             }
-
-            sequenceNumber = this.store().lastSequenceNumber(this);
-        }
-        // give the position of the last entry and
-        // flag we want to count it even though we don't know if it will be meta data or not.
-
-        // fixes #378
-        if (sequenceNumber == -1L) {
-            // nothing has been written yet, so point to start of cycle
-            int firstCycle = queue.firstCycle();
-            while (firstCycle < lastCycle) {
-                lastCycle--;
-                try {
-                    return approximateLastCycle2(lastCycle);
-                } catch (MissingStoreFileException e) {
-                    // try again.
+            if (wireStore != null) {
+                if (store != wireStore) {
+                    releaseStore();
+                    store = wireStore;
+                    cycle = lastCycle;
+                    resetWires();
+                }
+                long sequence = store.lastSequenceNumber(this);
+                if (sequence != -1) {
+                    setCycle(lastCycle);
+                    return rollCycle.toIndex(lastCycle, sequence);
                 }
             }
-            this.setCycle(firstCycle);
-            return rollCycle.toIndex(firstCycle, 0L);
+            int first = queue.firstCycle();
+            if (lastCycle > first) {
+                try {
+                    int previous = queue.nextCycle(lastCycle, TailerDirection.BACKWARD);
+                    if (previous >= first && previous < lastCycle) {
+                        lastCycle = previous;
+                        continue;
+                    }
+                } catch (ParseException e) {
+                    throw new IllegalStateException(e);
+                }
+            }
+            setCycle(first);
+            return rollCycle.toIndex(first, 0L);
         }
-
-        this.setCycle(lastCycle);
-        return rollCycle.toIndex(lastCycle, sequenceNumber);
     }
 
     /**
