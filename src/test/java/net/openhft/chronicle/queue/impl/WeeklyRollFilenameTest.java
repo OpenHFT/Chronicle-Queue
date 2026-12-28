@@ -4,6 +4,7 @@
 package net.openhft.chronicle.queue.impl;
 
 import net.openhft.chronicle.queue.RollCycles;
+import net.openhft.chronicle.core.time.SetTimeProvider;
 import net.openhft.chronicle.queue.ExcerptAppender;
 import net.openhft.chronicle.queue.ExcerptTailer;
 import net.openhft.chronicle.queue.QueueTestCommon;
@@ -13,10 +14,13 @@ import org.junit.Test;
 
 import java.io.File;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Locale;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 
 public class WeeklyRollFilenameTest extends QueueTestCommon {
     @Test
@@ -40,6 +44,46 @@ public class WeeklyRollFilenameTest extends QueueTestCommon {
     }
 
     @Test
+    public void reopenedQueueTraversesTwoNonAdjacentWeeks() {
+        Locale prior = Locale.getDefault(Locale.Category.FORMAT);
+        try {
+            for (Locale locale : new Locale[]{Locale.UK, Locale.US}) {
+                Locale.setDefault(Locale.Category.FORMAT, locale);
+                File path = new File(getTmpDir(), locale.toLanguageTag());
+                SetTimeProvider time = new SetTimeProvider("2019-12-29T12:00:00");
+                long first, last;
+                try (SingleChronicleQueue queue = SingleChronicleQueueBuilder.binary(path).testBlockSize()
+                        .rollCycle(RollCycles.WEEKLY).timeProvider(time).build();
+                     ExcerptAppender appender = queue.createAppender()) {
+                    appender.writeText("first week");
+                    first = appender.lastIndexAppended();
+                    time.advanceMillis(2L * RollCycles.WEEKLY.lengthInMillis());
+                    appender.writeText("third week");
+                    last = appender.lastIndexAppended();
+                }
+                String firstName = locale.equals(Locale.UK) ? "2019W52.cq4" : "2020W01.cq4";
+                assertTrue(new File(path, firstName).isFile());
+                try (SingleChronicleQueue queue = SingleChronicleQueueBuilder.binary(path).testBlockSize()
+                        .rollCycle(RollCycles.WEEKLY).timeProvider(time).build();
+                     ExcerptTailer tailer = queue.createTailer()) {
+                    int lower = RollCycles.WEEKLY.toCycle(first);
+                    int upper = RollCycles.WEEKLY.toCycle(last);
+                    assertEquals(lower + 2, upper);
+                    assertEquals(Arrays.asList((long) lower, (long) upper),
+                            new ArrayList<>(queue.listCyclesBetween(lower, upper)));
+                    assertTrue(tailer.moveToIndex(first));
+                    assertEquals("first week", tailer.readText());
+                    assertEquals("third week", tailer.readText());
+                    assertTrue(tailer.moveToIndex(last));
+                    assertEquals("third week", tailer.readText());
+                }
+            }
+        } finally {
+            Locale.setDefault(Locale.Category.FORMAT, prior);
+        }
+    }
+
+    @Test
     public void filenamesRoundTripAcrossWeekBasedYearBoundaries() {
         Locale original = Locale.getDefault(Locale.Category.FORMAT);
         try {
@@ -53,7 +97,10 @@ public class WeeklyRollFilenameTest extends QueueTestCommon {
                             Instant.parse("2018-12-16T00:00:00Z").toEpochMilli() - epoch,
                             RollCycles.WEEKLY.lengthInMillis()));
                     for (int cycle = first; cycle < first + 170; cycle++) {
-                        String name = cache.resourceFor(cycle).text;
+                        RollingResourcesCache.Resource resource = cache.resourceFor(cycle);
+                        String name = resource.text;
+                        assertEquals(locale + " epoch=" + epoch + " tree key=" + name,
+                                cycle, cache.toLong(resource.path).longValue());
                         assertEquals(locale + " epoch=" + epoch + " filename=" + name,
                                 cycle, cache.parseCount(name));
                     }

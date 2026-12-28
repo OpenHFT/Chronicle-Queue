@@ -146,6 +146,10 @@ public class RollingResourcesCache {
             value = parse.getLong(ChronoField.EPOCH_DAY);
         } else if (length < ONE_DAY_IN_MILLIS) {
             value = Instant.from(parse).toEpochMilli() / length;
+        } else if (!parse.isSupported(ChronoField.EPOCH_DAY)
+                && parse.isSupported(WeekFields.of(formatter.getLocale()).weekOfWeekBasedYear())) {
+            // Week-only filenames use the roll epoch to recover the omitted weekday.
+            value = parseCount(name);
         } else {
             long daysSinceEpoch = resolveEpochDay(parse, name);
             long adjShift = daysSinceEpoch < 0 ? -1 : 0;
