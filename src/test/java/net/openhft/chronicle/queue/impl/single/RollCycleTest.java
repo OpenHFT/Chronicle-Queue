@@ -327,6 +327,7 @@ public class RollCycleTest extends QueueTestCommon {
                         int docId = Integer.parseInt(readText);
                         assertEquals(docId, lastDocId + 1);
                         lastDocId = docId;
+                        completedDocuments.release();
                     }
                 }
             } catch (Throwable observerFailure) {
@@ -338,6 +339,12 @@ public class RollCycleTest extends QueueTestCommon {
 
         void await() throws InterruptedException {
             assertTrue("observer did not start", progressLatch.await(5, TimeUnit.SECONDS));
+            checkFailure();
+        }
+
+        void awaitDocuments(int count) throws InterruptedException {
+            assertTrue("observer did not read " + count + " documents",
+                    completedDocuments.tryAcquire(count, 5, TimeUnit.SECONDS));
             checkFailure();
         }
 

@@ -81,6 +81,7 @@ public class SingleTableStoreInspectionTest extends QueueTestCommon {
                 assertTrue("the writer has published a complete record", header > 0);
                 // Model a reader whose local bound predates the other store's publication.
                 bytes.readPosition(0);
+                bytes.writePosition(0);
                 bytes.writeLimit(recordStart);
                 bytes.readLimit(recordStart);
                 try (LongValue found = reader.doWithExclusiveLock(ts -> ts.acquireValueFor("published-heartbeat", -1))) {

@@ -1808,8 +1808,7 @@ class StoreAppender extends AbstractCloseable
             compareExistingEntry(cycle, sequenceNumber, existingBytes, suppliedBytes, "published", strict);
 
         } finally {
-            existingBytes.readLimit(savedReadLimit);
-            existingBytes.readPosition(savedReadPosition);
+            existingBytes.readPositionRemaining(savedReadPosition, savedReadLimit - savedReadPosition);
         }
     }
 

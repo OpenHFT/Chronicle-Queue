@@ -183,7 +183,7 @@ public class ForeignCycleFileTest extends QueueTestCommon {
         final FileSystemDirectoryListing listing = new FileSystemDirectoryListing(dir, INT_NAME, SystemTimeProvider.INSTANCE);
         try {
             listing.refresh(true);
-            assertEquals(TableDirectoryListing.UNSET_MIN_CYCLE, listing.getMinCreatedCycle());
+            assertEquals(DirectoryListing.UNSET_CYCLE, listing.getMinCreatedCycle());
             assertEquals(TableDirectoryListing.UNSET_MAX_CYCLE, listing.getMaxCreatedCycle());
         } finally {
             listing.close();

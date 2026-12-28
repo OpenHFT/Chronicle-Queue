@@ -1770,10 +1770,6 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
         return name -> dateCache.parseCount(name.substring(0, name.length() - SUFFIX.length()));
     }
 
-    int cycleForFile(@NotNull final File file) {
-        return fileNameToCycleFunction().applyAsInt(file.getName());
-    }
-
     /**
      * Parses the numeric cycle represented by a roll filename using this Queue's persisted roll
      * geometry. Callers must not infer cycle order from lexical filename order.
@@ -2370,7 +2366,9 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                         try {
                             cycle = dateCache.parseCount(rollName);
                             orderingKey = dateCache.toLong(file);
-                        } catch (DateTimeParseException e) {
+                        } catch (RuntimeException e) {
+                            if (!(e instanceof DateTimeParseException || e.getCause() instanceof DateTimeParseException))
+                                throw e;
                             // a *.cq4 file whose name is not a cycle, e.g. a backup copy, is not part of the queue
                             TableDirectoryListing.skipForeignFile(parentFile, file.getName(), foreignFileNames, e);
                             continue;

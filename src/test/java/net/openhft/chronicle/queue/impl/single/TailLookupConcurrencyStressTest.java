@@ -87,7 +87,8 @@ class TailLookupConcurrencyStressTest extends QueueTestCommon {
                 assertFalse(seq.indexedTailLookup, "indexedTailLookup must default off (ea=" + ea + ")");
                 assertFalse(seq.readerTailLookup, "readerTailLookup must default off (ea=" + ea + ")");
             } finally {
-                Closeable.closeQuietly(ref, backing);
+                Closeable.closeQuietly(ref);
+                backing.releaseLast();
             }
         }
         System.clearProperty("chronicle.ea");
@@ -267,7 +268,8 @@ class TailLookupConcurrencyStressTest extends QueueTestCommon {
             done.set(true);
             pool.shutdownNow();
             pool.awaitTermination(5, TimeUnit.SECONDS);
-            Closeable.closeQuietly(ref, backing);
+            Closeable.closeQuietly(ref);
+            backing.releaseLast();
         }
     }
 
@@ -321,7 +323,8 @@ class TailLookupConcurrencyStressTest extends QueueTestCommon {
         } finally {
             pool.shutdownNow();
             pool.awaitTermination(5, TimeUnit.SECONDS);
-            Closeable.closeQuietly(ref, backing, mappedFile);
+            Closeable.closeQuietly(ref, mappedFile);
+            backing.releaseLast();
         }
     }
 
@@ -388,7 +391,8 @@ class TailLookupConcurrencyStressTest extends QueueTestCommon {
             assertEquals(75_000L, queueTail.get().position);
             assertEquals(4L, newerStoreSeq.getSequenceAt(75_000L));
         } finally {
-            Closeable.closeQuietly(ref, backing, mfOld, mfNew);
+            Closeable.closeQuietly(ref, mfOld, mfNew);
+            backing.releaseLast();
         }
 
         // Verify bounded progress when publisher pauses indefinitely after updating writePosition (before setSequence).
@@ -586,7 +590,8 @@ class TailLookupConcurrencyStressTest extends QueueTestCommon {
         } finally {
             if (!enabled)
                 threadBean.setThreadAllocatedMemoryEnabled(false);
-            Closeable.closeQuietly(ref, backing, mappedFile);
+            Closeable.closeQuietly(ref, mappedFile);
+            backing.releaseLast();
         }
     }
 

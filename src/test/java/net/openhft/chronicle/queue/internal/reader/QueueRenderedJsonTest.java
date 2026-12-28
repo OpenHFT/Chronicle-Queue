@@ -28,7 +28,7 @@ class QueueRenderedJsonTest {
     private static final String TEXT = "Zo\u00eb \u65e5\u672c";
 
     private void write(String... messages) {
-        try (ChronicleQueue queue = SingleChronicleQueueBuilder.binary(directory).testBlockSize().build()) {
+        try (ChronicleQueue queue = SingleChronicleQueueBuilder.binary(directory).blockSize(512 * 1024).build()) {
             Say writer = queue.methodWriter(Say.class);
             for (String message : messages)
                 writer.say(message);

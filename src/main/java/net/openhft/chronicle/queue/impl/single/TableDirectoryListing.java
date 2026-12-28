@@ -211,10 +211,26 @@ class TableDirectoryListing extends AbstractCloseable implements DirectoryListin
                              final String[] fileNames,
                              final ToIntFunction<String> fileNameToCycleFunction,
                              final Set<String> foreignFileNames) {
-        // Compare cycle numbers because years starting with '+' sort before four-digit years.
-        int min = UNSET_MIN_CYCLE;
-        int max = UNSET_MAX_CYCLE;
+        String first = null, last = null;
+        boolean hasPlusYear = false;
         if (fileNames != null) {
+            for (String name : fileNames) {
+                if (!name.endsWith(SingleChronicleQueue.SUFFIX))
+                    continue;
+                // Years starting with '+' do not sort in cycle order relative to four-digit years.
+                if (name.startsWith("+")) {
+                    hasPlusYear = true;
+                    break;
+                }
+                if (first == null || name.compareTo(first) < 0)
+                    first = name;
+                if (last == null || name.compareTo(last) > 0)
+                    last = name;
+            }
+        }
+        if (hasPlusYear) {
+            int min = UNSET_MIN_CYCLE;
+            int max = UNSET_MAX_CYCLE;
             for (String name : fileNames) {
                 if (!name.endsWith(SingleChronicleQueue.SUFFIX))
                     continue;
@@ -225,8 +241,29 @@ class TableDirectoryListing extends AbstractCloseable implements DirectoryListin
                 min = Math.min(min, cycle);
                 max = Math.max(max, cycle);
             }
+            return new int[]{min, max};
         }
-        return new int[]{min, max};
+        if (first == null)
+            return new int[]{UNSET_MIN_CYCLE, UNSET_MAX_CYCLE};
+
+        long min = regularCycle(queueDir, first, fileNameToCycleFunction, foreignFileNames);
+        long max = first.equals(last) ? min : regularCycle(queueDir, last, fileNameToCycleFunction, foreignFileNames);
+        if (!first.equals(last) && (min == NO_FILE_CYCLE || max == NO_FILE_CYCLE)) {
+            final String[] sorted = Arrays.stream(fileNames)
+                    .filter(name -> name.endsWith(SingleChronicleQueue.SUFFIX)).sorted().toArray(String[]::new);
+            int left = 1, right = sorted.length - 2;
+            while (min == NO_FILE_CYCLE && left <= right)
+                min = regularCycle(queueDir, sorted[left++], fileNameToCycleFunction, foreignFileNames);
+            while (max == NO_FILE_CYCLE && left <= right)
+                max = regularCycle(queueDir, sorted[right--], fileNameToCycleFunction, foreignFileNames);
+        }
+        if (min == NO_FILE_CYCLE)
+            min = max;
+        if (min == NO_FILE_CYCLE)
+            return new int[]{UNSET_MIN_CYCLE, UNSET_MAX_CYCLE};
+        final int minCycle = requireCycle((int) min, "physical cycle");
+        final int maxCycle = requireCycle((int) (max == NO_FILE_CYCLE ? min : max), "physical cycle");
+        return new int[]{minCycle, maxCycle};
     }
 
     private static long regularCycle(File dir, String name, ToIntFunction<String> toCycle, Set<String> warned) {
