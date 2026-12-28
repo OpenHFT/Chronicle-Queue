@@ -1724,11 +1724,8 @@ public class SingleChronicleQueueTest extends QueueTestCommon {
             Thread.sleep(1);
 
             try (DocumentContext dc = tailer.readingDocument()) {
-                try (final SingleChronicleQueue build = builder(dir, wireType).rollCycle(HOURLY).build()) {
-                    String message = "dump: " + build.dump();
-                    assertTrue(message, dc.isPresent());
-                    assertEquals(message, "text", dc.wire().read("test").text());
-                }
+                assertTrue("The tailer should see the first document appended after toEnd()", dc.isPresent());
+                assertEquals("text", dc.wire().read("test").text());
             }
         }
     }
