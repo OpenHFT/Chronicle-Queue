@@ -29,6 +29,7 @@ import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.StandardOpenOption;
 import java.util.Objects;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -158,31 +159,41 @@ public class SingleTableStore<T extends Metadata> extends AbstractCloseable impl
         final String type = shared ? "shared" : "exclusive";
         final StandardOpenOption readOrWrite = shared ? StandardOpenOption.READ : StandardOpenOption.WRITE;
 
-        final long timeoutAt = System.currentTimeMillis() + timeoutMS;
-        final long startMs = System.currentTimeMillis();
+        final long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMS);
+        final long startNanos = System.nanoTime();
         try (final FileChannel channel = FileChannel.open(file.toPath(), readOrWrite)) {
-            for (int count = 1; System.currentTimeMillis() < timeoutAt; count++) {
-                try (FileLock fileLock = channel.tryLock(EXCLUSIVE_LOCK_START, EXCLUSIVE_LOCK_SIZE, shared)) {
+            for (int count = 1; ; count++) {
+                try (FileLock fileLock = tryLock(channel, shared, file, count, startNanos)) {
                     if (fileLock != null) {
                         return code.apply(target.get());
                     }
-                } catch (IOException | OverlappingFileLockException e) {
-                    // failed to acquire the lock, wait until other operation completes
-                    if (count > 9) {
-                        if (Jvm.isDebugEnabled(SingleTableStore.class)) {
-                            final long elapsedMs = System.currentTimeMillis() - startMs;
-                            final String message = "Failed to acquire " + type + " lock on the table store file. Retrying, file=" + file.getAbsolutePath() + ", count=" + count + ", elapsed=" + elapsedMs + " ms";
-                            Jvm.debug().on(SingleTableStore.class, "", new StackTrace(message));
-                        }
-                    }
                 }
-                int delay = Math.min(250, count * count);
-                Jvm.pause(delay);
+                final long remaining = timeoutNanos - (System.nanoTime() - startNanos);
+                if (remaining <= 0)
+                    break;
+                final long delay = Math.min(250L, (long) count * count);
+                Jvm.pause(Math.min(delay, TimeUnit.NANOSECONDS.toMillis(remaining)));
             }
         } catch (IOException e) {
             throw new IllegalStateException("Couldn't perform operation with " + type + " file lock", e);
         }
         throw new IllegalStateException("Unable to claim exclusive " + type + " lock on file " + file);
+    }
+
+    private static FileLock tryLock(FileChannel channel, boolean shared, File file,
+                                    int count, long startNanos) {
+        try {
+            return channel.tryLock(EXCLUSIVE_LOCK_START, EXCLUSIVE_LOCK_SIZE, shared);
+        } catch (IOException | OverlappingFileLockException unavailable) {
+            if (count > 9 && Jvm.isDebugEnabled(SingleTableStore.class)) {
+                final String type = shared ? "shared" : "exclusive";
+                final long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+                final String message = "Failed to acquire " + type + " lock on the table store file. Retrying, file="
+                        + file.getAbsolutePath() + ", count=" + count + ", elapsed=" + elapsedMs + " ms";
+                Jvm.debug().on(SingleTableStore.class, "", new StackTrace(message));
+            }
+            return null;
+        }
     }
 
     @NotNull
