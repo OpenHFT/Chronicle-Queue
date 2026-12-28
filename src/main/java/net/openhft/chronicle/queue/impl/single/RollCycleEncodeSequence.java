@@ -21,6 +21,9 @@ class RollCycleEncodeSequence implements Sequence {
     static boolean defaultVerifyWritePosition() {
         return Jvm.getBoolean(VERIFY_WRITE_POSITION);
     }
+    // TODO QUEUE-190: In 2027.x, use indexed lookup by default for verified sparse tails.
+    static final String SPARSE_TAIL_LOOKUP = "chronicle.queue.sparseTailLookup";
+    final boolean indexedTailLookup = verifyWritePosition && "indexed".equals(Jvm.getProperty(SPARSE_TAIL_LOOKUP));
     private final TwoLongValue writePositionAndSequence;
     private final int cycleShift;
     private final long sequenceMask;
@@ -110,9 +113,16 @@ class RollCycleEncodeSequence implements Sequence {
     long getSequenceAt(long position) {
         if (!verifyWritePosition)
             return getSequence(position);
-        if (position > (-1L >>> cycleShift))
+        return getSequenceAt(position, 0, 0);
+    }
+
+    long getSequenceAt(long position, long indexedPosition, long indexedSequence) {
+        // The tracker's low bits are unique within one position period of the indexed record.
+        if (position < indexedPosition || position - indexedPosition > (-1L >>> cycleShift))
             return Sequence.NOT_FOUND;
         long sequence = getSequence(position);
+        if (sequence >= 0 && sequence < indexedSequence)
+            return Sequence.NOT_FOUND;
         if (sequence >= 0 && writePositionAndSequence.getVolatileValue() != position)
             return Sequence.NOT_FOUND_RETRY;
         return sequence;

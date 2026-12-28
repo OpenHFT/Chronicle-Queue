@@ -632,16 +632,25 @@ class SCQIndexing extends AbstractCloseable implements Indexing, Demarshallable,
         linearScanByPositionCount++;
         assert toPosition >= 0;
         Bytes<?> bytes = wire.bytes();
-        long i;
-
-        // Optimized path if the `toPosition` is the last written position.
         long lastAddress = writePosition.getVolatileValue();
-        long lastIndex = useLastSequenceShortcut
-                ? this.sequence.getSequenceAt(lastAddress)
-                : Sequence.NOT_FOUND;
-
-        i = calculateInitialValue(toPosition, indexOfNext, startAddress, bytes,
-                lastAddress, lastIndex, useLastSequenceShortcut);
+        boolean useTracker;
+        long lastIndex;
+        if (!useLastSequenceShortcut) {
+            useTracker = false;
+            lastIndex = Sequence.NOT_FOUND;
+        } else if (sequence.indexedTailLookup) {
+            useTracker = lastAddress > startAddress && (toPosition == lastAddress || toPosition == Long.MAX_VALUE);
+            lastIndex = useTracker ? sequence.getSequenceAt(lastAddress, startAddress, indexOfNext) : Sequence.NOT_FOUND;
+        } else {
+            lastIndex = sequence.getSequenceAt(lastAddress);
+            useTracker = lastAddress > 0 && toPosition == lastAddress;
+        }
+        if (useTracker && lastIndex >= 0) {
+            startAddress = lastAddress;
+            indexOfNext = lastIndex;
+        }
+        bytes.readPositionUnlimited(startAddress);
+        long i = indexOfNext - 1;
 
         // Scan through the entries until the target position is found or exceeded.
         while (bytes.readPosition() <= toPosition) {
@@ -693,36 +702,7 @@ class SCQIndexing extends AbstractCloseable implements Indexing, Demarshallable,
     }
 
     /**
-     * Calculates the initial index value to start scanning from, based on whether
-     * the target position is the last written position or a known earlier position.
-     *
-     * @param toPosition   The target position in the wire.
-     * @param indexOfNext  The index of the next known entry.
-     * @param startAddress The starting address for the scan.
-     * @param bytes        The bytes object associated with the wire.
-     * @param lastAddress  The address of the last written entry.
-     * @param lastIndex    The index of the last written entry.
-     * @return The starting index for the scan.
-     */
-    private long calculateInitialValue(long toPosition,
-                                       long indexOfNext,
-                                       long startAddress,
-                                       Bytes<?> bytes,
-                                       long lastAddress,
-                                       long lastIndex,
-                                       boolean useLastSequenceShortcut) {
-        if (useLastSequenceShortcut && lastAddress > 0 && toPosition == lastAddress
-                && lastIndex != Sequence.NOT_FOUND && lastIndex != Sequence.NOT_FOUND_RETRY) {
-            bytes.readPositionUnlimited(toPosition);
-            return lastIndex - 1;
-        } else {
-            bytes.readPositionUnlimited(startAddress);
-            return indexOfNext - 1;
-        }
-    }
 
-    /**
-     * Throws an exception if an index is requested for an entry that hasn't been written yet.
      *
      * @param toPosition   The target position in the wire.
      * @param startAddress The starting address for the scan.
