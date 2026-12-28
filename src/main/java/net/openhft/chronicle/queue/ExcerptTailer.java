@@ -89,7 +89,16 @@ public interface ExcerptTailer extends ExcerptCommon<ExcerptTailer>, Marshallabl
      * A backward tailer positioned on an existing record keeps its next record when the requested
      * cycle file is missing.
      * <p>
-     * If the index is not a valid index, the operation is undefined.
+     * When this returns {@code false}, the tailer is left as follows:
+     * <ul>
+     *     <li>an index after the last one in the last cycle: the tailer waits for that index, and reads it once it is written</li>
+     *     <li>one after the last index of a cycle which has rolled: the tailer moves to the start of the next cycle</li>
+     *     <li>any other index, e.g. a negative one, one in a cycle which is not present, or one further beyond the end of
+     *     a cycle which has rolled: the tailer continues reading from its previous position (note that seeking a missing
+     *     cycle may report {@link TailerState#CYCLE_NOT_FOUND} until the next read, and if a previously open cycle file
+     *     is no longer available during restoration the tailer resets to {@link TailerState#UNINITIALISED} with
+     *     {@link #cycle()} set to {@link Integer#MIN_VALUE})</li>
+     * </ul>
      *
      * @param index to move to.
      * @return if this is a valid index.
