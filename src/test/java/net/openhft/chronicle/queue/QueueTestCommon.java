@@ -268,7 +268,8 @@ public class QueueTestCommon {
                 "Overriding roll length from existing metadata",
                 " was 3600000",
                 " overriding to 86400000   ",
-                "does not free direct memory")) {
+                "does not free direct memory",
+                "Large queue blockSize=")) {
             ignoreException(msg);
         }
     }

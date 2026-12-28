@@ -205,6 +205,7 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                 builder.readOnly(metaStore.readOnly());
             }
             readOnly = builder.readOnly();
+            RamBackedQueueWarning.warn(path.toPath(), blockSize, readOnly);
             appenderListener = builder.appenderListener();
             contextListenerState = builder.contextListenerState();
 
