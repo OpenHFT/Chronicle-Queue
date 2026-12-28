@@ -36,6 +36,7 @@ import org.jetbrains.annotations.Nullable;
 import java.io.*;
 import java.security.SecureRandom;
 import java.text.ParseException;
+import java.time.DateTimeException;
 import java.time.ZoneId;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -950,6 +951,14 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
         return pool.listCyclesBetween(lowerCycle, upperCycle);
     }
 
+    NavigableSet<Long> listFreshPhysicalCycles() {
+        return storeSupplier.freshPhysicalCycles();
+    }
+
+    void evictCachedCycleMapping(int cycle) {
+        storeSupplier.evictCycleMapping(cycle);
+    }
+
     /**
      * Adds a {@link Closeable} listener that will be closed when this queue is closed.
      *
@@ -1135,6 +1144,10 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
         return directoryListing.getMinCreatedCycle();
     }
 
+    int firstPublishedCycleWithoutRefresh() {
+        return directoryListing.getMinCreatedCycle();
+    }
+
     /**
      * allows the appenders to inform the queue that they have rolled
      *
@@ -1168,6 +1181,10 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
      */
     int lastPublishedCycle() {
         return directoryListing.getMaxCreatedCycle();
+    }
+
+    boolean cycleFileExists(final int cycle) {
+        return dateCache.resourceFor(cycle).path.isFile();
     }
 
     /**
@@ -1394,16 +1411,21 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
     private static final class CachedCycleTree {
         private final long directoryModCount;
         private final NavigableMap<Long, File> cachedCycleTree;
+        private final NavigableSet<Long> cachedCycles;
 
         /**
          * Constructs a CachedCycleTree with the specified directory modification count and cached cycle tree.
          *
          * @param directoryModCount the modification count of the directory
          * @param cachedCycleTree   the cached map of cycles to files
+         * @param cachedCycles      the parsed Queue cycles represented by the files
          */
-        CachedCycleTree(final long directoryModCount, final NavigableMap<Long, File> cachedCycleTree) {
+        CachedCycleTree(final long directoryModCount,
+                        final NavigableMap<Long, File> cachedCycleTree,
+                        final NavigableSet<Long> cachedCycles) {
             this.directoryModCount = directoryModCount;
             this.cachedCycleTree = cachedCycleTree;
+            this.cachedCycles = cachedCycles;
         }
     }
 
@@ -1472,8 +1494,17 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                 try {
                     mappedBytes = mappedFileCache.get(path);
                 } catch (FileNotFoundException e) {
+                    if (!java.nio.file.Files.notExists(path.toPath()))
+                        throw e;
+                    if (createStrategy != CreateStrategy.CREATE)
+                        return null;
                     createFile(path);
                     mappedBytes = mappedFileCache.get(path);
+                }
+                if (createStrategy == CreateStrategy.REINITIALIZE_EXISTING && !path.isFile()) {
+                    mappedBytes.close();
+                    mappedFileCache.remove(path);
+                    return null;
                 }
                 mappedBytes.singleThreadedCheckDisabled(true);
                 mappedBytes.chunkCount(chunkCount);
@@ -1646,7 +1677,7 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
          * @return a NavigableMap of cycle numbers and their corresponding files
          */
         @NotNull
-        private NavigableMap<Long, File> cycleTree(final boolean force) {
+        private CachedCycleTree cycleTreeSnapshot(final boolean force) {
 
             final File parentFile = path;
 
@@ -1660,13 +1691,29 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
 
                 final RollingResourcesCache dateCache = SingleChronicleQueue.this.dateCache;
                 final NavigableMap<Long, File> tree = new TreeMap<>();
+                final NavigableSet<Long> cycles = new TreeSet<>();
 
                 final File[] files = parentFile.listFiles((File file) -> file.getPath().endsWith(SUFFIX));
-                if (files != null)
-                    for (File file : files)
-                        tree.put(dateCache.toLong(file), file);
+                if (files != null) {
+                    for (File file : files) {
+                        final String rollName = fileToText().apply(file);
+                        final int cycle = dateCache.parseCount(rollName);
+                        final String canonicalName = dateCache.resourceFor(cycle).text;
+                        if (!rollName.equals(canonicalName))
+                            throw new DateTimeException("Non-canonical roll name " + rollName
+                                    + "; cycle " + cycle + " is " + canonicalName);
+                        // Exact canonical inversion makes distinct physical names mapping to one cycle impossible.
+                        cycles.add((long) cycle);
 
-                cachedValue = new CachedCycleTree(directoryModCount, tree);
+                        final long orderingKey = dateCache.toLong(file);
+                        final File previous = tree.put(orderingKey, file);
+                        if (previous != null)
+                            throw new IllegalStateException("Roll files resolve to the same ordering key "
+                                    + orderingKey + ": " + previous + " and " + file);
+                    }
+                }
+
+                cachedValue = new CachedCycleTree(directoryModCount, tree, cycles);
 
                 while (true) {
                     final CachedCycleTree existing = cachedTree.get();
@@ -1682,7 +1729,20 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                 }
             }
 
-            return cachedValue.cachedCycleTree;
+            return cachedValue;
+        }
+
+        @NotNull
+        private NavigableMap<Long, File> cycleTree(final boolean force) {
+            return cycleTreeSnapshot(force).cachedCycleTree;
+        }
+
+        private NavigableSet<Long> freshPhysicalCycles() {
+            return new TreeSet<>(cycleTreeSnapshot(true).cachedCycles);
+        }
+
+        private void evictCycleMapping(int cycle) {
+            mappedFileCache.remove(dateCache.resourceFor(cycle).path);
         }
 
         /**
@@ -1764,12 +1824,14 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
         public NavigableSet<Long> cycles(int lowerCycle, int upperCycle) {
             throwExceptionIfClosed();
 
-            final NavigableMap<Long, File> tree = cycleTree(false);
-            final Long lowerKey = toKey(lowerCycle, "lowerCycle");
-            final Long upperKey = toKey(upperCycle, "upperCycle");
-            assert lowerKey != null;
-            assert upperKey != null;
-            return tree.subMap(lowerKey, true, upperKey, true).navigableKeySet();
+            final NavigableSet<Long> cycles = cycleTreeSnapshot(false).cachedCycles;
+            final NavigableSet<Long> selected = new TreeSet<>(
+                    cycles.subSet((long) lowerCycle, true, (long) upperCycle, true));
+            if (!selected.contains((long) lowerCycle) || !dateCache.resourceFor(lowerCycle).path.exists())
+                throw new IllegalStateException("file not found for lowerCycle=" + lowerCycle);
+            if (!selected.contains((long) upperCycle) || !dateCache.resourceFor(upperCycle).path.exists())
+                throw new IllegalStateException("file not found for upperCycle=" + upperCycle);
+            return selected;
         }
 
         /**
@@ -1786,18 +1848,5 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
             return !store.isClosed() && cycle >= directoryListing.getMinCreatedCycle() && cycle <= directoryListing.getMaxCreatedCycle();
         }
 
-        /**
-         * Converts a cycle number to a key used in the cycle tree.
-         *
-         * @param cyle the cycle number
-         * @param m    the label to use in case of an error
-         * @return the key for the cycle tree
-         */
-        private Long toKey(int cyle, String m) {
-            final File file = dateCache.resourceFor(cyle).path;
-            if (!file.exists())
-                throw new IllegalStateException("'file not found' for the " + m + ", file=" + file);
-            return dateCache.toLong(file);
-        }
     }
 }
