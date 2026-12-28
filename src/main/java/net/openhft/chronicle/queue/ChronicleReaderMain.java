@@ -3,6 +3,8 @@
  */
 package net.openhft.chronicle.queue;
 
+import net.openhft.chronicle.queue.impl.single.SingleChronicleQueue;
+import net.openhft.chronicle.queue.impl.table.SingleTableStore;
 import net.openhft.chronicle.queue.reader.ChronicleReader;
 import net.openhft.chronicle.queue.reader.ContentBasedLimiter;
 import net.openhft.chronicle.wire.AbstractTimestampLongConverter;
@@ -10,6 +12,7 @@ import net.openhft.chronicle.wire.WireType;
 import org.apache.commons.cli.*;
 import org.jetbrains.annotations.NotNull;
 
+import java.io.File;
 import java.io.PrintWriter;
 import java.lang.reflect.InvocationTargetException;
 import java.nio.file.Paths;
@@ -221,8 +224,24 @@ public class ChronicleReaderMain {
             chronicleReader.withLimiterArg(commandLine.getOptionValue("cblArg"));
         }
         if (commandLine.hasOption("named")) {
-            chronicleReader.withTailerId(commandLine.getOptionValue("named"));
+            // the position of a named tailer is stored in the queue, so the queue has to be writable
+            checkHasQueueFiles(new File(commandLine.getOptionValue('d')));
+            chronicleReader.withTailerId(commandLine.getOptionValue("named")).withReadOnly(false);
         }
+    }
+
+    /**
+     * Opening a queue for writing creates its metadata, so don't do this for a directory which isn't a queue.
+     */
+    private static void checkHasQueueFiles(final File dir) {
+        // a path which isn't a directory is checked when the queue is opened
+        if (!dir.isDirectory())
+            return;
+        final String[] names = dir.list((d, name) ->
+                name.endsWith(SingleChronicleQueue.SUFFIX) || name.endsWith(SingleTableStore.SUFFIX));
+        if (names == null || names.length == 0)
+            throw new IllegalArgumentException(String.format("Directory '%s' is not a queue, it has no %s or %s file",
+                    dir.getAbsolutePath(), SingleChronicleQueue.SUFFIX, SingleTableStore.SUFFIX));
     }
 
     /**
@@ -254,7 +273,7 @@ public class ChronicleReaderMain {
         addOption(options, "x", "max-results", true, "Limit the number of results to output", false);
         addOption(options, "cbl", "content-based-limiter", true, "Specify a content-based limiter", false);
         addOption(options, "cblArg", "content-based-limiter-argument", true, "Specify an argument for use by the content-based limiter", false);
-        addOption(options, "named", "named", true, "Named tailer ID", false);
+        addOption(options, "named", "named", true, "Named tailer ID. Reads on from the stored position and moves it", false);
         return options;
     }
 }

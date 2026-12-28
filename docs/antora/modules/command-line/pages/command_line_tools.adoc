@@ -210,7 +210,7 @@ usage: ChronicleReaderMain [-a <binary-arg>] [-b <binary-search>] [-cbl <content
  -l                                         Squash each output message into a single line
  -m <max-history>                           Show this many records from the end of the data set
  -n <from-index>                            Start reading from this index (e.g. 0x123ABE)
- -named <named>                             Named tailer ID
+ -named <named>                             Named tailer ID. Reads on from the stored position and moves it
  -r <as-method-reader>                      Use when reading from a queue generated using a MethodWriter
  --raw-utf8                                 Read each data record as raw UTF-8 text
  -s                                         Display index

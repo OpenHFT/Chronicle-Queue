@@ -11,10 +11,11 @@ import org.jetbrains.annotations.NotNull;
 import org.junit.Test;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.PrintStream;
+import java.nio.file.Files;
 
-import static org.junit.Assert.assertSame;
-import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.*;
 
 public class ChronicleReaderMainCliTest extends QueueTestCommon {
 
@@ -81,6 +82,50 @@ public class ChronicleReaderMainCliTest extends QueueTestCommon {
         assertTrue(out.contains("second"));
         assertTrue(out.contains("third"));
         assertTrue("Start index should skip earlier entries", !out.contains("first"));
+    }
+
+    @Test
+    public void namedTailerReadsOnFromItsStoredPosition() {
+        final java.io.File dir = getTmpDir();
+        try (ChronicleQueue queue = SingleChronicleQueueBuilder.binary(dir).testBlockSize().build();
+             ExcerptAppender appender = queue.createAppender();
+             ExcerptTailer tailer = queue.createTailer("bob")) {
+            appender.writeText("first");
+            appender.writeText("second");
+            appender.writeText("third");
+            assertEquals("first", tailer.readText());
+        }
+
+        final PrintStream originalOut = System.out;
+        final ByteArrayOutputStream capture = new ByteArrayOutputStream();
+        System.setOut(new PrintStream(capture));
+        try {
+            new ChronicleReaderMain().run(new String[]{"-d", dir.getAbsolutePath(), "-named", "bob", "-x", "1"});
+        } finally {
+            System.setOut(originalOut);
+        }
+
+        final String out = capture.toString();
+        assertFalse(out, out.contains("first"));
+        assertTrue(out, out.contains("second"));
+        assertFalse(out, out.contains("third"));
+
+        try (ChronicleQueue queue = SingleChronicleQueueBuilder.binary(dir).testBlockSize().build();
+             ExcerptTailer tailer = queue.createTailer("bob")) {
+            assertEquals("third", tailer.readText());
+        }
+    }
+
+    @Test
+    public void namedTailerRefusesADirectoryWithoutAQueue() throws IOException {
+        final java.io.File dir = getTmpDir();
+        assertTrue(dir.mkdirs());
+        Files.write(new java.io.File(dir, "a.csv").toPath(), new byte[]{'a'});
+
+        final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () ->
+                new ChronicleReaderMain().run(new String[]{"-d", dir.getAbsolutePath(), "-named", "bob"}));
+        assertTrue(e.getMessage(), e.getMessage().contains("is not a queue"));
+        assertArrayEquals(new String[]{"a.csv"}, dir.list());
     }
 
     @Test
