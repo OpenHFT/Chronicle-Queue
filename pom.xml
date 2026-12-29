@@ -403,6 +403,19 @@
 
     <profiles>
         <profile>
+            <id>build-all-wire</id>
+            <activation>
+                <property>
+                    <name>build-all</name>
+                    <value>true</value>
+                </property>
+            </activation>
+            <properties>
+                <!-- Build All installs Chronicle-Wire from the aggregate checkout rather than the released snapshot. -->
+                <chronicle.wire.version>2026.13-SNAPSHOT</chronicle.wire.version>
+            </properties>
+        </profile>
+        <profile>
             <id>sonar</id>
             <build>
                 <plugins>
