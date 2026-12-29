@@ -420,6 +420,8 @@ class StoreTailer extends AbstractCloseable
                 final Bytes<?> bytes = wire.bytes();
                 final long savedPos = bytes.readPosition();
                 bytes.readLimitToCapacity();
+                beginReadOperation();
+                boolean keepOperationOpen = false;
                 try {
                     final WireIn.HeaderType headerType = wire.readDataHeader(false);
                     if (headerType == WireIn.HeaderType.NONE) {
@@ -432,24 +434,16 @@ class StoreTailer extends AbstractCloseable
                             return INSTANCE;
                         }
                     } else if (headerType == WireIn.HeaderType.DATA) {
-                        beginReadOperation();
-                        boolean keepOperationOpen = false;
-                        try {
-                            context.metaData(false);
-                            inACycleFound(bytes);
-                            if (context.present(true)) {
-                                context.setStart(bytes.readPosition() - 4);
-                                readingDocumentFound = true;
-                                this.lastReadIndex = this.index();
-                                keepOperationOpen = true;
-                                return context;
-                            }
-                            return INSTANCE;
-                        } finally {
-                            if (!keepOperationOpen) {
-                                endReadOperation();
-                            }
+                        context.metaData(false);
+                        inACycleFound(bytes);
+                        if (context.present(true)) {
+                            context.setStart(bytes.readPosition() - 4);
+                            readingDocumentFound = true;
+                            this.lastReadIndex = this.index();
+                            keepOperationOpen = true;
+                            return context;
                         }
+                        return INSTANCE;
                     } else if (headerType == WireIn.HeaderType.EOF) {
                         state = TailerState.END_OF_CYCLE;
                     } else {
@@ -472,6 +466,10 @@ class StoreTailer extends AbstractCloseable
                         throw cise;
                     }
                     throw e;
+                } finally {
+                    if (!keepOperationOpen) {
+                        endReadOperation();
+                    }
                 }
             }
         }
