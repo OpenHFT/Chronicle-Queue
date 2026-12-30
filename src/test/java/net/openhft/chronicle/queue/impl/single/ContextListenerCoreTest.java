@@ -1501,6 +1501,11 @@ public class ContextListenerCoreTest extends QueueTestCommon {
             assertFalse("close() must wait while callback is active", closeFinished.await(150, TimeUnit.MILLISECONDS));
             assertFalse("queue must remain open while callback is active", queue.isClosed());
 
+            // After the callback returns, the interrupted closer may still find its document open.
+            ignoreException(key -> key.clazz() == SingleChronicleQueue.class
+                            && ("Interrupted while waiting for 1 active document operation(s) to complete before closing queue "
+                            + queue.file() + "; deferring queue teardown").equals(key.message()),
+                    "interrupted close of the callback's active document");
             closerThread.get().interrupt();
             assertFalse("interrupted close() must still wait for active callback",
                     closeFinished.await(100, TimeUnit.MILLISECONDS));

@@ -1399,8 +1399,12 @@ public class SingleChronicleQueue extends AbstractCloseable implements RollingCh
                         closeDrainLock.wait(waitMs, waitNs);
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
+                        // The writer may have finished while the closer was reacquiring the lock.
+                        final int active = countOtherThreadActiveOperations(caller);
+                        if (active == 0)
+                            break;
                         Jvm.warn().on(getClass(), "Interrupted while waiting for "
-                                + countOtherThreadActiveOperations(caller)
+                                + active
                                 + " active document operation(s) to complete before closing queue " + path
                                 + "; deferring queue teardown");
                         queueTeardownDeferred = true;
