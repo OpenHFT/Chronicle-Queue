@@ -553,6 +553,10 @@
         <profile>
             <id>build-all-wire</id>
             <activation>
+                <!-- Standalone TeamCity snapshots also set build-all. Only the Build All checkout has this manifest. -->
+                <file>
+                    <exists>../OpenHFT.repos</exists>
+                </file>
                 <property>
                     <name>build-all</name>
                     <value>true</value>
