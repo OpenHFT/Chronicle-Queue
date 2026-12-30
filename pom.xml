@@ -20,6 +20,7 @@
     <name>OpenHFT/Chronicle Queue</name>
     <description>Java library for persisted low latency messaging (Java 8+)</description>
     <properties>
+        <chronicle.wire.version>2026.12-SNAPSHOT</chronicle.wire.version>
         <zero.cost.assertions>disabled</zero.cost.assertions>
         <!-- Define the target coverage thresholds as properties -->
         <jacoco.line.coverage>0.780</jacoco.line.coverage>
@@ -65,6 +66,7 @@
         <dependency>
             <groupId>net.openhft</groupId>
             <artifactId>chronicle-wire</artifactId>
+            <version>${chronicle.wire.version}</version>
         </dependency>
 
         <dependency>
@@ -400,6 +402,23 @@
     </build>
 
     <profiles>
+        <profile>
+            <id>build-all-wire</id>
+            <activation>
+                <!-- Standalone TeamCity snapshots also set build-all. Only the Build All checkout has this manifest. -->
+                <file>
+                    <exists>../OpenHFT.repos</exists>
+                </file>
+                <property>
+                    <name>build-all</name>
+                    <value>true</value>
+                </property>
+            </activation>
+            <properties>
+                <!-- Build All installs Chronicle-Wire from the aggregate checkout rather than the released snapshot. -->
+                <chronicle.wire.version>2026.13-SNAPSHOT</chronicle.wire.version>
+            </properties>
+        </profile>
         <profile>
             <id>sonar</id>
             <build>
