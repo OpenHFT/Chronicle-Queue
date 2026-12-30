@@ -44,8 +44,8 @@ import java.util.stream.IntStream;
 
 import static java.lang.Long.toHexString;
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeFalse;
 
@@ -361,12 +361,14 @@ public class TestDeleteQueueFile extends QueueTestCommon {
                 Jvm.startup().on(TestDeleteQueueFile.class, "Deleting from " + deletedUpTo + " to " + (deletedUpTo + CYCLES_TO_DELETE_PER_ITERATION));
                 final int cyclesThisIteration = Math.min(CYCLES_TO_DELETE_PER_ITERATION,
                         queueWithCycleDetails.rollCycles.size() - 1);
-                for (int i = 0; i < cyclesThisIteration; i++) {
-                    final RollCycleDetails rollCycleDetails = queueWithCycleDetails.rollCycles.remove(0);
-                    Files.delete(Paths.get(rollCycleDetails.filename));
-                    deletedUpTo++;
+                synchronized (queueWithCycleDetails) {
+                    for (int i = 0; i < cyclesThisIteration; i++) {
+                        final RollCycleDetails rollCycleDetails = queueWithCycleDetails.rollCycles.remove(0);
+                        Files.delete(Paths.get(rollCycleDetails.filename));
+                        deletedUpTo++;
+                    }
+                    queueWithCycleDetails.queue.refreshDirectoryListing();
                 }
-                queueWithCycleDetails.queue.refreshDirectoryListing();
                 Jvm.pause(1_000);
             }
         } catch (IOException e) {
@@ -381,11 +383,13 @@ public class TestDeleteQueueFile extends QueueTestCommon {
             while (queueWithCycleDetails.rollCycles.size() > 1) {
                 // Choose only among historical rolls; the final entry is the published/current roll.
                 final int index = ThreadLocalRandom.current().nextInt(0, queueWithCycleDetails.rollCycles.size() - 1);
-                final RollCycleDetails rollCycleDetails = queueWithCycleDetails.rollCycles.remove(index);
-                deleted++;
-                Jvm.startup().on(TestDeleteQueueFile.class, "Deleting " + rollCycleDetails.rollCycle + ": " + rollCycleDetails.filename + " (" + deleted + "/" + numberOfCycles + "), firstIndex=" + toHexString(rollCycleDetails.firstIndex) + ", lastIndex=" + toHexString(rollCycleDetails.lastIndex));
-                Files.delete(Paths.get(rollCycleDetails.filename));
-                queueWithCycleDetails.queue.refreshDirectoryListing();
+                synchronized (queueWithCycleDetails) {
+                    final RollCycleDetails rollCycleDetails = queueWithCycleDetails.rollCycles.remove(index);
+                    deleted++;
+                    Jvm.startup().on(TestDeleteQueueFile.class, "Deleting " + rollCycleDetails.rollCycle + ": " + rollCycleDetails.filename + " (" + deleted + "/" + numberOfCycles + "), firstIndex=" + toHexString(rollCycleDetails.firstIndex) + ", lastIndex=" + toHexString(rollCycleDetails.lastIndex));
+                    Files.delete(Paths.get(rollCycleDetails.filename));
+                    queueWithCycleDetails.queue.refreshDirectoryListing();
+                }
                 Jvm.pause(20);
             }
         } catch (IOException e) {
@@ -459,12 +463,16 @@ public class TestDeleteQueueFile extends QueueTestCommon {
         public void run() {
             try {
                 while (running.get()) {
-                    try (final ExcerptTailer tailer = queueWithCycleDetails.queue.createTailer().direction(direction)) {
-                        if (direction == TailerDirection.BACKWARD) {
+                    // An unnamed tailer seeks the first roll during construction.
+                    // Open between deletion batches, then race the reads against retention.
+                    final ExcerptTailer opened;
+                    synchronized (queueWithCycleDetails) {
+                        opened = queueWithCycleDetails.queue.createTailer();
+                    }
+                    try (ExcerptTailer tailer = opened) {
+                        tailer.direction(direction);
+                        if (direction == TailerDirection.BACKWARD)
                             tailer.toEnd();
-                        } else {
-                            tailer.toStart();
-                        }
                         logIterationStart(tailer);
                         int cyclesRead = 0;
                         long lastReadIndex = -5;
