@@ -20,7 +20,8 @@
     <name>OpenHFT/Chronicle Queue</name>
     <description>Java library for persisted low latency messaging (Java 8+)</description>
     <properties>
-        <chronicle.wire.version>2026.12-SNAPSHOT</chronicle.wire.version>
+        <!-- QUEUE-144 needs Wire #1330 until ContextListener reaches the shared snapshot. -->
+        <chronicle.wire.version>2026.12-peter-lawrey-pr1330-83a8c5f4c-271226-SNAPSHOT</chronicle.wire.version>
         <zero.cost.assertions>disabled</zero.cost.assertions>
         <!-- Each reused test fork shares a bounded heap; leave room for native and mapped storage. -->
         <queue.test.heapSize>1g</queue.test.heapSize>
