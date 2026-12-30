@@ -10,17 +10,18 @@ import net.openhft.chronicle.queue.impl.TableStore;
 import org.junit.Test;
 
 import java.io.File;
+import java.nio.BufferOverflowException;
+import java.nio.BufferUnderflowException;
 import java.util.Arrays;
 
 import static org.junit.Assert.*;
 
 /**
- * The longest key a table store accepts after its first record is 248 bytes, and callers which
- * store their own names as keys depend on it. The reservation made for a new record has to cover
- * the key and the 8 bytes of its value, as mapped bytes refuse a write which ends past the limit.
+ * A 248-byte key must fit at every record alignment. Whether the next byte fits depends
+ * on the padding and how Bytes checks the end of the write.
  */
 public class SingleTableStoreLongKeyTest extends QueueTestCommon {
-    private static final int LONGEST_KEY = 248;
+    private static final int SUPPORTED_KEY_LENGTH = 248;
 
     private static String keyOfLength(int length) {
         char[] chars = new char[length];
@@ -29,7 +30,7 @@ public class SingleTableStoreLongKeyTest extends QueueTestCommon {
     }
 
     @Test
-    public void longestKeyIsStoredWhereverItsRecordStarts() {
+    public void supportedKeyIsStoredWhereverItsRecordStarts() {
         File dir = getTmpDir();
         assertTrue(dir.mkdirs());
         // the earlier key moves the start of the record, and so the padding before its value
@@ -40,13 +41,13 @@ public class SingleTableStoreLongKeyTest extends QueueTestCommon {
                 try (LongValue value = table.acquireValueFor(earlierKey, 1)) {
                     assertEquals(1, value.getValue());
                 }
-                try (LongValue value = table.acquireValueFor(keyOfLength(LONGEST_KEY), 42)) {
+                try (LongValue value = table.acquireValueFor(keyOfLength(SUPPORTED_KEY_LENGTH), 42)) {
                     assertEquals(42, value.getValue());
                 }
             }
             BackgroundResourceReleaser.releasePendingResources();
             try (TableStore<Metadata.NoMeta> table = SingleTableBuilder.binary(file, Metadata.NoMeta.INSTANCE).build();
-                 LongValue value = table.acquireValueFor(keyOfLength(LONGEST_KEY), -1)) {
+                 LongValue value = table.acquireValueFor(keyOfLength(SUPPORTED_KEY_LENGTH), -1)) {
                 assertEquals("earlier key length " + earlier, 42, value.getValue());
             }
             BackgroundResourceReleaser.releasePendingResources();
@@ -54,7 +55,7 @@ public class SingleTableStoreLongKeyTest extends QueueTestCommon {
     }
 
     @Test
-    public void longerKeyIsRefused() {
+    public void keyLargerThanRecordReservationIsRefused() {
         File dir = getTmpDir();
         assertTrue(dir.mkdirs());
         File file = new File(dir, "too-long.cq4t");
@@ -62,7 +63,13 @@ public class SingleTableStoreLongKeyTest extends QueueTestCommon {
             try (LongValue value = table.acquireValueFor("earlier", 1)) {
                 assertEquals(1, value.getValue());
             }
-            assertThrows(RuntimeException.class, () -> table.acquireValueFor(keyOfLength(LONGEST_KEY + 1), 42));
+            // The key alone exceeds the entire reservation, irrespective of padding.
+            String tooLong = keyOfLength(256 + Long.BYTES + 1);
+            // If it is accepted unexpectedly, close the binding before the assertion fails.
+            RuntimeException failure = assertThrows(RuntimeException.class,
+                    () -> table.acquireValueFor(tooLong, 42).close());
+            // Bytes can detect the limit while writing the key or when binding the value.
+            assertTrue(failure.toString(), failure instanceof BufferOverflowException || failure instanceof BufferUnderflowException);
         }
     }
 }
