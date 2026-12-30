@@ -5,6 +5,7 @@ package net.openhft.chronicle.queue.impl.single;
 
 import net.openhft.chronicle.bytes.Bytes;
 import net.openhft.chronicle.core.Jvm;
+import net.openhft.chronicle.core.OS;
 import net.openhft.chronicle.core.io.BackgroundResourceReleaser;
 import net.openhft.chronicle.core.time.SetTimeProvider;
 import net.openhft.chronicle.queue.ExcerptAppender;
@@ -22,6 +23,7 @@ import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -242,6 +244,22 @@ class OfflineQueueForkRepairTest {
         assertEquals(java.util.Collections.singletonList("common-0"), readAll(dir, time, null));
     }
 
+    private static void moveOfflineDirectory(Path source, Path target) throws IOException {
+        BackgroundResourceReleaser.releasePendingResources();
+        // Windows can still be closing a mapped file when the directory move starts.
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        for (;;) {
+            try {
+                Files.move(source, target);
+                return;
+            } catch (AccessDeniedException denied) {
+                if (!OS.isWindows() || System.nanoTime() >= deadline)
+                    throw denied;
+                Jvm.pause(10);
+            }
+        }
+    }
+
     @Test
     void pendingIntentBlocksNormalQueueOpenAndResumesOnRelocatedDirectory() throws Exception {
         final SetTimeProvider time = new SetTimeProvider(START_MS);
@@ -256,7 +274,7 @@ class OfflineQueueForkRepairTest {
         assertThrows(IllegalStateException.class, () -> open(dir, time));
 
         final File relocated = tmp.resolve("relocate-moved").toFile();
-        Files.move(dir.toPath(), relocated.toPath());
+        moveOfflineDirectory(dir.toPath(), relocated.toPath());
         final OfflineQueueForkRepairer.RepairResult result = OfflineQueueForkRepairer.resumePending(relocated);
         assertTrue(result.resumed());
         assertEquals(relocated.getAbsoluteFile(), result.queueDir());
