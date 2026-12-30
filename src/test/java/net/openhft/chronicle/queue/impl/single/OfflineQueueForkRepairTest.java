@@ -4,11 +4,14 @@
 package net.openhft.chronicle.queue.impl.single;
 
 import net.openhft.chronicle.bytes.Bytes;
+import net.openhft.chronicle.core.Jvm;
+import net.openhft.chronicle.core.io.BackgroundResourceReleaser;
 import net.openhft.chronicle.core.time.SetTimeProvider;
 import net.openhft.chronicle.queue.ExcerptAppender;
 import net.openhft.chronicle.queue.ExcerptTailer;
 import net.openhft.chronicle.queue.RollCycles;
 import net.openhft.chronicle.wire.DocumentContext;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -16,9 +19,12 @@ import org.junit.jupiter.params.provider.EnumSource;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -37,6 +43,27 @@ class OfflineQueueForkRepairTest {
 
     @TempDir
     Path tmp;
+
+    @AfterEach
+    void releaseQueueMappings() {
+        // JUnit deletes the temporary directory immediately after this callback.
+        BackgroundResourceReleaser.releasePendingResources();
+    }
+
+    private static void awaitRepairLockRelease(File dir) throws IOException {
+        Path lockFile = dir.toPath().resolve("fork-repair.lock");
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        try (FileChannel channel = FileChannel.open(lockFile, StandardOpenOption.WRITE)) {
+            do {
+                try (FileLock lock = channel.tryLock()) {
+                    if (lock != null)
+                        return;
+                }
+                Jvm.pause(10);
+            } while (System.nanoTime() < deadline);
+        }
+        fail("Terminated child still holds " + lockFile);
+    }
 
     private static SingleChronicleQueue open(File dir, SetTimeProvider time) {
         return SingleChronicleQueueBuilder.binary(dir).rollCycle(RollCycles.FAST_DAILY).testBlockSize().timeProvider(time).build();
@@ -445,7 +472,7 @@ class OfflineQueueForkRepairTest {
 
         // 4) Absent metadata.cq4t must refuse immediately without skipping queue locks or mutating .cq4 files:
         final File noMetaDir = buildForkedHostA("absent-meta", time);
-        net.openhft.chronicle.core.io.BackgroundResourceReleaser.releasePendingResources();
+        BackgroundResourceReleaser.releasePendingResources();
         final File metaFile = new File(noMetaDir, "metadata.cq4t");
         assertTrue(metaFile.delete());
         final java.util.Map<String, String> noMetaBefore = snapshotDirectoryTree(noMetaDir);
@@ -589,7 +616,7 @@ class OfflineQueueForkRepairTest {
             expectedHalt = q.tableStoreGet(haltKey);
             certifiedDigest = OfflineQueueForkRepairer.cumulativePrefixHash64(q, forkIndex);
         }
-        net.openhft.chronicle.core.io.BackgroundResourceReleaser.releasePendingResources();
+        BackgroundResourceReleaser.releasePendingResources();
 
         final File readyFile = tmp.resolve("ready-" + killPhase + ".marker").toFile();
         final String javaBin = new File(System.getProperty("java.home"), "bin/java").getAbsolutePath();
@@ -636,6 +663,9 @@ class OfflineQueueForkRepairTest {
             if (child.isAlive())
                 child.destroyForcibly();
         }
+
+        // On Windows process exit can precede release of the kernel's file lock.
+        awaitRepairLockRelease(dir);
 
         // After SIGKILL: intent marker blocks normal queue open!
         assertTrue(OfflineQueueForkRepairer.hasPendingRepair(dir));
@@ -693,7 +723,7 @@ class OfflineQueueForkRepairTest {
             return val.getVolatileValue();
         } finally {
             net.openhft.chronicle.core.io.Closeable.closeQuietly(meta);
-            net.openhft.chronicle.core.io.BackgroundResourceReleaser.releasePendingResources();
+            BackgroundResourceReleaser.releasePendingResources();
         }
     }
 
