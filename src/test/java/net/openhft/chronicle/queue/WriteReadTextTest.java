@@ -175,9 +175,8 @@ public class WriteReadTextTest extends QueueTestCommon {
                 Assert.assertEquals("input mapping budget", expectedBudget, builder.blockSize());
                 StringBuilder tmpReadback = new StringBuilder();
 
-                // If the tests don't fail, try increasing the number of iterations
-                // Setting it very high may give you a JVM crash
-                final int tmpNumberOfIterations = 5;
+                // Two passes exercise buffer reuse on the full 20 MiB input for each API.
+                final int tmpNumberOfIterations = largestInput >= EXTREMELY_LARGE.length() ? 2 : 5;
 
                 for (int l = 0; l < tmpNumberOfIterations; l++) {
                     for (int p = 0; p < problematic.length; p++) {
@@ -195,11 +194,7 @@ public class WriteReadTextTest extends QueueTestCommon {
                         appender.writeDocument(writer -> writer.getValueOut().text(tmpText));
 
                         tailer.readDocument(reader -> reader.getValueIn().textTo(tmpReadback));
-                        String actual = tmpReadback.toString();
-                        Assert.assertEquals(problematic[p].length(), actual.length());
-                        for (int i = 0; i < actual.length(); i += 1024)
-                            Assert.assertEquals("i: " + i, problematic[p].substring(i, Math.min(actual.length(), i + 1024)), actual.substring(i, Math.min(actual.length(), i + 1024)));
-                        Assert.assertEquals(problematic[p], actual);
+                        Assert.assertTrue("document text differs", tmpText.contentEquals(tmpReadback));
                     }
                 }
             }

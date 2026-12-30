@@ -3,6 +3,7 @@
  */
 package net.openhft.chronicle.queue.impl.single;
 
+import net.openhft.chronicle.core.OS;
 import net.openhft.chronicle.core.onoes.ExceptionKey;
 import net.openhft.chronicle.core.time.SetTimeProvider;
 import net.openhft.chronicle.queue.ExcerptAppender;
@@ -95,11 +96,19 @@ public class SingleChronicleQueueFutureEpochGuardTest extends QueueTestCommon {
         long persistedEpoch = NOW + 3 * DAY;
         File dir = createPersistedQueueAtFutureEpoch(persistedEpoch);
 
-        try (SingleChronicleQueue roQueue = SingleChronicleQueueBuilder.binary(dir)
+        if (OS.isWindows())
+            expectException("Read-only mode is not supported on Windows");
+        SingleChronicleQueueBuilder builder = SingleChronicleQueueBuilder.binary(dir)
                 .rollCycle(RollCycles.FAST_DAILY)
                 .timeProvider(new SetTimeProvider(Instant.ofEpochMilli(NOW)))
-                .readOnly(true)
-                .build();
+                .readOnly(true);
+        if (OS.isWindows()) {
+            // The builder falls back to writable mode, so the epoch guard must still apply.
+            IllegalStateException failure = assertThrows(IllegalStateException.class, builder::build);
+            assertTrue(failure.getMessage(), failure.getMessage().contains("is in the future"));
+            return;
+        }
+        try (SingleChronicleQueue roQueue = builder.build();
              ExcerptTailer tailer = roQueue.createTailer()) {
             assertEquals(persistedEpoch, roQueue.epoch());
             assertEquals("persisted-record", tailer.readText());

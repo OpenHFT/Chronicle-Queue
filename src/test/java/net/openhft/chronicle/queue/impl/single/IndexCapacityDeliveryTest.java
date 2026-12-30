@@ -3,8 +3,10 @@
  */
 package net.openhft.chronicle.queue.impl.single;
 
+import net.openhft.chronicle.core.io.BackgroundResourceReleaser;
 import net.openhft.chronicle.queue.ExcerptAppender;
 import net.openhft.chronicle.queue.ExcerptTailer;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -18,6 +20,12 @@ import static net.openhft.chronicle.queue.rollcycles.TestRollCycles.TEST2_DAILY;
 import static org.junit.jupiter.api.Assertions.*;
 
 class IndexCapacityDeliveryTest {
+    @AfterEach
+    void releaseQueueMappings() {
+        // JUnit deletes the temporary directory immediately after this callback.
+        BackgroundResourceReleaser.releasePendingResources();
+    }
+
     @TempDir
     Path directory;
     final AtomicLong time = new AtomicLong(10L * TEST2_DAILY.lengthInMillis());

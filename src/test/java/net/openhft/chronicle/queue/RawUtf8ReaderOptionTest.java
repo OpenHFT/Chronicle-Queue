@@ -3,11 +3,13 @@
  */
 package net.openhft.chronicle.queue;
 
+import net.openhft.chronicle.core.io.BackgroundResourceReleaser;
 import net.openhft.chronicle.queue.impl.single.SingleChronicleQueue;
 import net.openhft.chronicle.queue.impl.single.SingleChronicleQueueBuilder;
 import net.openhft.chronicle.queue.reader.ChronicleReader;
 import net.openhft.chronicle.wire.DocumentContext;
 import org.apache.commons.cli.DefaultParser;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -23,8 +25,14 @@ import static org.junit.jupiter.api.Assertions.*;
 class RawUtf8ReaderOptionTest {
     @TempDir Path directory;
 
+    @AfterEach
+    void releaseQueueMappings() {
+        // JUnit deletes the temporary directory immediately after this callback.
+        BackgroundResourceReleaser.releasePendingResources();
+    }
+
     private void write(Charset charset, String... messages) {
-        try (SingleChronicleQueue queue = SingleChronicleQueueBuilder.binary(directory.toFile()).build();
+        try (SingleChronicleQueue queue = SingleChronicleQueueBuilder.binary(directory.toFile()).testBlockSize().build();
              ExcerptAppender appender = queue.createAppender()) {
             for (String message : messages) {
                 try (DocumentContext doc = appender.writingDocument()) {

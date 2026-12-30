@@ -5,9 +5,11 @@ package net.openhft.chronicle.queue.impl.single;
 
 import net.openhft.chronicle.bytes.MappedFile;
 import net.openhft.chronicle.bytes.SyncMode;
+import net.openhft.chronicle.core.io.BackgroundResourceReleaser;
 import net.openhft.chronicle.queue.ExcerptAppender;
 import net.openhft.chronicle.queue.ExcerptTailer;
 import net.openhft.chronicle.queue.rollcycles.LargeRollCycles;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -17,6 +19,12 @@ import static net.openhft.chronicle.queue.impl.single.SingleChronicleQueueBuilde
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 class BuilderCapacityContractTest {
+    @AfterEach
+    void releaseQueueMappings() {
+        // JUnit deletes the temporary directory immediately after this callback.
+        BackgroundResourceReleaser.releasePendingResources();
+    }
+
     @Test
     void effectiveBlockFitsPlatformAndIndex() {
         SingleChronicleQueueBuilder builder = SingleChronicleQueueBuilder.builder().indexCount(8).blockSize(1);

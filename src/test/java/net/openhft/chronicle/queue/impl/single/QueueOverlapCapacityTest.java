@@ -3,7 +3,9 @@
  */
 package net.openhft.chronicle.queue.impl.single;
 
+import net.openhft.chronicle.core.io.BackgroundResourceReleaser;
 import net.openhft.chronicle.wire.Wires;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -13,6 +15,12 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class QueueOverlapCapacityTest {
+    @AfterEach
+    void releaseQueueMappings() {
+        // JUnit deletes the temporary directory immediately after this callback.
+        BackgroundResourceReleaser.releasePendingResources();
+    }
+
     @TempDir
     Path directory;
 

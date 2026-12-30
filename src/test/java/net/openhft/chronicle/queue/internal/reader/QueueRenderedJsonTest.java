@@ -3,12 +3,14 @@
  */
 package net.openhft.chronicle.queue.internal.reader;
 
+import net.openhft.chronicle.core.io.BackgroundResourceReleaser;
 import net.openhft.chronicle.queue.ChronicleQueue;
 import net.openhft.chronicle.queue.ExcerptAppender;
 import net.openhft.chronicle.queue.impl.single.SingleChronicleQueueBuilder;
 import net.openhft.chronicle.queue.reader.ChronicleReader;
 import net.openhft.chronicle.wire.DocumentContext;
 import net.openhft.chronicle.wire.WireType;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -24,6 +26,12 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 class QueueRenderedJsonTest {
     @TempDir
     Path directory;
+
+    @AfterEach
+    void releaseQueueMappings() {
+        // JUnit deletes the temporary directory immediately after this callback.
+        BackgroundResourceReleaser.releasePendingResources();
+    }
 
     private static final String TEXT = "Zo\u00eb \u65e5\u672c";
 

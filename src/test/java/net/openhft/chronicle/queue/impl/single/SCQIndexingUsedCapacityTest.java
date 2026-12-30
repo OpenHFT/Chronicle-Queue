@@ -14,8 +14,8 @@ import net.openhft.chronicle.wire.DocumentContext;
 import org.junit.Test;
 
 import java.io.File;
+import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.nio.MappedByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.StandardOpenOption;
 
@@ -103,18 +103,25 @@ public class SCQIndexingUsedCapacityTest extends QueueTestCommon {
         final long expectedUsed = (count + spacing - 1) / spacing;
         final long corruptUsed = 500; // below MAX_INDEX_COUNT, well above the capacity of 32
         try (FileChannel fc = FileChannel.open(files[0].toPath(), StandardOpenOption.READ, StandardOpenOption.WRITE)) {
-            MappedByteBuffer mb = fc.map(FileChannel.MapMode.READ_WRITE, 0, Math.min(fc.size(), 1 << 20));
-            mb.order(ByteOrder.LITTLE_ENDIAN);
+            // Read just the index prefix without keeping a mapping alive after the channel closes.
+            ByteBuffer prefix = ByteBuffer.allocate(Math.toIntExact(positions[0])).order(ByteOrder.LITTLE_ENDIAN);
+            while (prefix.hasRemaining())
+                assertTrue("truncated index prefix", fc.read(prefix) > 0);
             int found = -1;
             for (int off = 0; off + 16 < positions[0]; off += 4) {
-                if (mb.getLong(off) == capacity && mb.getLong(off + 8) == expectedUsed) {
+                if (prefix.getLong(off) == capacity && prefix.getLong(off + 8) == expectedUsed) {
                     found = off;
                     break;
                 }
             }
             assertTrue("secondary index array not found", found >= 0);
-            mb.putLong(found + 8, corruptUsed);
-            mb.force();
+            prefix.putLong(0, corruptUsed);
+            prefix.clear();
+            prefix.limit(Long.BYTES);
+            fc.position(found + 8L);
+            while (prefix.hasRemaining())
+                fc.write(prefix);
+            fc.force(false);
         }
 
         try (SingleChronicleQueue q = SingleChronicleQueueBuilder.binary(dir)

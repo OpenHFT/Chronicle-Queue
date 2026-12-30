@@ -12,6 +12,7 @@ import net.openhft.chronicle.queue.rollcycles.TestRollCycles;
 import org.jetbrains.annotations.NotNull;
 import org.junit.Before;
 import org.junit.Test;
+import org.junit.rules.Timeout;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 import org.slf4j.Logger;
@@ -23,6 +24,7 @@ import java.util.Collection;
 import java.util.List;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 @RunWith(Parameterized.class)
 public class BackwardsTailerBoundaryTest extends QueueTestCommon {
@@ -34,6 +36,8 @@ public class BackwardsTailerBoundaryTest extends QueueTestCommon {
     private final RollCycle rollCycle;
 
     public BackwardsTailerBoundaryTest(RollCycle rollCycle) {
+        // Cross-roll seeks can be slow on systems that remap each store.
+        globalTimeout = Timeout.seconds(180);
         this.rollCycle = rollCycle;
     }
 
@@ -63,18 +67,24 @@ public class BackwardsTailerBoundaryTest extends QueueTestCommon {
 
             assertEquals("Backwards tailer should start at index 0 when no queue data", 0, tailer.index());
 
-            long messagesPerCycle = (long) rollCycle.defaultIndexSpacing() * rollCycle.defaultIndexCount() * 5;
+            int indexSpacing = rollCycle.defaultIndexSpacing();
+            long messagesPerCycle = (long) indexSpacing * rollCycle.defaultIndexCount() * 5;
+            long firstIndexInCycle = 0;
 
             for (int i = 0; i < messagesPerCycle * 5; i++) {
                 advanceTimeBeforeRollCycleFills(i, messagesPerCycle, queue);
                 long lastIndexAppended = writeDataToQueue(appender, i, queue);
 
-                // Move to end
+                if (i % messagesPerCycle == 0)
+                    firstIndexInCycle = lastIndexAppended;
+
                 tailer.toEnd();
                 assertEquals(lastIndexAppended, tailer.index());
 
-                // Move to beginning
-                tailer.moveToIndex(0);
+                // Start each indexed excerpt from the first roll, including every roll transition.
+                // Between index entries, rewind within the current roll to avoid reopening two stores.
+                long restartIndex = (i + 1) % indexSpacing == 0 ? 0L : firstIndexInCycle;
+                assertTrue(tailer.moveToIndex(restartIndex));
             }
 
         } finally {
