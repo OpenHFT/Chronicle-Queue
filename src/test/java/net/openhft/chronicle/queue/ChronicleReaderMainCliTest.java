@@ -13,6 +13,7 @@ import org.junit.Test;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 public class ChronicleReaderMainCliTest extends QueueTestCommon {
@@ -97,8 +98,8 @@ public class ChronicleReaderMainCliTest extends QueueTestCommon {
         RecordingChronicleReader reader = main.reader;
         assertTrue(reader.executed);
         assertTrue(reader.showHistory);
-        assertTrue(reader.methodReaderInterfaceSnapshot == Runnable.class);
-        assertTrue(reader.wireTypeSnapshot == WireType.TEXT);
+        assertSame(Runnable.class, reader.methodReaderInterfaceSnapshot);
+        assertSame(WireType.TEXT, reader.wireTypeSnapshot);
     }
 
     private static final class TestChronicleReaderMain extends ChronicleReaderMain {
